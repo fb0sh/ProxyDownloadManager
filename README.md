@@ -20,13 +20,13 @@ ProxyDownloadManager 是一款开源的轻量多代理下载工具，无需 WebV
 
 ## 演示
 
-<img width="1120" height="687" alt="image" src="https://github.com/user-attachments/assets/1aba9885-f2a4-471f-abe4-b3cf724c29c1" />
+![主窗口](docs/screenshots/main-window.png)
 
-<img width="700" height="590" alt="image" src="https://github.com/user-attachments/assets/55858220-79f5-48b0-8ee8-0b73470a25a4" />
+![新建下载](docs/screenshots/new-download.png)
 
-<img width="1570" height="949" alt="image" src="https://github.com/user-attachments/assets/404b5667-7b06-4441-ae21-be7be473890f" />
+![下载详情与分片进度](docs/screenshots/details.png)
 
-<img width="1570" height="949" alt="image" src="https://github.com/user-attachments/assets/5b5e34bc-8367-45cc-85e2-bbe479cdead2" />
+![设置与代理管理](docs/screenshots/settings.png)
 
 ## 下载
 

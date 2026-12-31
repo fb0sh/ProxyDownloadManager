@@ -14,7 +14,7 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) -
 
     ui.container(Style::column().w_fill().gap(10))
         .children(|ui| {
-            ui.scroll().w_fill().h(460).children(|ui| {
+            ui.scroll().w_fill().h(390).children(|ui| {
                 ui.container(Style::column().w_fill().gap(16).pr(8))
                     .children(|ui| {
                         // ── Download section ────────────────────────────────────

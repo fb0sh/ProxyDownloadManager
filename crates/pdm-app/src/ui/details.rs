@@ -472,7 +472,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                     let mut p_val = item.proxy_name.clone();
                     if ui
                         .select(&mut p_val, &proxy_opts)
-                        .w(110)
+                        .w(128)
                         .disabled(!caps.proxy || control_busy.is_some())
                         .changed()
                     {
@@ -482,7 +482,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                     let mut c_val = item.connections;
                     let conn_resp = ui
                         .select(&mut c_val, &conn_opts)
-                        .w(96)
+                        .w(94)
                         .disabled(!caps.connections || control_busy.is_some())
                         .response();
                     if conn_resp.changed() {
@@ -495,7 +495,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                     let mut r_val = item.rate_limit_bps;
                     if ui
                         .select(&mut r_val, &rate_opts)
-                        .w(96)
+                        .w(116)
                         .disabled(!caps.rate_limit || control_busy.is_some())
                         .changed()
                     {
