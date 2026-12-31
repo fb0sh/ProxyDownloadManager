@@ -16,7 +16,8 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
     ui.container(
         Style::column()
             .w_fill()
-            .rounded(6)
+            .rounded(7)
+            .bg(theme::BG)
             .border(1, theme::BORDER)
             .overflow_hidden(),
     )

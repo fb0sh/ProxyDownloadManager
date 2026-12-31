@@ -25,12 +25,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-pub const MAIN_WIDTH: f32 = 1020.0;
-pub const MAIN_HEIGHT: f32 = 587.0;
+pub const MAIN_WIDTH: f32 = 1040.0;
+pub const MAIN_HEIGHT: f32 = 620.0;
 pub const NEW_DOWNLOAD_WIDTH: f32 = 640.0;
-pub const NEW_DOWNLOAD_HEIGHT: f32 = 560.0;
-pub const DETAILS_WIDTH: f32 = 560.0;
-pub const DETAILS_HEIGHT_OVERVIEW: f32 = 320.0;
+pub const NEW_DOWNLOAD_HEIGHT: f32 = 524.0;
+pub const DETAILS_WIDTH: f32 = 640.0;
+pub const DETAILS_HEIGHT_OVERVIEW: f32 = 296.0;
 pub const DETAILS_HEIGHT_ADVANCED: f32 = 470.0;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -47,7 +47,8 @@ pub fn main_window_options(lang: Lang) -> Options {
     let mut opts = Options::new(format!("ProxyDownloadManager {VERSION}"))
         .app_id(APP_ID)
         .size(MAIN_WIDTH, MAIN_HEIGHT)
-        .min_size(760.0, 420.0)
+        .min_size(780.0, 440.0)
+        .integrated_title_bar(true)
         .appearance(Appearance::Light)
         .theme(theme::light_theme())
         .fonts(theme::font_set_for_lang(lang.code()));
