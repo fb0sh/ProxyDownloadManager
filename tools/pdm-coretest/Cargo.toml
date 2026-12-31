@@ -3,13 +3,14 @@ name = "pdm-coretest"
 version = "0.0.0"
 edition = "2021"
 publish = false
-description = "Headless test/benchmark harness for ProxyDownloadManager's tauri-free download core"
+description = "Headless test/benchmark harness for ProxyDownloadManager's download core"
 
 [lib]
 name = "pdm_coretest"
 path = "src/lib.rs"
 
 [dependencies]
+pdm-core = { path = "../../crates/pdm-core" }
 reqwest = { version = "0.12", default-features = false, features = ["socks", "stream", "json", "rustls-tls", "http2"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "net", "io-util", "time", "signal"] }
 futures-util = "0.3"

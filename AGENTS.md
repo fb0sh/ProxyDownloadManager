@@ -35,13 +35,11 @@ Exception: trivial changes (typo fix, single-line config) can skip this step.
 Run the following verification locally:
 
 ```bash
-# Rust
-cargo check                    # type-check backend
-cargo test                     # run backend tests
-
-# TypeScript / Frontend
-npx tsc --noEmit              # type-check frontend
-pnpm test                     # run frontend tests
+# Rust Workspace (pdm-core + pdm-app)
+cargo fmt --all -- --check
+cargo check --workspace --locked
+cargo test --workspace --locked
+cargo check --manifest-path tools/pdm-coretest/Cargo.toml --tests
 ```
 
 ✅ All must pass before presenting changes to the user.
@@ -107,17 +105,11 @@ When bumping the version for a release, update ALL of these to match:
 
 | File | Field |
 |------|-------|
-| `src-tauri/Cargo.toml` | `version` |
-| `src-tauri/Cargo.lock` | the `proxydownloadmanager` package's `version` — CI runs `cargo check --locked`, so a stale lock file fails the build |
-| `src-tauri/tauri.conf.json` | `version` |
-| `package.json` | `version` |
+| `Cargo.toml` | `[workspace.package].version` (shared by `pdm-core` and `pdm-app`) |
+| `Cargo.lock` | `pdm-core` and `pdm-app` package versions — CI runs `cargo check --workspace --locked`, so a stale lock file fails the build |
 | `browsers-extension/chrome/manifest.json` | `version` |
 | `browsers-extension/edge/manifest.json` | `version` |
 | `browsers-extension/firefox/manifest.json` | `version` |
-| `src-present/App.tsx` | `VERSION` |
-| `src-present/tauri-mocks.ts` | `latest_version`, `current_version` |
-
-`pnpm-lock.yaml` also contains `0.17.x`-shaped strings for unrelated packages (`react-refresh`): never blanket-replace the version.
 
 Without a release PR, the version should only change when the user explicitly asks.
 

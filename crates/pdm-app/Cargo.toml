@@ -1,0 +1,55 @@
+[package]
+name = "pdm-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description.workspace = true
+
+[lib]
+name = "pdm_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "proxydownloadmanager"
+path = "src/main.rs"
+
+[dependencies]
+pdm-core = { path = "../pdm-core" }
+cpui = "0.5.0"
+cpui-desktop = "0.5.0"
+cpui-icons = "0.5.0"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+dirs = "6"
+url = "2"
+auto-launch = "0.5"
+rfd = "0.15"
+notify-rust = "4"
+open = "5"
+png = "0.17"
+sha2 = "0.10"
+base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.4"
+objc2-foundation = { version = "0.3.2", features = ["NSString", "NSGeometry"] }
+objc2-app-kit = { version = "0.3.2" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+resvg = "0.45"

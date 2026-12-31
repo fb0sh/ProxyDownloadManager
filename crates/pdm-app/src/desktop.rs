@@ -1,0 +1,452 @@
+use auto_launch::AutoLaunchBuilder;
+use cpui::{Bitmap, Shortcut};
+use std::path::{Path, PathBuf};
+
+pub const APP_ID: &str = "com.fb0sh.proxydownloadmanager";
+pub const APP_NAME: &str = "proxydownloadmanager";
+pub const SILENT_START_ARG: &str = "--silent";
+pub const RELEASES_URL: &str = "https://github.com/fb0sh/ProxyDownloadManager/releases/latest";
+
+const EXTENSION_BROWSERS: &[&str] = &["chrome", "edge", "firefox"];
+const DEPLOY_STAMP: &str = ".deployed-version";
+
+#[cfg(any(target_os = "macos", test))]
+const MACOS_TRAY_ICON_SIZE: u32 = 36;
+#[cfg(any(target_os = "macos", test))]
+const MACOS_TRAY_ICON_RGBA: &[u8] = include_bytes!("../icons/tray-icon.rgba");
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
+
+pub fn app_window_icon() -> Option<Bitmap> {
+    Bitmap::from_png(APP_ICON_PNG).ok()
+}
+
+pub fn tray_icon_bitmap() -> Option<Bitmap> {
+    #[cfg(target_os = "macos")]
+    {
+        // Monochrome black+transparent RGBA is treated as a template image on macOS by cpui-desktop.
+        Bitmap::from_rgba(
+            MACOS_TRAY_ICON_SIZE,
+            MACOS_TRAY_ICON_SIZE,
+            MACOS_TRAY_ICON_RGBA.to_vec(),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        app_window_icon()
+    }
+}
+
+/// Hide from Dock on macOS (menu-bar only app).
+#[cfg(target_os = "macos")]
+pub fn hide_from_dock() {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    let cls = objc2::class!(NSApplication);
+    let ns_app: *mut AnyObject = unsafe { msg_send![cls, sharedApplication] };
+    let _: () = unsafe { msg_send![ns_app, setActivationPolicy: 1i64] };
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn hide_from_dock() {}
+
+/// Bring the app to the foreground on macOS when a browser extension triggers a download.
+#[cfg(target_os = "macos")]
+pub fn activate_app() {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    let cls = objc2::class!(NSApplication);
+    let ns_app: *mut AnyObject = unsafe { msg_send![cls, sharedApplication] };
+    let _: () = unsafe { msg_send![ns_app, activateIgnoringOtherApps: true] };
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn activate_app() {}
+
+/// Parse both legacy Tauri shortcut strings (`Ctrl+Alt+J`, `Control+Command+J`,
+/// `CmdOrCtrl+Shift+D`) and native CPUI shortcut strings (`mod-shift-j`).
+///
+/// On non-macOS platforms, `Super`/`Meta`/`Win`/`Command` modifiers are rejected
+/// (`None`) instead of silently collapsing to `Ctrl`, which would hijack `Ctrl+J`.
+pub fn parse_shortcut_compat(raw: &str) -> Option<Shortcut> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed
+        .split(['+', '-'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut normalized = Vec::with_capacity(parts.len());
+    for (idx, part) in parts.iter().enumerate() {
+        let lower = part.to_ascii_lowercase();
+        let mapped = if idx + 1 < parts.len() {
+            match lower.as_str() {
+                "ctrl" | "control" => "ctrl",
+                "cmd" | "command" | "super" | "meta" | "win" => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        "cmd"
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        log::warn!(
+                            "[ProxyDM] Global shortcut '{}' uses Super/Command modifier unsupported by cpui-desktop on this OS; ignoring",
+                            raw
+                        );
+                        return None;
+                    }
+                }
+                "cmdorctrl" | "commandorcontrol" | "mod" => "mod",
+                "alt" | "option" => "alt",
+                "shift" => "shift",
+                other => other,
+            }
+        } else {
+            lower.as_str()
+        };
+        if !normalized.contains(&mapped.to_string()) {
+            normalized.push(mapped.to_string());
+        }
+    }
+    Shortcut::parse(&normalized.join("-"))
+}
+
+pub fn app_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(base) = dirs::data_dir() {
+            return base.join(APP_ID);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(base) = dirs::data_local_dir().or_else(dirs::data_dir) {
+            return base.join(APP_ID);
+        }
+    }
+    pdm_core::state::gob::state_dir()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn icon_cache_dir() -> PathBuf {
+    app_data_dir().join("icon-cache-v1")
+}
+
+pub fn sync_autostart(launch_at_startup: bool, silent_startup: bool) -> Result<(), String> {
+    let mut builder = AutoLaunchBuilder::new();
+    builder.set_app_name(APP_NAME);
+
+    let args = if silent_startup {
+        vec![SILENT_START_ARG]
+    } else {
+        Vec::new()
+    };
+    builder.set_args(&args);
+
+    let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(appimage) = std::env::var_os("APPIMAGE").and_then(|p| p.into_string().ok()) {
+            builder.set_app_path(&appimage);
+        } else {
+            builder.set_app_path(&current_exe.display().to_string());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        builder.set_use_launch_agent(true);
+        let exe_path = current_exe
+            .canonicalize()
+            .map_err(|e| e.to_string())?
+            .display()
+            .to_string();
+        builder.set_app_path(&exe_path);
+    }
+
+    #[cfg(target_os = "windows")]
+    builder.set_app_path(&format!("\"{}\"", current_exe.display()));
+
+    let autostart = builder.build().map_err(|e| e.to_string())?;
+    if launch_at_startup {
+        autostart.enable().map_err(|e| e.to_string())
+    } else {
+        autostart.disable().map_err(|e| e.to_string())
+    }
+}
+
+/// Copy bundled chrome/edge/firefox folders into `target_dir` whenever
+/// the app version stamp is missing or stale.
+pub fn sync_extension_dirs(
+    src_dir: &Path,
+    target_dir: &Path,
+    version: &str,
+) -> Result<bool, String> {
+    let stamp_path = target_dir.join(DEPLOY_STAMP);
+    let current = std::fs::read_to_string(&stamp_path).unwrap_or_default();
+    let browsers_present = EXTENSION_BROWSERS
+        .iter()
+        .all(|name| target_dir.join(name).is_dir());
+    if current.trim() == version && browsers_present {
+        return Ok(false);
+    }
+
+    std::fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
+    for name in EXTENSION_BROWSERS {
+        let src = src_dir.join(name);
+        if !src.is_dir() {
+            continue;
+        }
+        let dst = target_dir.join(name);
+        let _ = std::fs::remove_dir_all(&dst);
+        copy_dir_recursive(&src, &dst)?;
+    }
+    std::fs::write(&stamp_path, version).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let ty = entry.file_type().map_err(|e| e.to_string())?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else {
+            let _ = std::fs::copy(&src_path, &dst_path);
+        }
+    }
+    Ok(())
+}
+
+/// Locate the bundled `extensions/` directory relative to `exe_path` (or dev workspace).
+pub fn find_extensions_source_from(exe_path: &Path, dev_root: Option<&Path>) -> Option<PathBuf> {
+    if let Some(exe_dir) = exe_path.parent() {
+        // Portable Win/Linux layout: `<exe_dir>/extensions`
+        let beside = exe_dir.join("extensions");
+        if beside.is_dir() {
+            return Some(beside);
+        }
+        // macOS `.app` layout: `<App>.app/Contents/MacOS/<bin>` -> `../Resources/extensions`
+        if let Some(contents_dir) = exe_dir.parent() {
+            let mac_res = contents_dir.join("Resources").join("extensions");
+            if mac_res.is_dir() {
+                return Some(mac_res);
+            }
+        }
+    }
+    if let Some(root) = dev_root {
+        let dev = root.join("browsers-extension");
+        if dev.is_dir() {
+            return Some(dev);
+        }
+    }
+    None
+}
+
+fn dev_workspace_root() -> Option<PathBuf> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+}
+
+pub fn deploy_extensions(version: &str) -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let src_dir = find_extensions_source_from(&exe, dev_workspace_root().as_deref())
+        .ok_or_else(|| "Extensions directory not found".to_string())?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let target_dir = app_data_dir().join("extensions");
+        match sync_extension_dirs(&src_dir, &target_dir, version) {
+            Ok(true) => log::info!("[ProxyDM] refreshed browser extensions to v{}", version),
+            Ok(false) => log::info!("[ProxyDM] browser extensions already at v{}", version),
+            Err(e) => log::error!("[ProxyDM] extension sync failed: {}", e),
+        }
+        return Ok(target_dir.to_string_lossy().to_string());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = version;
+        Ok(src_dir.to_string_lossy().to_string())
+    }
+}
+
+pub fn resolve_extensions_dir(version: &str) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let target = app_data_dir().join("extensions");
+        if target.is_dir() {
+            return Ok(target.to_string_lossy().to_string());
+        }
+        return deploy_extensions(version);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = version;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        find_extensions_source_from(&exe, dev_workspace_root().as_deref())
+            .map(|p| p.to_string_lossy().to_string())
+            .ok_or_else(|| {
+                "Extensions directory not found. Download the extension zip from the Releases page."
+                    .to_string()
+            })
+    }
+}
+
+pub fn open_file(path: &str) -> Result<(), String> {
+    open::that(path).map_err(|e| e.to_string())
+}
+
+pub fn open_url(url: &str) -> Result<(), String> {
+    open::that(url).map_err(|e| e.to_string())
+}
+
+/// Reveal `file_path` in the OS file manager, falling back to opening its parent folder.
+pub fn reveal_in_folder(file_path: &str) -> Result<(), String> {
+    let p = Path::new(file_path);
+    if p.is_dir() {
+        return open::that(p).map_err(|e| e.to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if p.exists() {
+            let arg = format!("/select,{}", file_path);
+            if std::process::Command::new("explorer.exe")
+                .arg(arg)
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if p.exists() {
+            if std::process::Command::new("open")
+                .args(["-R", file_path])
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+    let folder = p.parent().unwrap_or(p);
+    open::that(folder).map_err(|e| e.to_string())
+}
+
+pub fn send_notification(title: &str, body: &str) {
+    let title = title.to_string();
+    let body = body.to_string();
+    std::thread::spawn(move || {
+        let _ = notify_rust::Notification::new()
+            .summary(&title)
+            .body(&body)
+            .appname("ProxyDownloadManager")
+            .show();
+    });
+}
+
+pub async fn pick_folder_async(title: String, initial_dir: String) -> Option<String> {
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(&title);
+    if !initial_dir.is_empty() && Path::new(&initial_dir).is_dir() {
+        dialog = dialog.set_directory(&initial_dir);
+    }
+    dialog
+        .pick_folder()
+        .await
+        .map(|handle| handle.path().to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn write_ext(dir: &Path, browser: &str, body: &str) {
+        let p = dir.join(browser);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("manifest.json"), body).unwrap();
+    }
+
+    #[test]
+    fn sync_copies_on_first_run_and_skips_same_version() {
+        let tmp = std::env::temp_dir().join(format!("pdm_ext_sync_{}", std::process::id()));
+        let src = tmp.join("src");
+        let dst = tmp.join("dst");
+        let _ = fs::remove_dir_all(&tmp);
+        write_ext(&src, "chrome", r#"{"version":"1"}"#);
+        write_ext(&src, "edge", r#"{"version":"1"}"#);
+        write_ext(&src, "firefox", r#"{"version":"1"}"#);
+
+        assert!(sync_extension_dirs(&src, &dst, "0.23.0").unwrap());
+        assert_eq!(
+            fs::read_to_string(dst.join("chrome/manifest.json")).unwrap(),
+            r#"{"version":"1"}"#
+        );
+        assert!(!sync_extension_dirs(&src, &dst, "0.23.0").unwrap());
+
+        write_ext(&src, "chrome", r#"{"version":"2"}"#);
+        assert!(sync_extension_dirs(&src, &dst, "0.23.1").unwrap());
+        assert_eq!(
+            fs::read_to_string(dst.join("chrome/manifest.json")).unwrap(),
+            r#"{"version":"2"}"#
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn macos_tray_icon_rgba_matches_dimensions_and_has_opaque_strokes() {
+        let expected_bytes = (MACOS_TRAY_ICON_SIZE * MACOS_TRAY_ICON_SIZE * 4) as usize;
+        assert_eq!(MACOS_TRAY_ICON_RGBA.len(), expected_bytes);
+        let solid_pixels = MACOS_TRAY_ICON_RGBA
+            .chunks_exact(4)
+            .filter(|px| px[3] == 255)
+            .count();
+        assert!(
+            solid_pixels > 200,
+            "expected crisp opaque strokes, got {solid_pixels}"
+        );
+    }
+
+    #[test]
+    fn resolve_extensions_dir_returns_none_when_missing_in_portable_dir() {
+        let tmp = std::env::temp_dir().join(format!("pdm_portable_no_ext_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let fake_exe = tmp.join("proxydownloadmanager.exe");
+        assert!(find_extensions_source_from(&fake_exe, None).is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_shortcut_compat_accepts_cpui_and_legacy_formats() {
+        assert!(parse_shortcut_compat("mod-shift-j").is_some());
+        assert!(parse_shortcut_compat("Ctrl+Shift+J").is_some());
+        assert!(parse_shortcut_compat("Ctrl+Alt+J").is_some());
+        assert!(parse_shortcut_compat("").is_none());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn parse_shortcut_compat_rejects_super_on_non_macos_instead_of_collapsing_to_ctrl() {
+        // Must NOT silently collapse "Ctrl+Super+J" into global Ctrl+J on Windows/Linux.
+        assert!(parse_shortcut_compat("Ctrl+Super+J").is_none());
+        assert!(parse_shortcut_compat("Control+Command+J").is_none());
+    }
+}

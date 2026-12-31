@@ -34,8 +34,8 @@ docs/ProxyDownloadManager-PLAN.md
 # Agent session state (session-reliability runtime store): kept out of git so
 # a stray `git add -A` cannot commit task logs.
 .agents/store/
+.superpowers/
 
 # Rust
-src-tauri/target/
-src-tauri/src/generated_events.rs
+/target/
 tools/pdm-coretest/target/

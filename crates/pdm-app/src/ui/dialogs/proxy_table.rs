@@ -1,0 +1,311 @@
+use crate::app::{PdmApp, ProxyFormState, ProxyTestStatus, SettingsDialogState};
+use crate::ui::theme;
+use cpui::{Style, Ui};
+use pdm_core::types::{ProxyConfig, ProxyProtocol};
+
+pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
+    let s = app.s();
+    let mut proxy_to_edit: Option<String> = None;
+    let mut proxy_to_test: Option<String> = None;
+    let mut proxy_to_remove: Option<String> = None;
+    let mut save_proxy_form = false;
+
+    let mut proxy_names: Vec<String> = st.draft.proxies.keys().cloned().collect();
+    proxy_names.sort();
+
+    ui.container(
+        Style::column()
+            .w_fill()
+            .rounded(6)
+            .border(1, theme::BORDER)
+            .overflow_hidden(),
+    )
+    .children(|ui| {
+        // Table Header
+        ui.container(
+            Style::row()
+                .w_fill()
+                .px(10)
+                .py(6)
+                .bg(theme::MUTED_BG)
+                .border_b(1, theme::BORDER),
+        )
+        .children(|ui| {
+            for (w, lbl) in [
+                (110.0, s.settings.name),
+                (70.0, s.settings.r#type),
+                (170.0, s.settings.host_port),
+                (70.0, s.settings.username),
+            ] {
+                ui.container(Style::row().w(w)).children(|ui| {
+                    ui.text(lbl).text_size(11).font_semibold().muted();
+                });
+            }
+            ui.spacer();
+        });
+
+        // Rows
+        if proxy_names.is_empty() {
+            ui.container(Style::row().w_fill().justify_center().p(12))
+                .children(|ui| {
+                    ui.text(s.settings.no_proxy).muted();
+                });
+        } else {
+            for name in &proxy_names {
+                let Some(proxy) = st.draft.proxies.get(name) else {
+                    continue;
+                };
+                let proto = match proxy.protocol {
+                    ProxyProtocol::Http => "HTTP",
+                    ProxyProtocol::Https => "HTTPS",
+                    ProxyProtocol::Socks5 => "SOCKS5",
+                };
+                let host_port = format!("{}:{}", proxy.host, proxy.port);
+                let user_mask = if proxy.username.is_empty() {
+                    "—"
+                } else {
+                    "••••"
+                };
+                let test_status = st.test_results.get(name).cloned();
+
+                ui.key(name.as_str(), |ui| {
+                    ui.container(
+                        Style::row()
+                            .w_fill()
+                            .items_center()
+                            .px(10)
+                            .py(6)
+                            .border_t(1, theme::BORDER),
+                    )
+                    .children(|ui| {
+                        ui.container(Style::row().w(110)).children(|ui| {
+                            ui.text(name).font_medium().truncate();
+                        });
+                        ui.container(Style::row().w(70)).children(|ui| {
+                            ui.text(proto).muted();
+                        });
+                        ui.container(Style::row().w(170)).children(|ui| {
+                            ui.text(host_port).mono().truncate();
+                        });
+                        ui.container(Style::row().w(70)).children(|ui| {
+                            ui.text(user_mask);
+                        });
+                        ui.container(Style::row().items_center().gap(4))
+                            .children(|ui| {
+                                if ui.button(s.settings.edit).outline().small().clicked() {
+                                    proxy_to_edit = Some(name.clone());
+                                }
+                                let testing = matches!(test_status, Some(ProxyTestStatus::Testing));
+                                let test_lbl = if testing { "…" } else { s.settings.test };
+                                if ui
+                                    .button(test_lbl)
+                                    .outline()
+                                    .small()
+                                    .disabled(testing)
+                                    .clicked()
+                                {
+                                    proxy_to_test = Some(name.clone());
+                                }
+                                if ui.button(s.settings.remove).outline().small().clicked() {
+                                    proxy_to_remove = Some(name.clone());
+                                }
+                                if let Some(ProxyTestStatus::Done {
+                                    ok,
+                                    latency_ms,
+                                    error,
+                                }) = test_status
+                                {
+                                    if ok {
+                                        ui.text(format!("{latency_ms}ms"))
+                                            .text_size(11)
+                                            .text_color(theme::SUCCESS);
+                                    } else {
+                                        let preview: String = error
+                                            .as_deref()
+                                            .unwrap_or("FAIL")
+                                            .chars()
+                                            .take(24)
+                                            .collect();
+                                        ui.text(preview).text_size(11).text_color(theme::DANGER);
+                                    }
+                                }
+                            });
+                    });
+                });
+            }
+        }
+
+        // Inline Add / Edit Proxy Form
+        if st.show_proxy_form {
+            ui.container(
+                Style::column()
+                    .w_fill()
+                    .gap(8)
+                    .p(10)
+                    .bg(theme::MUTED_BG)
+                    .border_t(1, theme::BORDER),
+            )
+            .children(|ui| {
+                ui.container(Style::row().w_fill().gap(8)).children(|ui| {
+                    ui.container(Style::column().w_fill().gap(4))
+                        .children(|ui| {
+                            ui.text(s.settings.name).text_size(12).muted();
+                            ui.text_input(&mut st.proxy_form.name).w_fill();
+                        });
+                    ui.container(Style::column().w_fill().gap(4))
+                        .children(|ui| {
+                            ui.text(s.settings.r#type).text_size(12).muted();
+                            let proto_opts = [
+                                (ProxyProtocol::Socks5, "SOCKS5"),
+                                (ProxyProtocol::Http, "HTTP"),
+                                (ProxyProtocol::Https, "HTTPS"),
+                            ];
+                            ui.select(&mut st.proxy_form.protocol, &proto_opts).w_fill();
+                        });
+                });
+
+                ui.container(Style::row().w_fill().gap(8)).children(|ui| {
+                    ui.container(Style::column().w_fill().gap(4))
+                        .children(|ui| {
+                            ui.text("Host").text_size(12).muted();
+                            ui.text_input(&mut st.proxy_form.host).w_fill();
+                        });
+                    ui.container(Style::column().w_fill().gap(4))
+                        .children(|ui| {
+                            ui.text("Port").text_size(12).muted();
+                            ui.text_input(&mut st.proxy_form.port).w_fill();
+                        });
+                });
+
+                ui.container(Style::row().w_fill().gap(8)).children(|ui| {
+                    ui.container(Style::column().w_fill().gap(4))
+                        .children(|ui| {
+                            ui.text(s.settings.username).text_size(12).muted();
+                            ui.text_input(&mut st.proxy_form.username).w_fill();
+                        });
+                    ui.container(Style::column().w_fill().gap(4))
+                        .children(|ui| {
+                            ui.text(s.settings.password).text_size(12).muted();
+                            ui.text_input(&mut st.proxy_form.password)
+                                .password()
+                                .w_fill();
+                        });
+                });
+
+                ui.container(Style::row().w_fill().justify_end().gap(8))
+                    .children(|ui| {
+                        if ui.button(s.settings.cancel).outline().small().clicked() {
+                            st.show_proxy_form = false;
+                            st.editing_proxy = None;
+                        }
+                        let save_lbl = if st.editing_proxy.is_some() {
+                            s.settings.update_proxy
+                        } else {
+                            s.settings.add_proxy
+                        };
+                        if ui.button(save_lbl).primary().small().clicked() {
+                            save_proxy_form = true;
+                        }
+                    });
+            });
+        } else {
+            ui.container(Style::row().w_fill().p(8).border_t(1, theme::BORDER))
+                .children(|ui| {
+                    if ui.button(s.settings.add_proxy).outline().small().clicked() {
+                        st.editing_proxy = None;
+                        st.proxy_form = ProxyFormState::default();
+                        st.show_proxy_form = true;
+                    }
+                });
+        }
+    });
+
+    if let Some(name) = proxy_to_edit {
+        if let Some(p) = st.draft.proxies.get(&name) {
+            st.editing_proxy = Some(name.clone());
+            st.proxy_form = ProxyFormState {
+                name,
+                protocol: p.protocol.clone(),
+                host: p.host.clone(),
+                port: p.port.to_string(),
+                username: p.username.clone(),
+                password: p.password.clone(),
+            };
+            st.show_proxy_form = true;
+        }
+    }
+
+    if let Some(name) = proxy_to_test {
+        // Test the draft proxy config directly if saved, or current saved config
+        st.test_results
+            .insert(name.clone(), ProxyTestStatus::Testing);
+        // Save draft proxies temporarily? Better: test directly against the draft's ProxyConfig!
+        if let Some(proxy_cfg) = st.draft.proxies.get(&name).cloned() {
+            let proxy_url = pdm_core::services::settings_service::proxy_url(&proxy_cfg);
+            let network = app.network_svc.clone();
+            let sender = app.sender.clone();
+            app.rt.spawn(async move {
+                match network.test_proxy(Some(&proxy_url)).await {
+                    Ok(val) => {
+                        let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let latency_ms =
+                            val.get("latency_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let error = val.get("error").and_then(|v| v.as_str()).map(String::from);
+                        sender.send(crate::bridge::UiMsg::ProxyTestResult {
+                            name,
+                            ok,
+                            latency_ms,
+                            error,
+                        });
+                    }
+                    Err(e) => {
+                        sender.send(crate::bridge::UiMsg::ProxyTestResult {
+                            name,
+                            ok: false,
+                            latency_ms: 0,
+                            error: Some(e.to_string()),
+                        });
+                    }
+                }
+            });
+        } else {
+            app.spawn_proxy_test(name);
+        }
+    }
+
+    if let Some(name) = proxy_to_remove {
+        st.draft.proxies.remove(&name);
+        if st.draft.default_proxy == name {
+            st.draft.default_proxy.clear();
+        }
+        st.test_results.remove(&name);
+    }
+
+    if save_proxy_form {
+        let name = st.proxy_form.name.trim().to_string();
+        let host = st.proxy_form.host.trim().to_string();
+        let port = st.proxy_form.port.trim().parse::<u16>().unwrap_or(0);
+        if !name.is_empty() && !host.is_empty() && port > 0 {
+            if let Some(old_name) = st.editing_proxy.take() {
+                if old_name != name {
+                    st.draft.proxies.remove(&old_name);
+                    if st.draft.default_proxy == old_name {
+                        st.draft.default_proxy = name.clone();
+                    }
+                }
+            }
+            st.draft.proxies.insert(
+                name,
+                ProxyConfig {
+                    protocol: st.proxy_form.protocol.clone(),
+                    host,
+                    port,
+                    username: st.proxy_form.username.clone(),
+                    password: st.proxy_form.password.clone(),
+                },
+            );
+            st.show_proxy_form = false;
+            st.proxy_form = ProxyFormState::default();
+        }
+    }
+}

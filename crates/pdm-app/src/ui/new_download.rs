@@ -1,0 +1,394 @@
+use crate::app::PdmApp;
+use crate::bridge::FolderPickerTarget;
+use crate::model::format::format_bytes;
+use crate::model::url::is_html_trap;
+use crate::ui::{headers_editor, theme};
+use cpui::{Style, Ui};
+use pdm_core::types::HlsVariantInfo;
+use std::time::{Duration, Instant};
+
+fn format_variant_label(v: &HlsVariantInfo) -> String {
+    let mut parts = Vec::new();
+    if !v.resolution.is_empty() {
+        parts.push(v.resolution.clone());
+    }
+    if v.bandwidth > 0 {
+        parts.push(format!("{:.1} Mbps", v.bandwidth as f64 / 1_000_000.0));
+    }
+    if parts.is_empty() && !v.codecs.is_empty() {
+        parts.push(v.codecs.clone());
+    }
+    if parts.is_empty() {
+        "Variant".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
+    let s = app.s();
+    ui.set_title(s.new_download.title);
+
+    // Keep debounce timer ticking until probe fires
+    if let Some(due) = app.new_download.probe_due_at {
+        let now = Instant::now();
+        if now >= due {
+            app.spawn_probe();
+        } else {
+            ui.request_repaint_after(
+                due.saturating_duration_since(now)
+                    .max(Duration::from_millis(50)),
+            );
+        }
+    }
+
+    let mut proxy_names: Vec<String> = app.settings.proxies.keys().cloned().collect();
+    proxy_names.sort();
+    let mut proxy_options: Vec<(String, String)> = Vec::with_capacity(proxy_names.len() + 1);
+    proxy_options.push((String::new(), s.new_download.direct.to_string()));
+    for name in &proxy_names {
+        proxy_options.push((name.clone(), name.clone()));
+    }
+
+    let auto_label = if app.new_download.suggested_connections > 0 {
+        s.new_download
+            .auto_suggested
+            .replace("{n}", &app.new_download.suggested_connections.to_string())
+    } else {
+        s.new_download.auto.to_string()
+    };
+    let conn_options: Vec<(u32, String)> = vec![
+        (0, auto_label),
+        (1, "1".into()),
+        (4, "4".into()),
+        (8, "8".into()),
+        (16, "16".into()),
+        (32, "32".into()),
+        (64, "64".into()),
+    ];
+
+    let sorted_variants: Vec<HlsVariantInfo> = match &app.new_download.probe {
+        Some(p) if p.is_hls && p.hls_variants.len() > 1 => {
+            let mut v = p.hls_variants.clone();
+            v.sort_by(|a, b| b.bandwidth.cmp(&a.bandwidth));
+            v
+        }
+        _ => Vec::new(),
+    };
+    let mut variant_options: Vec<(String, String)> = Vec::with_capacity(sorted_variants.len() + 1);
+    if !sorted_variants.is_empty() {
+        variant_options.push((String::new(), s.new_download.quality_auto.to_string()));
+        for v in &sorted_variants {
+            variant_options.push((v.uri.clone(), format_variant_label(v)));
+        }
+    }
+
+    let html_trap = app.new_download.probe.as_ref().is_some_and(|p| {
+        is_html_trap(
+            &app.new_download.filename,
+            &app.new_download.url,
+            &p.content_type,
+        )
+    });
+    let header_count = app.new_download.headers_map().len();
+
+    let mut url_submitted = false;
+    let mut trigger_browse = false;
+    let mut submit_paused: Option<bool> = None;
+    let mut needs_probe_reschedule = false;
+
+    ui.container(
+        Style::column()
+            .w_fill()
+            .h_fill()
+            .bg(theme::BG)
+            .p(12)
+            .gap(10),
+    )
+    .children(|ui| {
+        ui.scroll().w_fill().h_fill().children(|ui| {
+            ui.container(Style::column().w_fill().gap(10).pr(4))
+                .children(|ui| {
+                    // URL
+                    ui.container(Style::column().w_fill().gap(4))
+                        .children(|ui| {
+                            ui.text(s.new_download.url).text_size(12).muted();
+                            let prev_url = app.new_download.url.clone();
+                            let resp = ui
+                                .text_input(&mut app.new_download.url)
+                                .placeholder("https://example.com/file.zip")
+                                .w_fill()
+                                .response();
+                            if app.new_download.url != prev_url {
+                                let new_u = app.new_download.url.clone();
+                                app.new_download.apply_url(new_u);
+                            }
+                            if resp.submitted() {
+                                url_submitted = true;
+                            }
+                        });
+
+                    // Filename
+                    ui.container(Style::column().w_fill().gap(4))
+                        .children(|ui| {
+                            ui.text(s.new_download.filename).text_size(12).muted();
+                            if ui
+                                .text_input(&mut app.new_download.filename)
+                                .placeholder(s.new_download.auto_detect)
+                                .w_fill()
+                                .changed()
+                            {
+                                app.new_download.auto_filled = false;
+                            }
+                        });
+
+                    // Save to + Browse
+                    ui.container(Style::column().w_fill().gap(4))
+                        .children(|ui| {
+                            ui.text(s.new_download.save_to).text_size(12).muted();
+                            ui.container(Style::row().w_fill().gap(6)).children(|ui| {
+                                if ui
+                                    .text_input(&mut app.new_download.save_path)
+                                    .w_fill()
+                                    .changed()
+                                {
+                                    app.new_download.save_path_touched = true;
+                                }
+                                if ui.button(s.new_download.browse).outline().small().clicked() {
+                                    trigger_browse = true;
+                                }
+                            });
+                        });
+
+                    // Connections + Proxy (2 columns)
+                    ui.container(Style::row().w_fill().gap(10)).children(|ui| {
+                        ui.container(Style::column().w_fill().gap(4))
+                            .children(|ui| {
+                                ui.text(s.new_download.connections).text_size(12).muted();
+                                if ui
+                                    .select(&mut app.new_download.connections, &conn_options)
+                                    .w_fill()
+                                    .changed()
+                                {
+                                    app.new_download.connection_touched = true;
+                                }
+                            });
+                        ui.container(Style::column().w_fill().gap(4))
+                            .children(|ui| {
+                                ui.text(s.new_download.proxy).text_size(12).muted();
+                                if ui
+                                    .select(&mut app.new_download.proxy_name, &proxy_options)
+                                    .w_fill()
+                                    .changed()
+                                {
+                                    app.new_download.proxy_touched = true;
+                                    needs_probe_reschedule = true;
+                                }
+                            });
+                    });
+
+                    // Conditional HLS variant selector
+                    if !variant_options.is_empty() {
+                        ui.container(Style::column().w_fill().gap(4))
+                            .children(|ui| {
+                                ui.text(s.new_download.quality).text_size(12).muted();
+                                ui.select(
+                                    &mut app.new_download.selected_variant_uri,
+                                    &variant_options,
+                                )
+                                .w_fill();
+                            });
+                    }
+
+                    // Collapsible Request Headers
+                    ui.container(Style::column().w_fill().gap(6))
+                        .children(|ui| {
+                            ui.container(Style::row().w_fill().items_center().gap(8))
+                                .children(|ui| {
+                                    ui.text(s.headers.title).text_size(12).muted();
+                                    let toggle_lbl = if app.new_download.show_headers {
+                                        s.headers.hide
+                                    } else {
+                                        s.headers.show
+                                    };
+                                    if ui.button(toggle_lbl).outline().small().clicked() {
+                                        app.new_download.show_headers =
+                                            !app.new_download.show_headers;
+                                    }
+                                    if !app.new_download.show_headers && header_count > 0 {
+                                        ui.text(
+                                            s.headers
+                                                .sent_note
+                                                .replace("{n}", &header_count.to_string()),
+                                        )
+                                        .text_size(11)
+                                        .muted();
+                                    }
+                                });
+
+                            if app.new_download.show_headers {
+                                ui.container(
+                                    Style::column()
+                                        .w_fill()
+                                        .p(8)
+                                        .rounded(6)
+                                        .border(1, theme::BORDER),
+                                )
+                                .children(|ui| {
+                                    let submitting = app.new_download.submitting;
+                                    if headers_editor::render(
+                                        &mut app.new_download.header_rows,
+                                        &mut app.new_download.headers_paste_open,
+                                        &mut app.new_download.headers_paste_buf,
+                                        submitting,
+                                        s,
+                                        ui,
+                                    ) {
+                                        needs_probe_reschedule = true;
+                                    }
+                                });
+                            }
+                        });
+
+                    // Probe Summary Card
+                    ui.container(
+                        Style::column()
+                            .w_fill()
+                            .gap(6)
+                            .p(10)
+                            .rounded(6)
+                            .bg(theme::MUTED_BG)
+                            .border(1, theme::BORDER),
+                    )
+                    .children(|ui| {
+                        if !app.new_download.url.starts_with("http")
+                            && app.new_download.probe_error.is_none()
+                        {
+                            ui.text(s.new_download.probe_idle).text_size(12).muted();
+                        } else if app.new_download.probing {
+                            ui.text(s.new_download.probing).text_size(12);
+                        } else if let Some(info) = &app.new_download.probe {
+                            let size_str = if info.file_size > 0 {
+                                format_bytes(info.file_size)
+                            } else {
+                                "—".to_string()
+                            };
+                            let type_str = if info.content_type.is_empty() {
+                                "—"
+                            } else {
+                                info.content_type.as_str()
+                            };
+                            let range_str = if info.supports_range {
+                                s.properties.yes
+                            } else {
+                                s.properties.no
+                            };
+                            let final_str = if info.final_url.is_empty() {
+                                app.new_download.url.as_str()
+                            } else {
+                                info.final_url.as_str()
+                            };
+
+                            probe_kv_row(ui, s.new_download.size, &size_str);
+                            probe_kv_row(ui, s.new_download.r#type, type_str);
+                            probe_kv_row(ui, s.new_download.range, range_str);
+                            probe_kv_row(ui, s.new_download.final_url, final_str);
+
+                            if html_trap {
+                                ui.text(s.new_download.html_trap_warning)
+                                    .text_size(12)
+                                    .text_color(theme::DANGER);
+                            }
+                        } else if let Some(err) = &app.new_download.probe_error {
+                            ui.text(s.new_download.probe_failed).text_size(12);
+                            ui.text(err).text_size(12).text_color(theme::DANGER);
+                            ui.text(s.new_download.probe_failed_hint)
+                                .text_size(12)
+                                .muted();
+                        }
+                    });
+
+                    if let Some(err) = &app.new_download.submit_error {
+                        ui.text(format!("{}: {err}", s.download_error.failed))
+                            .text_size(12)
+                            .text_color(theme::DANGER);
+                    }
+                });
+        });
+
+        // Footer Actions
+        let can_submit = !app.new_download.url.is_empty() && !app.new_download.submitting;
+        ui.container(
+            Style::row()
+                .w_fill()
+                .justify_end()
+                .gap(8)
+                .pt(8)
+                .border_t(1, theme::BORDER),
+        )
+        .children(|ui| {
+            if ui
+                .button(s.new_download.later)
+                .outline()
+                .small()
+                .disabled(!can_submit)
+                .clicked()
+            {
+                submit_paused = Some(true);
+            }
+            let dl_lbl = if app.new_download.submitting {
+                s.new_download.starting
+            } else {
+                s.new_download.download
+            };
+            if ui
+                .button(dl_lbl)
+                .primary()
+                .small()
+                .disabled(!can_submit)
+                .clicked()
+            {
+                submit_paused = Some(false);
+            }
+        });
+    });
+
+    if needs_probe_reschedule {
+        app.new_download.schedule_probe_if_needed();
+    }
+
+    if url_submitted && app.new_download.url.starts_with("http") {
+        let probed_current = app.new_download.last_probe_key
+            == app.new_download.current_probe_key()
+            && app.new_download.probe.is_some()
+            && !app.new_download.probing;
+        if probed_current {
+            submit_paused = Some(false);
+        } else {
+            app.spawn_probe();
+        }
+    }
+
+    if trigger_browse {
+        let initial = app.new_download.save_path.clone();
+        app.spawn_folder_picker(
+            FolderPickerTarget::NewDownloadSavePath,
+            s.new_download.save_to,
+            &initial,
+        );
+    }
+
+    if let Some(paused) = submit_paused {
+        app.spawn_start_download(paused);
+    }
+}
+
+fn probe_kv_row(ui: &mut Ui<'_>, label: &str, value: &str) {
+    ui.container(Style::row().w_fill().gap(8).overflow_hidden())
+        .children(|ui| {
+            ui.container(Style::row().w(90)).children(|ui| {
+                ui.text(label).text_size(12).muted();
+            });
+            ui.text(value).text_size(12).truncate().w_fill();
+        });
+}
