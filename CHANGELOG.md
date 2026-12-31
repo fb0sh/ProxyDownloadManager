@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-31
+
 ### Changed
 
 - 全面重构为纯 Rust + CPUI (`0.5.0`) 原生桌面应用：拆分为无 GUI 依赖的 `crates/pdm-core` 与原生界面 `crates/pdm-app`，彻底移除 Tauri 2、WebView 与 React/Node/Vite 前端工程，忠实保留主窗口、独立新建下载窗、下载详情窗与 5 个弹窗布局及系统托盘/全局快捷键/单实例/中英双语体验
