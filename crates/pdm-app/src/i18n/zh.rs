@@ -184,6 +184,8 @@ pub const ZH: Strings = Strings {
         checking: "检查中...",
         up_to_date: "已是最新版本！",
         download_update: "下载",
+        update_and_restart: "更新并重启",
+        updating: "正在更新…",
         release_page: "查看发布页面",
         no_proxy: "无代理",
         update_check_failed: "检查更新失败",

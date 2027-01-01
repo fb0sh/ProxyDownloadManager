@@ -1,3 +1,4 @@
+use crate::self_update::RelaunchTarget;
 use cpui::Waker;
 use pdm_core::event_bus::CoreEvent;
 use pdm_core::types::{DownloadItem, PendingDownloadRequest, ProbeInfo};
@@ -47,6 +48,11 @@ pub enum UiMsg {
         error: Option<String>,
     },
     UpdateCheckResult(Result<UpdateInfo, String>),
+    UpdateInstallProgress {
+        downloaded: u64,
+        total: u64,
+    },
+    UpdateInstallResult(Result<RelaunchTarget, String>),
     LogsLoaded(Result<Vec<String>, String>),
     DetailsControlResult {
         id: u64,

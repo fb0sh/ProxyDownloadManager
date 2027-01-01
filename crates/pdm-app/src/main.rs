@@ -6,6 +6,7 @@ use pdm_app::bridge::{UiMsg, UiSender};
 use pdm_app::desktop::{self, APP_ID, SILENT_START_ARG};
 use pdm_app::file_icon::FileIconService;
 use pdm_app::i18n::Lang;
+use pdm_app::self_update::{self, AFTER_UPDATE_ARG};
 use pdm_core::download_manager::DownloadManager;
 use pdm_core::event_bus::{CoreEvent, EventBus};
 use pdm_core::logger::Logger;
@@ -21,25 +22,45 @@ use tokio::sync::mpsc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let silent_start = std::env::args().any(|arg| arg == SILENT_START_ARG);
+    let after_update = std::env::args().any(|arg| arg == AFTER_UPDATE_ARG);
 
-    let single_instance = match SingleInstance::acquire(APP_ID) {
-        Ok(Acquired::Held(inst)) => Some(inst),
-        Ok(Acquired::Forwarded) => return Ok(()),
-        Err(e) => {
-            eprintln!("[ProxyDM] SingleInstance unavailable ({e}), continuing");
-            None
+    let single_instance = {
+        let max_attempts = if after_update { 30 } else { 1 };
+        let mut held = None;
+        for attempt in 0..max_attempts {
+            match SingleInstance::acquire(APP_ID) {
+                Ok(Acquired::Held(inst)) => {
+                    held = Some(inst);
+                    break;
+                }
+                Ok(Acquired::Forwarded) => {
+                    if attempt + 1 < max_attempts {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        continue;
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    eprintln!("[ProxyDM] SingleInstance unavailable ({e}), continuing");
+                    break;
+                }
+            }
         }
+        held
     };
 
     pdm_core::logger::init_log();
     log::info!("ProxyDownloadManager v{} starting (CPUI)", VERSION);
 
+    if let Ok(cur_exe) = std::env::current_exe() {
+        self_update::cleanup_old_backup(&cur_exe, after_update);
+    }
+
     #[cfg(target_os = "macos")]
-    {
-        desktop::hide_from_dock();
-        if let Err(e) = desktop::deploy_extensions(VERSION) {
-            log::error!("[ProxyDM] Failed to deploy browser extensions: {e}");
-        }
+    desktop::hide_from_dock();
+
+    if let Err(e) = desktop::deploy_extensions(VERSION) {
+        log::error!("[ProxyDM] Failed to deploy browser extensions: {e}");
     }
 
     let settings_svc = Arc::new(SettingsService::new());

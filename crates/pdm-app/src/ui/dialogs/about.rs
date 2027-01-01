@@ -1,11 +1,13 @@
 use crate::app::{AboutDialogState, PdmApp, VERSION};
 use crate::desktop;
+use crate::model::format::format_bytes;
 use crate::ui::theme;
 use cpui::{IconName, Style, Ui};
 
 pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> bool {
     let s = app.s();
     let mut trigger_check = false;
+    let mut install_req: Option<(String, String)> = None;
     let mut download_url: Option<String> = None;
 
     let mut proxy_names: Vec<String> = app.settings.proxies.keys().cloned().collect();
@@ -15,6 +17,8 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
     for name in &proxy_names {
         proxy_options.push((name.clone(), name.clone()));
     }
+
+    let busy = st.checking || st.installing;
 
     ui.container(Style::column().w_fill().gap(10))
         .children(|ui| {
@@ -34,6 +38,7 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
                 .children(|ui| {
                     ui.select(&mut st.proxy_name, &proxy_options)
                         .small()
+                        .disabled(busy)
                         .w_fill();
                     let btn_label = if st.checking {
                         s.about.checking
@@ -45,7 +50,7 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
                         .outline()
                         .small()
                         .icon(IconName::Refresh)
-                        .disabled(st.checking)
+                        .disabled(busy)
                         .clicked()
                     {
                         trigger_check = true;
@@ -83,17 +88,72 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
                         .font_semibold();
 
                         if let Some(rec) = info.assets.iter().find(|a| a.recommended) {
-                            if ui
-                                .button(format!("{} ({})", s.about.download_update, rec.name))
-                                .primary()
-                                .small()
-                                .clicked()
-                            {
-                                download_url = Some(rec.url.clone());
+                            let primary_lbl = if st.installing {
+                                s.about.updating.to_string()
+                            } else {
+                                format!("{} ({})", s.about.update_and_restart, rec.name)
+                            };
+                            ui.container(Style::row().w_fill().items_center().gap(6))
+                                .children(|ui| {
+                                    if ui
+                                        .button(primary_lbl)
+                                        .primary()
+                                        .small()
+                                        .disabled(busy)
+                                        .clicked()
+                                    {
+                                        install_req = Some((rec.url.clone(), rec.name.clone()));
+                                    }
+                                    if ui
+                                        .button(s.about.download_update)
+                                        .outline()
+                                        .small()
+                                        .disabled(busy)
+                                        .clicked()
+                                    {
+                                        download_url = Some(rec.url.clone());
+                                    }
+                                });
+                        }
+
+                        if st.installing {
+                            if let Some((done, total)) = st.install_progress {
+                                let frac = if total > 0 {
+                                    (done as f64 / total as f64).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                ui.container(Style::column().w_fill().gap(4))
+                                    .children(|ui| {
+                                        if total > 0 {
+                                            ui.progress(frac).w_fill();
+                                        }
+                                        let msg = if total > 0 {
+                                            format!(
+                                                "{} {} / {}",
+                                                s.about.updating,
+                                                format_bytes(done),
+                                                format_bytes(total)
+                                            )
+                                        } else {
+                                            format!("{} {}", s.about.updating, format_bytes(done))
+                                        };
+                                        ui.text(msg)
+                                            .text_size(11.5)
+                                            .tabular_nums(true)
+                                            .text_color(theme::MUTED_FG);
+                                    });
                             }
                         }
+
                         for asset in info.assets.iter().filter(|a| !a.recommended) {
-                            if ui.button(&asset.name).outline().small().clicked() {
+                            if ui
+                                .button(&asset.name)
+                                .outline()
+                                .small()
+                                .disabled(busy)
+                                .clicked()
+                            {
                                 download_url = Some(asset.url.clone());
                             }
                         }
@@ -127,6 +187,13 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
         st.checking = true;
         st.error = None;
         app.spawn_update_check(st.proxy_name.clone());
+    }
+
+    if let Some((url, name)) = install_req {
+        st.installing = true;
+        st.install_progress = Some((0, 0));
+        st.error = None;
+        app.spawn_install_update(url, name, st.proxy_name.clone());
     }
 
     if let Some(url) = download_url {

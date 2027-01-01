@@ -177,6 +177,8 @@ impl SettingsDialogState {
 pub struct AboutDialogState {
     pub proxy_name: String,
     pub checking: bool,
+    pub installing: bool,
+    pub install_progress: Option<(u64, u64)>,
     pub update_info: Option<UpdateInfo>,
     pub error: Option<String>,
 }
@@ -869,6 +871,27 @@ impl PdmApp {
         });
     }
 
+    pub fn spawn_install_update(&self, url: String, asset_name: String, proxy_name: String) {
+        let settings = self.settings_svc.clone();
+        let network = self.network_svc.clone();
+        let sender = self.sender.clone();
+        self.rt.spawn(async move {
+            let progress_sender = sender.clone();
+            let res = crate::self_update::download_and_install_update(
+                &settings,
+                &network,
+                &proxy_name,
+                &url,
+                &asset_name,
+                move |downloaded, total| {
+                    progress_sender.send(UiMsg::UpdateInstallProgress { downloaded, total });
+                },
+            )
+            .await;
+            sender.send(UiMsg::UpdateInstallResult(res));
+        });
+    }
+
     pub fn spawn_read_logs(&self, max_lines: usize) {
         let sender = self.sender.clone();
         self.rt.spawn_blocking(move || {
@@ -1151,6 +1174,34 @@ impl PdmApp {
                         }
                     }
                 }
+                UiMsg::UpdateInstallProgress { downloaded, total } => {
+                    if let Some(ActiveDialog::About(st)) = &mut self.active_dialog {
+                        st.install_progress = Some((downloaded, total));
+                    }
+                }
+                UiMsg::UpdateInstallResult(res) => match res {
+                    Ok(relaunch) => {
+                        // Release the OS single-instance lock BEFORE spawning the updated binary
+                        // so the new process acquires it immediately instead of forwarding back.
+                        self.single_instance = None;
+                        if let Err(e) = relaunch.spawn() {
+                            if let Some(ActiveDialog::About(st)) = &mut self.active_dialog {
+                                st.installing = false;
+                                st.install_progress = None;
+                                st.error = Some(e);
+                            }
+                        } else {
+                            self.request_quit();
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(ActiveDialog::About(st)) = &mut self.active_dialog {
+                            st.installing = false;
+                            st.install_progress = None;
+                            st.error = Some(e);
+                        }
+                    }
+                },
                 UiMsg::LogsLoaded(res) => {
                     if let Some(ActiveDialog::Log(st)) = &mut self.active_dialog {
                         st.loading = false;

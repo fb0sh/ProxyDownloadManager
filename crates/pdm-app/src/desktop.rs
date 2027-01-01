@@ -10,6 +10,8 @@ pub const RELEASES_URL: &str = "https://github.com/fb0sh/ProxyDownloadManager/re
 const EXTENSION_BROWSERS: &[&str] = &["chrome", "edge", "firefox"];
 const DEPLOY_STAMP: &str = ".deployed-version";
 
+include!(concat!(env!("OUT_DIR"), "/embedded_extensions.rs"));
+
 #[cfg(any(target_os = "macos", test))]
 const MACOS_TRAY_ICON_SIZE: u32 = 36;
 #[cfg(any(target_os = "macos", test))]
@@ -261,50 +263,92 @@ fn dev_workspace_root() -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Extract embedded chrome/edge/firefox extension files into `target_dir` whenever
+/// the version stamp is missing/stale or any browser folder is incomplete.
+pub fn sync_embedded_extensions(
+    entries: &[(&str, &[u8])],
+    target_dir: &Path,
+    version: &str,
+) -> Result<bool, String> {
+    if entries.is_empty() {
+        return Err("No embedded browser extensions available".to_string());
+    }
+    let stamp_path = target_dir.join(DEPLOY_STAMP);
+    let current = std::fs::read_to_string(&stamp_path).unwrap_or_default();
+    let manifests_present = EXTENSION_BROWSERS
+        .iter()
+        .all(|name| target_dir.join(name).join("manifest.json").is_file());
+    if current.trim() == version && manifests_present {
+        return Ok(false);
+    }
+
+    std::fs::create_dir_all(target_dir).map_err(|e| e.to_string())?;
+    for name in EXTENSION_BROWSERS {
+        let dst = target_dir.join(name);
+        if dst.exists() {
+            let _ = std::fs::remove_dir_all(&dst);
+        }
+    }
+
+    for (rel, bytes) in entries {
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!("Refusing unsafe embedded extension path: {rel}"));
+        }
+        let dst = target_dir.join(rel_path);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&dst, bytes).map_err(|e| e.to_string())?;
+    }
+
+    std::fs::write(&stamp_path, version).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 pub fn deploy_extensions(version: &str) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let src_dir = find_extensions_source_from(&exe, dev_workspace_root().as_deref())
-        .ok_or_else(|| "Extensions directory not found".to_string())?;
 
-    #[cfg(target_os = "macos")]
-    {
-        let target_dir = app_data_dir().join("extensions");
-        match sync_extension_dirs(&src_dir, &target_dir, version) {
-            Ok(true) => log::info!("[ProxyDM] refreshed browser extensions to v{}", version),
+    // If a portable `extensions/` folder sits right beside the executable (e.g. Linux .tar.gz),
+    // prefer it on non-macOS so portable directories stay self-contained.
+    #[cfg(not(target_os = "macos"))]
+    if let Some(beside) = exe.parent().map(|d| d.join("extensions")) {
+        if beside.is_dir() {
+            return Ok(beside.to_string_lossy().to_string());
+        }
+    }
+
+    // Otherwise extract/sync the embedded extensions into the user's app data directory
+    // (works seamlessly for single-file Windows .exe, macOS .app, and standalone Linux binaries).
+    let target_dir = app_data_dir().join("extensions");
+    if !EMBEDDED_EXTENSIONS.is_empty() {
+        match sync_embedded_extensions(EMBEDDED_EXTENSIONS, &target_dir, version) {
+            Ok(true) => log::info!(
+                "[ProxyDM] deployed embedded browser extensions v{}",
+                version
+            ),
             Ok(false) => log::info!("[ProxyDM] browser extensions already at v{}", version),
-            Err(e) => log::error!("[ProxyDM] extension sync failed: {}", e),
+            Err(e) => {
+                log::error!("[ProxyDM] embedded extension sync failed: {}", e);
+                return Err(e);
+            }
         }
         return Ok(target_dir.to_string_lossy().to_string());
     }
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = version;
-        Ok(src_dir.to_string_lossy().to_string())
-    }
+    // Fallback: sync from filesystem resource directory if available
+    let src_dir = find_extensions_source_from(&exe, dev_workspace_root().as_deref())
+        .ok_or_else(|| "Extensions directory not found".to_string())?;
+    sync_extension_dirs(&src_dir, &target_dir, version)?;
+    Ok(target_dir.to_string_lossy().to_string())
 }
 
 pub fn resolve_extensions_dir(version: &str) -> Result<String, String> {
-    #[cfg(target_os = "macos")]
-    {
-        let target = app_data_dir().join("extensions");
-        if target.is_dir() {
-            return Ok(target.to_string_lossy().to_string());
-        }
-        return deploy_extensions(version);
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = version;
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        find_extensions_source_from(&exe, dev_workspace_root().as_deref())
-            .map(|p| p.to_string_lossy().to_string())
-            .ok_or_else(|| {
-                "Extensions directory not found. Download the extension zip from the Releases page."
-                    .to_string()
-            })
-    }
+    deploy_extensions(version)
 }
 
 pub fn open_file(path: &str) -> Result<(), String> {
@@ -440,6 +484,37 @@ mod tests {
         assert!(parse_shortcut_compat("Ctrl+Shift+J").is_some());
         assert!(parse_shortcut_compat("Ctrl+Alt+J").is_some());
         assert!(parse_shortcut_compat("").is_none());
+    }
+
+    #[test]
+    fn embedded_extensions_include_all_three_browsers_and_sync_cleanly() {
+        assert!(EMBEDDED_EXTENSIONS
+            .iter()
+            .any(|(p, _)| *p == "chrome/manifest.json"));
+        assert!(EMBEDDED_EXTENSIONS
+            .iter()
+            .any(|(p, _)| *p == "edge/manifest.json"));
+        assert!(EMBEDDED_EXTENSIONS
+            .iter()
+            .any(|(p, _)| *p == "firefox/manifest.json"));
+
+        let tmp = std::env::temp_dir().join(format!("pdm_ext_embed_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert!(sync_embedded_extensions(EMBEDDED_EXTENSIONS, &tmp, "0.24.3").unwrap());
+        assert!(tmp.join("chrome/manifest.json").is_file());
+        assert!(tmp.join("edge/manifest.json").is_file());
+        assert!(tmp.join("firefox/manifest.json").is_file());
+        // Same version skips re-extraction
+        assert!(!sync_embedded_extensions(EMBEDDED_EXTENSIONS, &tmp, "0.24.3").unwrap());
+        // Missing manifest triggers recovery even at same version
+        fs::remove_file(tmp.join("chrome/manifest.json")).unwrap();
+        assert!(sync_embedded_extensions(EMBEDDED_EXTENSIONS, &tmp, "0.24.3").unwrap());
+        assert!(tmp.join("chrome/manifest.json").is_file());
+        // Rejects path traversal entries
+        assert!(sync_embedded_extensions(&[("../evil", b"x")], &tmp, "0.24.4").is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[cfg(not(target_os = "macos"))]

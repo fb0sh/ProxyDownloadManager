@@ -184,6 +184,8 @@ pub const EN: Strings = Strings {
         checking: "Checking...",
         up_to_date: "You're up to date!",
         download_update: "Download",
+        update_and_restart: "Update & Restart",
+        updating: "Updating...",
         release_page: "View Release Page",
         no_proxy: "No proxy",
         update_check_failed: "Failed to check for updates",

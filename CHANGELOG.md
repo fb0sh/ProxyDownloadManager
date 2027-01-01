@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- 支持应用内一键自更新（「关于」弹窗点击「更新并重启」通过已选代理下载新版并原地 `.old` 替换重启，新版启动后自动清理残留 `.old` 备份，支持 Windows `.exe` / macOS `.app.zip` / Linux `.tar.gz`）
+- 编译期将 Chrome / Edge / Firefox 浏览器扩展内嵌进可执行文件，启动或打开「浏览器」弹窗时按版本戳自动同步释放到应用数据目录，解决单文件 `.exe` 找不到扩展目录的问题
+
+### Changed
+
+- 更新全平台应用图标（Windows `.ico`、macOS `.icns`、窗口与托盘 PNG）及 Chrome / Edge / Firefox 浏览器扩展图标为与 Winc 浅色主题一致的蓝色渐变圆角风格（禁用态为柔和冷灰）
+
 ## [0.24.2] - 2026-12-31
 
 ### Changed

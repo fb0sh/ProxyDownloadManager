@@ -245,6 +245,8 @@ pub struct AboutStrings {
     pub checking: &'static str,
     pub up_to_date: &'static str,
     pub download_update: &'static str,
+    pub update_and_restart: &'static str,
+    pub updating: &'static str,
     pub release_page: &'static str,
     pub no_proxy: &'static str,
     pub update_check_failed: &'static str,
