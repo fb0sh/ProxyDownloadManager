@@ -16,10 +16,9 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
     ui.container(
         Style::column()
             .w_fill()
-            .rounded(7)
+            .rounded(8)
             .bg(theme::BG)
-            .border(1, theme::BORDER)
-            .overflow_hidden(),
+            .border(1, theme::BORDER),
     )
     .children(|ui| {
         // Table Header
@@ -150,44 +149,47 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
                 ui.container(Style::row().w_fill().gap(8)).children(|ui| {
                     ui.container(Style::column().w_fill().gap(4))
                         .children(|ui| {
-                            ui.text(s.settings.name).text_size(12).muted();
-                            ui.text_input(&mut st.proxy_form.name).w_fill();
+                            ui.text(s.settings.name).text_size(11).muted();
+                            ui.text_input(&mut st.proxy_form.name).small().w_fill();
                         });
                     ui.container(Style::column().w_fill().gap(4))
                         .children(|ui| {
-                            ui.text(s.settings.r#type).text_size(12).muted();
+                            ui.text(s.settings.r#type).text_size(11).muted();
                             let proto_opts = [
                                 (ProxyProtocol::Socks5, "SOCKS5"),
                                 (ProxyProtocol::Http, "HTTP"),
                                 (ProxyProtocol::Https, "HTTPS"),
                             ];
-                            ui.select(&mut st.proxy_form.protocol, &proto_opts).w_fill();
+                            ui.select(&mut st.proxy_form.protocol, &proto_opts)
+                                .small()
+                                .w_fill();
                         });
                 });
 
                 ui.container(Style::row().w_fill().gap(8)).children(|ui| {
                     ui.container(Style::column().w_fill().gap(4))
                         .children(|ui| {
-                            ui.text("Host").text_size(12).muted();
-                            ui.text_input(&mut st.proxy_form.host).w_fill();
+                            ui.text("Host").text_size(11).muted();
+                            ui.text_input(&mut st.proxy_form.host).small().w_fill();
                         });
                     ui.container(Style::column().w_fill().gap(4))
                         .children(|ui| {
-                            ui.text("Port").text_size(12).muted();
-                            ui.text_input(&mut st.proxy_form.port).w_fill();
+                            ui.text("Port").text_size(11).muted();
+                            ui.text_input(&mut st.proxy_form.port).small().w_fill();
                         });
                 });
 
                 ui.container(Style::row().w_fill().gap(8)).children(|ui| {
                     ui.container(Style::column().w_fill().gap(4))
                         .children(|ui| {
-                            ui.text(s.settings.username).text_size(12).muted();
-                            ui.text_input(&mut st.proxy_form.username).w_fill();
+                            ui.text(s.settings.username).text_size(11).muted();
+                            ui.text_input(&mut st.proxy_form.username).small().w_fill();
                         });
                     ui.container(Style::column().w_fill().gap(4))
                         .children(|ui| {
-                            ui.text(s.settings.password).text_size(12).muted();
+                            ui.text(s.settings.password).text_size(11).muted();
                             ui.text_input(&mut st.proxy_form.password)
+                                .small()
                                 .password()
                                 .w_fill();
                         });

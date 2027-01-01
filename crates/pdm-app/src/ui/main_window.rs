@@ -16,11 +16,11 @@ use cpui::{IconName, Style, Ui};
 use pdm_core::types::{DownloadItem, DownloadStatus};
 use std::time::Duration;
 
-const COL_CHECK_W: f32 = 32.0;
-const COL_SIZE_W: f32 = 148.0;
-const COL_STATUS_W: f32 = 184.0;
-const COL_SPEED_W: f32 = 98.0;
-const COL_REMAIN_W: f32 = 98.0;
+const COL_CHECK_W: f32 = 30.0;
+const COL_SIZE_W: f32 = 144.0;
+const COL_STATUS_W: f32 = 176.0;
+const COL_SPEED_W: f32 = 96.0;
+const COL_REMAIN_W: f32 = 96.0;
 const COL_PROXY_W: f32 = 104.0;
 
 #[derive(Debug)]
@@ -92,327 +92,276 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     let mut new_global_rate: Option<u64> = None;
 
     let bar = ui.title_bar_insets();
+    let left_inset = (bar.left - theme::ISLAND_MARGIN).max(12.0);
 
-    // Winc window frame backdrop
-    ui.container(Style::column().w_fill().h_fill().bg(theme::FRAME_BG))
+    // Winc window frame: 6px #E9EBEF margin on top/left/right, 26px status bar on bottom
+    ui.container(
+        Style::column()
+            .w_fill()
+            .h_fill()
+            .bg(theme::FRAME_BG)
+            .pt(theme::ISLAND_MARGIN)
+            .px(theme::ISLAND_MARGIN),
+    )
+    .children(|ui| {
+        // ── Winc Floating White Island Card (starts 6px from top, NO harsh outer border) ──
+        ui.container(
+            Style::column()
+                .w_fill()
+                .h_fill()
+                .rounded(theme::RADIUS_ISLAND)
+                .bg(theme::CARD_BG)
+                .overflow_hidden(),
+        )
         .children(|ui| {
-            // ── 0. Integrated Title Bar (Winc chrome on frame_bg) ──────────
+            // ── 1. Winc Integrated Top Bar INSIDE the white island card (40px) ──
+            let (_, top_resp) = ui
+                .container(
+                    Style::row()
+                        .w_fill()
+                        .h(theme::TOP_BAR_H)
+                        .items_center()
+                        .pl(left_inset)
+                        .pr(10)
+                        .gap(8),
+                )
+                .drag_window()
+                .children_with_response(|ui| {
+                    // App mark + title
+                    ui.icon(IconName::DownloadLine)
+                        .size(15)
+                        .text_color(theme::PRIMARY);
+                    ui.text("ProxyDownloadManager")
+                        .text_size(12.5)
+                        .font_semibold()
+                        .text_color(theme::FG);
+
+                    // Subtle vertical separator
+                    ui.container(Style::row().w(1).h(14).mx(4).bg(theme::BORDER));
+
+                    // Winc-style top-bar segmented filter pills (26px)
+                    ui.segmented(&mut app.filter).small().children(|group| {
+                        group
+                            .item(StatusFilter::All, s.sidebar.all)
+                            .badge(counts.all);
+                        group
+                            .item(StatusFilter::Downloading, s.sidebar.downloading)
+                            .badge(counts.downloading);
+                        group
+                            .item(StatusFilter::Completed, s.sidebar.completed)
+                            .badge(counts.completed);
+                        group
+                            .item(StatusFilter::Incomplete, s.sidebar.incomplete)
+                            .badge(counts.incomplete);
+                    });
+
+                    ui.spacer();
+
+                    // Quiet Winc right-side utility icon buttons (hover pill + tooltip)
+                    if theme::winc_icon_btn(ui, IconName::FileText, s.toolbar.log, 26.0) {
+                        open_log = true;
+                    }
+                    if theme::winc_icon_btn(ui, IconName::Globe, s.toolbar.extension, 26.0) {
+                        open_extension = true;
+                    }
+                    if theme::winc_icon_btn(ui, IconName::Info, s.toolbar.about, 26.0) {
+                        open_about = true;
+                    }
+                    if theme::winc_icon_btn(ui, IconName::Gear, s.toolbar.settings, 26.0) {
+                        open_settings = true;
+                    }
+
+                    #[cfg(not(target_os = "macos"))]
+                    ui.container(Style::row().w(1).h(14).mx(2).bg(theme::BORDER));
+
+                    // Winc native-style window controls (— □ ×) inside the top-right of the card
+                    theme::winc_window_controls(ui, true);
+                });
+            if top_resp.double_clicked() {
+                ui.set_window_maximized(!ui.window_maximized());
+            }
+
+            // ── 2. Unified Action + Search Bar (all 26px small controls) ────
             ui.container(
                 Style::row()
                     .w_fill()
-                    .h(bar.height.max(36.0))
                     .items_center()
-                    .pl(bar.left.max(12.0))
-                    .pr(bar.right.max(12.0))
-                    .gap(8),
+                    .gap(4)
+                    .px(12)
+                    .pt(2)
+                    .pb(9)
+                    .border_b(1, theme::BORDER),
             )
-            .drag_window()
             .children(|ui| {
-                ui.icon(IconName::Download)
-                    .size(14)
-                    .text_color(theme::PRIMARY);
-                ui.text("ProxyDownloadManager")
-                    .text_size(12)
-                    .font_semibold()
-                    .text_color(theme::FG);
-                ui.container(
-                    Style::row()
-                        .px(6)
-                        .py(1)
-                        .rounded(5)
-                        .bg(theme::BG.alpha(0.65))
-                        .border(1, theme::CARD_BORDER),
-                )
-                .children(|ui| {
-                    ui.text(format!("v{VERSION}"))
-                        .text_size(10)
-                        .tabular_nums(true)
-                        .text_color(theme::MUTED_FG);
-                });
+                if ui
+                    .button(s.toolbar.new)
+                    .primary()
+                    .small()
+                    .icon(IconName::Plus)
+                    .clicked()
+                {
+                    open_new = true;
+                }
+
+                ui.container(Style::row().w(1).h(16).mx(4).bg(theme::BORDER));
+
+                if ui
+                    .button(s.toolbar.resume)
+                    .ghost()
+                    .small()
+                    .icon(IconName::Play)
+                    .disabled(!has_paused_selected)
+                    .clicked()
+                {
+                    resume_selected = true;
+                }
+                if ui
+                    .button(s.download_row.pause)
+                    .ghost()
+                    .small()
+                    .icon(IconName::Pause)
+                    .disabled(!has_downloading_selected)
+                    .clicked()
+                {
+                    pause_selected = true;
+                }
+                if ui
+                    .button(s.toolbar.delete)
+                    .ghost()
+                    .small()
+                    .icon(IconName::Trash)
+                    .disabled(!has_deletable)
+                    .clicked()
+                {
+                    delete_selected = true;
+                }
+
+                ui.container(Style::row().w(1).h(16).mx(4).bg(theme::BORDER));
+
+                // Global rate limit selector
+                ui.container(Style::row().items_center().gap(5))
+                    .children(|ui| {
+                        ui.icon(IconName::Timer)
+                            .size(13)
+                            .text_color(theme::MUTED_FG);
+                        let mut rate = app.settings.global_rate_limit;
+                        let rate_options: [(u64, &str); 5] = [
+                            (0, s.rate_limit.unlimited),
+                            (256 * 1024, "256 KB/s"),
+                            (1024 * 1024, "1 MB/s"),
+                            (5 * 1024 * 1024, "5 MB/s"),
+                            (10 * 1024 * 1024, "10 MB/s"),
+                        ];
+                        if ui.select(&mut rate, &rate_options).small().w(108).changed() {
+                            new_global_rate = Some(rate);
+                        }
+                    });
+
                 ui.spacer();
+
+                ui.text_input(&mut app.query)
+                    .small()
+                    .icon(IconName::Search)
+                    .placeholder(s.sidebar.search)
+                    .w(196)
+                    .clearable();
+
+                let type_label = type_filter_label(app.type_filter, s);
+                let trigger = ui
+                    .button(type_label)
+                    .outline()
+                    .small()
+                    .icon(IconName::Filter)
+                    .icon_end(IconName::ChevronDown)
+                    .response();
+                ui.dropdown_menu(&trigger).children(|ui| {
+                    for kind in TypeFilter::ALL {
+                        let lbl = type_filter_label(kind, s);
+                        if ui.menu_item(lbl).clicked() {
+                            app.type_filter = kind;
+                        }
+                    }
+                });
             });
 
-            // ── Winc Floating Island Card ──────────────────────────────────
-            ui.container(
-                Style::column()
-                    .w_fill()
-                    .h_fill()
-                    .mx(8)
-                    .rounded(10)
-                    .bg(theme::CARD_BG)
-                    .border(1, theme::CARD_BORDER)
-                    .overflow_hidden(),
-            )
-            .children(|ui| {
-                // ── 1. Top Toolbar ──────────────────────────────────────────
-                ui.container(
-                    Style::row()
-                        .w_fill()
-                        .items_center()
-                        .gap(6)
-                        .px(10)
-                        .py(8)
-                        .bg(theme::CARD_BG)
-                        .border_b(1, theme::BORDER),
-                )
-                .children(|ui| {
-                    if ui
-                        .button(s.toolbar.new)
-                        .primary()
-                        .small()
-                        .icon(IconName::Plus)
-                        .clicked()
-                    {
-                        open_new = true;
-                    }
-                    if ui
-                        .button(s.toolbar.resume)
-                        .outline()
-                        .small()
-                        .icon(IconName::Play)
-                        .disabled(!has_paused_selected)
-                        .clicked()
-                    {
-                        resume_selected = true;
-                    }
-                    if ui
-                        .button(s.download_row.pause)
-                        .outline()
-                        .small()
-                        .icon(IconName::Stop)
-                        .disabled(!has_downloading_selected)
-                        .clicked()
-                    {
-                        pause_selected = true;
-                    }
-                    if ui
-                        .button(s.toolbar.delete)
-                        .danger()
-                        .small()
-                        .icon(IconName::Trash)
-                        .disabled(!has_deletable)
-                        .clicked()
-                    {
-                        delete_selected = true;
-                    }
+            // ── 3. Download Table (Winc clean list with rounded inset rows) ─
+            let filtered_ids: Vec<u64> =
+                apply_filter(&app.downloads, app.filter, &app.query, app.type_filter)
+                    .into_iter()
+                    .map(|d| d.id)
+                    .collect();
+            app.selection.retain_visible(&filtered_ids);
 
-                    // Hairline toolbar separator
-                    ui.container(Style::row().w(1).h(18).mx(4).bg(theme::BORDER));
-
-                    // Global rate limit selector
-                    ui.container(Style::row().items_center().gap(6))
-                        .children(|ui| {
-                            ui.icon(IconName::Timer)
-                                .size(14)
-                                .text_color(theme::MUTED_FG);
-                            let mut rate = app.settings.global_rate_limit;
-                            let rate_options: [(u64, &str); 5] = [
-                                (0, s.rate_limit.unlimited),
-                                (256 * 1024, "256 KB/s"),
-                                (1024 * 1024, "1 MB/s"),
-                                (5 * 1024 * 1024, "5 MB/s"),
-                                (10 * 1024 * 1024, "10 MB/s"),
-                            ];
-                            if ui.select(&mut rate, &rate_options).w(120).changed() {
-                                new_global_rate = Some(rate);
-                            }
-                        });
-
-                    ui.spacer();
-
-                    if ui
-                        .button(s.toolbar.log)
-                        .ghost()
-                        .small()
-                        .icon(IconName::FileText)
-                        .clicked()
-                    {
-                        open_log = true;
-                    }
-                    if ui
-                        .button(s.toolbar.settings)
-                        .ghost()
-                        .small()
-                        .icon(IconName::Gear)
-                        .clicked()
-                    {
-                        open_settings = true;
-                    }
-                    if ui
-                        .button(s.toolbar.extension)
-                        .ghost()
-                        .small()
-                        .icon(IconName::Globe)
-                        .clicked()
-                    {
-                        open_extension = true;
-                    }
-                    if ui
-                        .button(s.toolbar.about)
-                        .ghost()
-                        .small()
-                        .icon(IconName::Info)
-                        .clicked()
-                    {
-                        open_about = true;
-                    }
-                    if ui
-                        .button(s.toolbar.quit)
-                        .ghost()
-                        .small()
-                        .icon(IconName::LogOut)
-                        .clicked()
-                    {
-                        quit_clicked = true;
-                    }
-                });
-
-                // ── 2. Filter Bar (Winc Segmented Track + Search + Type) ────
-                ui.container(
-                    Style::row()
-                        .w_fill()
-                        .items_center()
-                        .gap(8)
-                        .px(10)
-                        .py(7)
-                        .bg(theme::CARD_BG)
-                        .border_b(1, theme::BORDER),
-                )
-                .children(|ui| {
-                    // Winc-style recessed segmented track with raised active pill
-                    ui.container(
-                        Style::row()
-                            .items_center()
-                            .gap(2)
-                            .p(2)
-                            .rounded(7)
-                            .bg(theme::SEGMENT_TRACK),
-                    )
-                    .children(|ui| {
-                        let filters = [
-                            (StatusFilter::All, s.sidebar.all, counts.all),
-                            (
-                                StatusFilter::Downloading,
-                                s.sidebar.downloading,
-                                counts.downloading,
-                            ),
-                            (
-                                StatusFilter::Completed,
-                                s.sidebar.completed,
-                                counts.completed,
-                            ),
-                            (
-                                StatusFilter::Incomplete,
-                                s.sidebar.incomplete,
-                                counts.incomplete,
-                            ),
-                        ];
-                        for (id, label, n) in filters {
-                            let active = app.filter == id;
-                            if winc_segment_tab(ui, label, Some(n), active) {
-                                app.filter = id;
-                            }
-                        }
-                    });
-
-                    ui.spacer();
-
-                    ui.text_input(&mut app.query)
-                        .placeholder(s.sidebar.search)
-                        .w(190)
-                        .clearable();
-
-                    let type_label = type_filter_label(app.type_filter, s);
-                    let trigger = ui
-                        .button(format!("{}: {type_label}", s.sidebar.filter))
-                        .outline()
-                        .small()
-                        .response();
-                    ui.dropdown_menu(&trigger).children(|ui| {
-                        for kind in TypeFilter::ALL {
-                            let lbl = type_filter_label(kind, s);
-                            if ui.menu_item(lbl).clicked() {
-                                app.type_filter = kind;
-                            }
-                        }
-                    });
-                });
-
-                // ── 3. Download Table ───────────────────────────────────────
-                let filtered_ids: Vec<u64> =
-                    apply_filter(&app.downloads, app.filter, &app.query, app.type_filter)
-                        .into_iter()
-                        .map(|d| d.id)
-                        .collect();
-                app.selection.retain_visible(&filtered_ids);
-
-                if filtered_ids.is_empty() {
-                    let msg = if app.downloads.is_empty() {
-                        s.download_table.empty
-                    } else {
-                        s.download_table.no_match
-                    };
-                    ui.container(
-                        Style::column()
-                            .w_fill()
-                            .h_fill()
-                            .items_center()
-                            .justify_center()
-                            .p(24),
-                    )
-                    .children(|ui| {
-                        ui.text(msg).muted();
-                    });
+            if filtered_ids.is_empty() {
+                let msg = if app.downloads.is_empty() {
+                    s.download_table.empty
                 } else {
-                    let mut row_action: Option<RowAction> = None;
+                    s.download_table.no_match
+                };
+                ui.container(
+                    Style::column()
+                        .w_fill()
+                        .h_fill()
+                        .items_center()
+                        .justify_center()
+                        .p(32),
+                )
+                .children(|ui| {
+                    ui.empty(msg).icon(IconName::DownloadLine);
+                });
+            } else {
+                let mut row_action: Option<RowAction> = None;
 
-                    // Sticky Table Header
-                    let mut all_checked = app.selection.all_selected(&filtered_ids);
-                    let indeterminate = !all_checked && app.selection.any_selected(&filtered_ids);
-                    ui.container(
-                        Style::row()
-                            .w_fill()
-                            .items_center()
-                            .px(10)
-                            .py(6)
-                            .bg(theme::GROUP_BG)
-                            .border_b(1, theme::BORDER),
-                    )
-                    .children(|ui| {
-                        ui.container(Style::row().w(COL_CHECK_W).items_center())
-                            .children(|ui| {
-                                if ui
-                                    .checkbox(&mut all_checked, "")
-                                    .indeterminate(indeterminate)
-                                    .changed()
-                                {
-                                    app.selection.toggle_select_all(&filtered_ids);
-                                }
-                            });
-                        ui.container(Style::row().w_fill().px(4)).children(|ui| {
-                            ui.text(s.download_table.file_name)
-                                .text_size(11)
-                                .font_semibold()
-                                .muted();
+                // Subtle Table Column Header
+                let mut all_checked = app.selection.all_selected(&filtered_ids);
+                let indeterminate = !all_checked && app.selection.any_selected(&filtered_ids);
+                ui.container(
+                    Style::row()
+                        .w_fill()
+                        .h(30)
+                        .items_center()
+                        .px(12)
+                        .border_b(1, theme::BORDER.alpha(0.75)),
+                )
+                .children(|ui| {
+                    ui.container(Style::row().w(COL_CHECK_W).items_center())
+                        .children(|ui| {
+                            if ui
+                                .checkbox(&mut all_checked, "")
+                                .indeterminate(indeterminate)
+                                .changed()
+                            {
+                                app.selection.toggle_select_all(&filtered_ids);
+                            }
                         });
-                        for (w, title) in [
-                            (COL_SIZE_W, s.download_table.size),
-                            (COL_STATUS_W, s.download_table.status),
-                            (COL_SPEED_W, s.download_table.speed),
-                            (COL_REMAIN_W, s.download_table.remain),
-                            (COL_PROXY_W, s.download_table.proxy),
-                        ] {
-                            ui.container(Style::row().w(w).px(4)).children(|ui| {
-                                ui.text(title).text_size(11).font_semibold().muted();
-                            });
-                        }
+                    ui.container(Style::row().w_fill().px(6)).children(|ui| {
+                        ui.text(s.download_table.file_name)
+                            .text_size(11)
+                            .font_medium()
+                            .text_color(theme::DIM_FG);
                     });
+                    for (w, title) in [
+                        (COL_SIZE_W, s.download_table.size),
+                        (COL_STATUS_W, s.download_table.status),
+                        (COL_SPEED_W, s.download_table.speed),
+                        (COL_REMAIN_W, s.download_table.remain),
+                        (COL_PROXY_W, s.download_table.proxy),
+                    ] {
+                        ui.container(Style::row().w(w).px(6)).children(|ui| {
+                            ui.text(title)
+                                .text_size(11)
+                                .font_medium()
+                                .text_color(theme::DIM_FG);
+                        });
+                    }
+                });
 
-                    // Scrollable Table Rows
-                    let shift_held = ui.input().shift;
-                    let cmd_held = ui.input().command;
-                    ui.scroll().w_fill().h_fill().children(|ui| {
-                        ui.container(Style::column().w_fill()).children(|ui| {
+                // Scrollable Table Rows (Winc rounded inset pill rows)
+                let shift_held = ui.input().shift;
+                let cmd_held = ui.input().command;
+                ui.scroll().w_fill().h_fill().children(|ui| {
+                    ui.container(Style::column().w_fill().py(4).px(6).gap(1))
+                        .children(|ui| {
                             for &id in &filtered_ids {
                                 let Some(item) = app.downloads.iter().find(|d| d.id == id) else {
                                     continue;
@@ -434,104 +383,123 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                 }
                             }
                         });
-                    });
+                });
 
-                    if let Some(act) = row_action {
-                        match act {
-                            RowAction::ToggleCheck(id) => app.selection.toggle(id),
-                            RowAction::Click { id, shift, command } => {
-                                app.selection.click_row(id, &filtered_ids, shift, command);
+                if let Some(act) = row_action {
+                    match act {
+                        RowAction::ToggleCheck(id) => app.selection.toggle(id),
+                        RowAction::Click { id, shift, command } => {
+                            app.selection.click_row(id, &filtered_ids, shift, command);
+                        }
+                        RowAction::DoubleClick {
+                            id,
+                            completed,
+                            save_path,
+                        } => {
+                            if completed {
+                                let _ = desktop::open_file(&save_path);
+                            } else {
+                                app.open_details_window(id);
                             }
-                            RowAction::DoubleClick {
-                                id,
-                                completed,
-                                save_path,
-                            } => {
-                                if completed {
-                                    let _ = desktop::open_file(&save_path);
-                                } else {
-                                    app.open_details_window(id);
-                                }
-                            }
-                            RowAction::Resume(id) => app.spawn_resume(id),
-                            RowAction::Pause(id) => app.spawn_pause(id),
-                            RowAction::OpenFile(path) => {
-                                let _ = desktop::open_file(&path);
-                            }
-                            RowAction::OpenFolder(path) => {
-                                let _ = desktop::reveal_in_folder(&path);
-                            }
-                            RowAction::Redownload(id) => app.spawn_redownload(id, false),
-                            RowAction::CopyUrl(url) => ui.copy_text(&url),
-                            RowAction::Details(id) => app.open_details_window(id),
-                            RowAction::Delete(id) => {
-                                app.open_dialog(ActiveDialog::Delete { ids: vec![id] });
-                            }
+                        }
+                        RowAction::Resume(id) => app.spawn_resume(id),
+                        RowAction::Pause(id) => app.spawn_pause(id),
+                        RowAction::OpenFile(path) => {
+                            let _ = desktop::open_file(&path);
+                        }
+                        RowAction::OpenFolder(path) => {
+                            let _ = desktop::reveal_in_folder(&path);
+                        }
+                        RowAction::Redownload(id) => app.spawn_redownload(id, false),
+                        RowAction::CopyUrl(url) => ui.copy_text(&url),
+                        RowAction::Details(id) => app.open_details_window(id),
+                        RowAction::Delete(id) => {
+                            app.open_dialog(ActiveDialog::Delete { ids: vec![id] });
                         }
                     }
                 }
-            });
-
-            // ── 4. Winc Quiet Bottom Status Bar (on frame_bg) ──────────────
-            ui.container(Style::row().w_fill().h(26).items_center().px(12).gap(14))
-                .children(|ui| {
-                    // Task summary
-                    ui.text(format!(
-                        "{}: {}  ·  {}: {}",
-                        s.sidebar.all, counts.all, s.sidebar.downloading, counts.downloading
-                    ))
-                    .text_size(11)
-                    .tabular_nums(true)
-                    .text_color(theme::MUTED_FG);
-
-                    // Extension WebSocket bridge indicator
-                    ui.container(Style::row().items_center().gap(5))
-                        .children(|ui| {
-                            ui.container(Style::row().w(6).h(6).rounded(3).bg(theme::SUCCESS));
-                            ui.text("127.0.0.1:18999")
-                                .text_size(11)
-                                .tabular_nums(true)
-                                .text_color(theme::DIM_FG);
-                        });
-
-                    ui.spacer();
-
-                    // Default proxy indicator
-                    let default_proxy = if app.settings.default_proxy.is_empty() {
-                        s.new_download.direct
-                    } else {
-                        app.settings.default_proxy.as_str()
-                    };
-                    ui.text(format!("{}: {default_proxy}", s.download_table.proxy))
-                        .text_size(11)
-                        .text_color(theme::MUTED_FG);
-
-                    // Global rate limit indicator
-                    let rate_lbl =
-                        format_rate_limit(app.settings.global_rate_limit, s.rate_limit.unlimited);
-                    ui.text(format!("{}: {rate_lbl}", s.properties.speed_limit))
-                        .text_size(11)
-                        .tabular_nums(true)
-                        .text_color(theme::MUTED_FG);
-
-                    // Total live download speed
-                    let speed_lbl = if total_bps > 0 {
-                        format!("↓ {}{}", format_bytes(total_bps), s.download_row.speed)
-                    } else {
-                        format!("↓ 0 B{}", s.download_row.speed)
-                    };
-                    let speed_color = if total_bps > 0 {
-                        theme::PRIMARY
-                    } else {
-                        theme::DIM_FG
-                    };
-                    ui.text(speed_lbl)
-                        .text_size(11)
-                        .font_semibold()
-                        .tabular_nums(true)
-                        .text_color(speed_color);
-                });
+            }
         });
+
+        // ── 4. Winc Quiet Bottom Status Bar (26px directly on #E9EBEF frame) ──
+        ui.container(
+            Style::row()
+                .w_fill()
+                .h(theme::STATUS_BAR_H)
+                .items_center()
+                .px(8)
+                .gap(14),
+        )
+        .children(|ui| {
+            ui.text(format!(
+                "{} {}  ·  {} {}",
+                counts.all, s.sidebar.all, counts.downloading, s.sidebar.downloading
+            ))
+            .text_size(11)
+            .tabular_nums(true)
+            .text_color(theme::MUTED_FG);
+
+            ui.container(Style::row().items_center().gap(5))
+                .children(|ui| {
+                    ui.container(Style::row().w(6).h(6).rounded(3).bg(theme::SUCCESS));
+                    ui.text("127.0.0.1:18999")
+                        .text_size(11)
+                        .tabular_nums(true)
+                        .text_color(theme::DIM_FG);
+                });
+
+            ui.spacer();
+
+            let default_proxy = if app.settings.default_proxy.is_empty() {
+                s.new_download.direct
+            } else {
+                app.settings.default_proxy.as_str()
+            };
+            ui.container(Style::row().items_center().gap(4))
+                .children(|ui| {
+                    ui.icon(IconName::Globe).size(11).text_color(theme::DIM_FG);
+                    ui.text(default_proxy)
+                        .text_size(11)
+                        .text_color(theme::MUTED_FG);
+                });
+
+            let rate_lbl =
+                format_rate_limit(app.settings.global_rate_limit, s.rate_limit.unlimited);
+            ui.container(Style::row().items_center().gap(4))
+                .children(|ui| {
+                    ui.icon(IconName::Timer).size(11).text_color(theme::DIM_FG);
+                    ui.text(rate_lbl)
+                        .text_size(11)
+                        .tabular_nums(true)
+                        .text_color(theme::MUTED_FG);
+                });
+
+            let speed_lbl = if total_bps > 0 {
+                format!("↓ {}{}", format_bytes(total_bps), s.download_row.speed)
+            } else {
+                format!("↓ 0 B{}", s.download_row.speed)
+            };
+            let speed_color = if total_bps > 0 {
+                theme::PRIMARY
+            } else {
+                theme::DIM_FG
+            };
+            ui.text(speed_lbl)
+                .text_size(11)
+                .font_medium()
+                .tabular_nums(true)
+                .text_color(speed_color);
+
+            ui.text(format!("v{VERSION}"))
+                .text_size(10.5)
+                .tabular_nums(true)
+                .text_color(theme::DIM_FG);
+
+            if theme::winc_icon_btn(ui, IconName::LogOut, s.toolbar.quit, 20.0) {
+                quit_clicked = true;
+            }
+        });
+    });
 
     // Apply toolbar actions after layout borrow completes
     if let Some(bps) = new_global_rate {
@@ -597,58 +565,6 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     crate::ui::dialogs::render(app, ui);
 }
 
-/// Winc-style raised pill tab inside a muted segmented track.
-pub(crate) fn winc_segment_tab(
-    ui: &mut Ui<'_>,
-    label: &str,
-    count: Option<usize>,
-    active: bool,
-) -> bool {
-    let style = if active {
-        Style::row()
-            .items_center()
-            .gap(5)
-            .px(10)
-            .py(3)
-            .rounded(5)
-            .bg(theme::BG)
-            .border(1, theme::SEGMENT_ACTIVE_BORDER)
-    } else {
-        Style::row()
-            .items_center()
-            .gap(5)
-            .px(10)
-            .py(3)
-            .rounded(5)
-            .border(1, theme::BG.alpha(0.0))
-    };
-
-    let (_, resp) = ui
-        .container(style)
-        .hover(|s| if active { s } else { s.bg(theme::ROW_HOVER) })
-        .children_with_response(|ui| {
-            if active {
-                ui.text(label)
-                    .text_size(12)
-                    .font_medium()
-                    .text_color(theme::FG);
-            } else {
-                ui.text(label).text_size(12).text_color(theme::MUTED_FG);
-            }
-            if let Some(n) = count {
-                ui.text(n.to_string())
-                    .text_size(11)
-                    .tabular_nums(true)
-                    .text_color(if active {
-                        theme::PRIMARY
-                    } else {
-                        theme::DIM_FG
-                    });
-            }
-        });
-    resp.clicked()
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_download_row(
     ui: &mut Ui<'_>,
@@ -667,21 +583,18 @@ fn render_download_row(
     ui.key(item.id, |ui| {
         let mut style = Style::row()
             .w_fill()
+            .h(36)
             .items_center()
-            .px(10)
-            .py(7)
-            .border_b(1, theme::BORDER.alpha(0.75));
+            .px(6)
+            .rounded(theme::RADIUS_ROW);
         if selected {
             style = style.bg(theme::ROW_SELECTED);
-        }
-        if live {
-            style = style.border_l(2.5, theme::PRIMARY);
         }
 
         let mut check_toggled = false;
         let (_, row_resp) = ui
             .container(style)
-            .hover(|s| s.bg(theme::ROW_HOVER))
+            .hover(|s| if selected { s } else { s.bg(theme::ROW_HOVER) })
             .children_with_response(|ui| {
                 // Checkbox column
                 ui.container(Style::row().w(COL_CHECK_W).items_center())
@@ -698,23 +611,24 @@ fn render_download_row(
                         .w_fill()
                         .items_center()
                         .gap(8)
-                        .px(4)
+                        .px(6)
                         .overflow_hidden(),
                 )
                 .children(|ui| {
                     if let Some(bmp) = bitmap {
-                        ui.image(bmp).size(18, 18);
+                        ui.image(bmp).size(17, 17);
                     } else {
-                        ui.icon(IconName::File).size(16).text_color(theme::MUTED_FG);
+                        ui.icon(IconName::File).size(15).text_color(theme::MUTED_FG);
                     }
                     ui.text(&item.file_name).font_medium().truncate().w_fill();
                 });
 
                 // Size
                 let size_text = format_size_cell(item, s);
-                ui.container(Style::row().w(COL_SIZE_W).px(4).overflow_hidden())
+                ui.container(Style::row().w(COL_SIZE_W).px(6).overflow_hidden())
                     .children(|ui| {
                         ui.text(size_text)
+                            .text_size(12)
                             .tabular_nums(true)
                             .text_color(theme::MUTED_FG)
                             .truncate();
@@ -726,7 +640,7 @@ fn render_download_row(
                         .w(COL_STATUS_W)
                         .items_center()
                         .gap(8)
-                        .px(4)
+                        .px(6)
                         .overflow_hidden(),
                 )
                 .children(|ui| {
@@ -741,9 +655,10 @@ fn render_download_row(
                 } else {
                     "—".to_string()
                 };
-                ui.container(Style::row().w(COL_SPEED_W).px(4).overflow_hidden())
+                ui.container(Style::row().w(COL_SPEED_W).px(6).overflow_hidden())
                     .children(|ui| {
                         ui.text(speed_text)
+                            .text_size(12)
                             .tabular_nums(true)
                             .text_color(if live && speed.is_some() {
                                 theme::FG
@@ -759,9 +674,10 @@ fn render_download_row(
                 } else {
                     "—".to_string()
                 };
-                ui.container(Style::row().w(COL_REMAIN_W).px(4).overflow_hidden())
+                ui.container(Style::row().w(COL_REMAIN_W).px(6).overflow_hidden())
                     .children(|ui| {
                         ui.text(remain_text)
+                            .text_size(12)
                             .tabular_nums(true)
                             .text_color(if live { theme::MUTED_FG } else { theme::DIM_FG })
                             .truncate();
@@ -773,9 +689,16 @@ fn render_download_row(
                 } else {
                     item.proxy_name.as_str()
                 };
-                ui.container(Style::row().w(COL_PROXY_W).px(4).overflow_hidden())
+                ui.container(Style::row().w(COL_PROXY_W).px(6).overflow_hidden())
                     .children(|ui| {
-                        ui.text(proxy_text).muted().truncate();
+                        ui.text(proxy_text)
+                            .text_size(12)
+                            .text_color(if item.proxy_name.is_empty() {
+                                theme::DIM_FG
+                            } else {
+                                theme::MUTED_FG
+                            })
+                            .truncate();
                     });
             });
 
@@ -866,21 +789,25 @@ fn render_status_cell(ui: &mut Ui<'_>, item: &DownloadItem, s: &crate::i18n::Str
             ui.container(Style::row().items_center().gap(6))
                 .children(|ui| {
                     ui.container(Style::row().w(6).h(6).rounded(3).bg(theme::DANGER));
-                    let resp = ui.text(label).text_color(theme::DANGER).response();
+                    let resp = ui
+                        .text(label)
+                        .text_size(12)
+                        .text_color(theme::DANGER)
+                        .response();
                     if !message.is_empty() {
                         ui.tooltip(&resp, &message);
                     }
                 });
         }
         status if is_active_status(status) && item.total_size > 0 => {
-            ui.progress(pct as f64 / 100.0).w(84);
+            ui.progress(pct as f64 / 100.0).w(86);
             ui.text(format!("{pct}%"))
-                .text_size(12)
+                .text_size(11)
                 .tabular_nums(true)
                 .text_color(theme::MUTED_FG);
         }
         status => {
-            ui.text(status_label(status, s)).muted();
+            ui.text(status_label(status, s)).text_size(12).muted();
         }
     }
 }

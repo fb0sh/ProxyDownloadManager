@@ -27,9 +27,9 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
 
     let s = app.s();
     let (title, width) = match &dialog {
-        ActiveDialog::Delete { .. } => (s.delete.title, 440.0),
-        ActiveDialog::Settings(_) => (s.settings.title, 740.0),
-        ActiveDialog::About(_) => (s.about.title, 460.0),
+        ActiveDialog::Delete { .. } => (s.delete.title, 420.0),
+        ActiveDialog::Settings(_) => (s.settings.title, 760.0),
+        ActiveDialog::About(_) => (s.about.title, 450.0),
         ActiveDialog::Extension(_) => (s.toolbar.extension, 520.0),
         ActiveDialog::Log(_) => (s.log.title, 720.0),
     };

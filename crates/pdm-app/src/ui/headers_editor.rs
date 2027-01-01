@@ -28,6 +28,7 @@ pub fn render(
                                     .children(|ui| {
                                         if ui
                                             .text_input(&mut row.name)
+                                            .small()
                                             .placeholder(s.headers.name)
                                             .w(170)
                                             .disabled(disabled)
@@ -37,6 +38,7 @@ pub fn render(
                                         }
                                         if ui
                                             .text_input(&mut row.value)
+                                            .small()
                                             .placeholder(s.headers.value)
                                             .w_fill()
                                             .disabled(disabled)

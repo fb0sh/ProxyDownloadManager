@@ -1,8 +1,8 @@
-use crate::app::{PdmApp, SettingsDialogState};
+use crate::app::{PdmApp, SettingsDialogState, SettingsTab};
 use crate::bridge::FolderPickerTarget;
 use crate::ui::dialogs::proxy_table;
 use crate::ui::theme;
-use cpui::{Style, Ui};
+use cpui::{IconName, Style, Ui};
 use pdm_core::types::FileConflictPolicy;
 
 pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) -> bool {
@@ -12,232 +12,349 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) -
     let mut browse_download_dir = false;
     let mut browse_home_dir = false;
 
-    ui.container(Style::column().w_fill().gap(10))
+    ui.container(Style::column().w_fill().gap(12))
         .children(|ui| {
-            ui.scroll().w_fill().h(410).children(|ui| {
-                ui.container(Style::column().w_fill().gap(14).pr(8))
+            // Winc-style two-pane Settings: slim left category sidebar + clean grouped rows on right
+            ui.container(Style::row().w_fill().h(380).gap(14))
+                .children(|ui| {
+                    // ── Left Sidebar Navigation ──────────────────────────
+                    ui.container(
+                        Style::column()
+                            .w(148)
+                            .h_fill()
+                            .gap(2)
+                            .pr(12)
+                            .border_r(1, theme::BORDER),
+                    )
                     .children(|ui| {
-                        // ── Download group card ─────────────────────────────────
-                        settings_group(ui, s.settings.download, |ui| {
-                            ui.container(Style::column().w_fill().gap(4))
-                                .children(|ui| {
-                                    ui.text(s.settings.download_dir)
-                                        .text_size(12)
-                                        .font_medium()
-                                        .text_color(theme::FG);
-                                    ui.container(Style::row().w_fill().gap(6)).children(|ui| {
-                                        ui.text_input(&mut st.draft.download_dir).w_fill();
-                                        if ui.button(s.settings.browse).outline().small().clicked()
-                                        {
-                                            browse_download_dir = true;
-                                        }
-                                    });
-                                });
-
-                            ui.container(Style::row().w_fill().items_start().gap(12))
-                                .children(|ui| {
-                                    ui.container(Style::column().w_fill().gap(4))
-                                        .children(|ui| {
-                                            ui.text(s.settings.max_threads)
-                                                .text_size(12)
-                                                .font_medium()
-                                                .text_color(theme::FG);
-                                            let thread_opts: [(u32, &str); 6] = [
-                                                (0, s.new_download.auto),
-                                                (4, "4"),
-                                                (8, "8"),
-                                                (16, "16"),
-                                                (32, "32"),
-                                                (64, "64"),
-                                            ];
-                                            ui.select(&mut st.draft.max_connections, &thread_opts)
-                                                .w_fill();
-                                            ui.text(s.settings.default_threads_hint)
-                                                .text_size(11)
-                                                .muted();
-                                        });
-
-                                    ui.container(Style::column().w_fill().gap(4))
-                                        .children(|ui| {
-                                            ui.text(s.settings.max_retries)
-                                                .text_size(12)
-                                                .font_medium()
-                                                .text_color(theme::FG);
-                                            let retry_opts: [(u32, &str); 5] = [
-                                                (3, "3"),
-                                                (5, "5"),
-                                                (10, "10"),
-                                                (20, "20"),
-                                                (50, "50"),
-                                            ];
-                                            ui.select(&mut st.draft.max_retries, &retry_opts)
-                                                .w_fill();
-                                        });
-                                });
-
-                            ui.container(Style::row().w_fill().items_start().gap(12))
-                                .children(|ui| {
-                                    ui.container(Style::column().w_fill().gap(4))
-                                        .children(|ui| {
-                                            ui.text(s.settings.max_active)
-                                                .text_size(12)
-                                                .font_medium()
-                                                .text_color(theme::FG);
-                                            let active_opts: [(u32, &str); 7] = [
-                                                (0, s.settings.unlimited),
-                                                (1, "1"),
-                                                (2, "2"),
-                                                (4, "4"),
-                                                (8, "8"),
-                                                (16, "16"),
-                                                (32, "32"),
-                                            ];
-                                            ui.select(
-                                                &mut st.draft.max_active_downloads,
-                                                &active_opts,
-                                            )
-                                            .w_fill();
-                                            ui.text(s.settings.max_active_hint)
-                                                .text_size(11)
-                                                .muted();
-                                        });
-
-                                    ui.container(Style::column().w_fill().gap(4))
-                                        .children(|ui| {
-                                            ui.text(s.settings.file_conflict)
-                                                .text_size(12)
-                                                .font_medium()
-                                                .text_color(theme::FG);
-                                            let conflict_opts = [
-                                                (
-                                                    FileConflictPolicy::Rename,
-                                                    s.settings.conflict_rename,
-                                                ),
-                                                (
-                                                    FileConflictPolicy::Overwrite,
-                                                    s.settings.conflict_overwrite,
-                                                ),
-                                                (FileConflictPolicy::Ask, s.settings.conflict_ask),
-                                                (
-                                                    FileConflictPolicy::Skip,
-                                                    s.settings.conflict_skip,
-                                                ),
-                                            ];
-                                            ui.select(&mut st.draft.file_conflict, &conflict_opts)
-                                                .w_fill();
-                                        });
-                                });
-                        });
-
-                        // ── Network group card ──────────────────────────────────
-                        settings_group(ui, s.settings.network, |ui| {
-                            let mut proxy_names: Vec<String> =
-                                st.draft.proxies.keys().cloned().collect();
-                            proxy_names.sort();
-                            let mut default_proxy_opts: Vec<(String, String)> =
-                                Vec::with_capacity(proxy_names.len() + 1);
-                            default_proxy_opts.push((String::new(), s.settings.none.to_string()));
-                            for name in &proxy_names {
-                                default_proxy_opts.push((name.clone(), name.clone()));
+                        let nav_items = [
+                            (
+                                SettingsTab::Download,
+                                IconName::DownloadLine,
+                                s.settings.download,
+                            ),
+                            (SettingsTab::Network, IconName::Globe, s.settings.network),
+                            (SettingsTab::App, IconName::Settings, s.settings.app),
+                        ];
+                        for (tab, icon, label) in nav_items {
+                            let active = st.tab == tab;
+                            let mut style = Style::row()
+                                .w_fill()
+                                .h(30)
+                                .items_center()
+                                .gap(8)
+                                .px(10)
+                                .rounded(6);
+                            if active {
+                                style = style.bg(theme::NAV_ACTIVE);
                             }
+                            let (_, resp) = ui
+                                .container(style)
+                                .hover(|s| if active { s } else { s.bg(theme::ROW_HOVER) })
+                                .children_with_response(|ui| {
+                                    ui.icon(icon).size(14).text_color(if active {
+                                        theme::FG
+                                    } else {
+                                        theme::MUTED_FG
+                                    });
+                                    let txt = ui.text(label).text_size(12.5);
+                                    if active {
+                                        txt.font_medium().text_color(theme::FG);
+                                    } else {
+                                        txt.text_color(theme::MUTED_FG);
+                                    }
+                                });
+                            if resp.clicked() {
+                                st.tab = tab;
+                            }
+                        }
+                    });
 
-                            ui.container(Style::column().w(260).gap(4)).children(|ui| {
-                                ui.text(s.settings.default_proxy)
-                                    .text_size(12)
-                                    .font_medium()
-                                    .text_color(theme::FG);
-                                ui.select(&mut st.draft.default_proxy, &default_proxy_opts)
-                                    .w_fill();
-                            });
-
-                            proxy_table::render(app, st, ui);
-
-                            ui.container(Style::row().w_fill().items_start().gap(12))
-                                .children(|ui| {
-                                    ui.container(Style::column().w_fill().gap(4))
-                                        .children(|ui| {
-                                            ui.text(s.settings.global_rate)
-                                                .text_size(12)
-                                                .font_medium()
-                                                .text_color(theme::FG);
-                                            if ui
-                                                .text_input(&mut st.global_rate_input)
+                    // ── Right Content Pane ───────────────────────────────
+                    ui.scroll().w_fill().h_fill().children(|ui| {
+                        ui.container(Style::column().w_fill().gap(14).pr(4))
+                            .children(|ui| match st.tab {
+                                SettingsTab::Download => {
+                                    // Path card
+                                    winc_group(ui, s.settings.download_dir, |ui| {
+                                        ui.container(
+                                            Style::row()
                                                 .w_fill()
-                                                .changed()
+                                                .items_center()
+                                                .gap(8)
+                                                .px(12)
+                                                .py(10),
+                                        )
+                                        .children(|ui| {
+                                            ui.text_input(&mut st.draft.download_dir)
+                                                .small()
+                                                .w_fill();
+                                            if ui
+                                                .button(s.settings.browse)
+                                                .outline()
+                                                .small()
+                                                .clicked()
                                             {
-                                                if let Ok(v) =
-                                                    st.global_rate_input.trim().parse::<u64>()
-                                                {
-                                                    st.draft.global_rate_limit = v;
-                                                }
+                                                browse_download_dir = true;
                                             }
                                         });
-                                    ui.container(Style::column().w_fill().gap(4))
-                                        .children(|ui| {
-                                            ui.text(s.settings.user_agent)
-                                                .text_size(12)
-                                                .font_medium()
-                                                .text_color(theme::FG);
-                                            ui.text_input(&mut st.draft.user_agent).w_fill();
-                                        });
-                                });
-
-                            ui.checkbox(
-                                &mut st.draft.danger_accept_invalid_certs,
-                                s.settings.tls_skip,
-                            );
-                        });
-
-                        // ── App group card ──────────────────────────────────────
-                        settings_group(ui, s.settings.app, |ui| {
-                            ui.container(Style::column().w_fill().gap(4))
-                                .children(|ui| {
-                                    ui.text(s.settings.home_dir)
-                                        .text_size(12)
-                                        .font_medium()
-                                        .text_color(theme::FG);
-                                    ui.container(Style::row().w_fill().gap(6)).children(|ui| {
-                                        ui.text_input(&mut st.draft.home_dir).w_fill();
-                                        if ui.button(s.settings.browse).outline().small().clicked()
-                                        {
-                                            browse_home_dir = true;
-                                        }
-                                    });
-                                });
-
-                            ui.checkbox(&mut st.draft.launch_at_startup, s.settings.launch_startup);
-                            ui.checkbox(&mut st.draft.silent_startup, s.settings.silent_startup)
-                                .disabled(!st.draft.launch_at_startup);
-
-                            ui.container(Style::row().w_fill().items_start().gap(12))
-                                .children(|ui| {
-                                    ui.container(Style::column().w(200).gap(4)).children(|ui| {
-                                        ui.text(s.settings.language)
-                                            .text_size(12)
-                                            .font_medium()
-                                            .text_color(theme::FG);
-                                        let lang_opts = [
-                                            ("en".to_string(), s.settings.english),
-                                            ("zh".to_string(), s.settings.chinese),
-                                        ];
-                                        ui.select(&mut st.draft.language, &lang_opts).w_fill();
                                     });
 
-                                    ui.container(Style::column().w_fill().gap(4))
+                                    // Engine / concurrency grouped rows
+                                    winc_group(ui, s.settings.download, |ui| {
+                                        winc_setting_row(
+                                            ui,
+                                            s.settings.max_threads,
+                                            Some(s.settings.default_threads_hint),
+                                            false,
+                                            |ui| {
+                                                let thread_opts: [(u32, &str); 6] = [
+                                                    (0, s.new_download.auto),
+                                                    (4, "4"),
+                                                    (8, "8"),
+                                                    (16, "16"),
+                                                    (32, "32"),
+                                                    (64, "64"),
+                                                ];
+                                                ui.select(
+                                                    &mut st.draft.max_connections,
+                                                    &thread_opts,
+                                                )
+                                                .small()
+                                                .w(128);
+                                            },
+                                        );
+                                        winc_setting_row(
+                                            ui,
+                                            s.settings.max_active,
+                                            Some(s.settings.max_active_hint),
+                                            true,
+                                            |ui| {
+                                                let active_opts: [(u32, &str); 7] = [
+                                                    (0, s.settings.unlimited),
+                                                    (1, "1"),
+                                                    (2, "2"),
+                                                    (4, "4"),
+                                                    (8, "8"),
+                                                    (16, "16"),
+                                                    (32, "32"),
+                                                ];
+                                                ui.select(
+                                                    &mut st.draft.max_active_downloads,
+                                                    &active_opts,
+                                                )
+                                                .small()
+                                                .w(128);
+                                            },
+                                        );
+                                        winc_setting_row(
+                                            ui,
+                                            s.settings.max_retries,
+                                            None,
+                                            true,
+                                            |ui| {
+                                                let retry_opts: [(u32, &str); 5] = [
+                                                    (3, "3"),
+                                                    (5, "5"),
+                                                    (10, "10"),
+                                                    (20, "20"),
+                                                    (50, "50"),
+                                                ];
+                                                ui.select(&mut st.draft.max_retries, &retry_opts)
+                                                    .small()
+                                                    .w(128);
+                                            },
+                                        );
+                                        winc_setting_row(
+                                            ui,
+                                            s.settings.file_conflict,
+                                            None,
+                                            true,
+                                            |ui| {
+                                                let conflict_opts = [
+                                                    (
+                                                        FileConflictPolicy::Rename,
+                                                        s.settings.conflict_rename,
+                                                    ),
+                                                    (
+                                                        FileConflictPolicy::Overwrite,
+                                                        s.settings.conflict_overwrite,
+                                                    ),
+                                                    (
+                                                        FileConflictPolicy::Ask,
+                                                        s.settings.conflict_ask,
+                                                    ),
+                                                    (
+                                                        FileConflictPolicy::Skip,
+                                                        s.settings.conflict_skip,
+                                                    ),
+                                                ];
+                                                ui.select(
+                                                    &mut st.draft.file_conflict,
+                                                    &conflict_opts,
+                                                )
+                                                .small()
+                                                .w(128);
+                                            },
+                                        );
+                                    });
+                                }
+
+                                SettingsTab::Network => {
+                                    let mut proxy_names: Vec<String> =
+                                        st.draft.proxies.keys().cloned().collect();
+                                    proxy_names.sort();
+                                    let mut default_proxy_opts: Vec<(String, String)> =
+                                        Vec::with_capacity(proxy_names.len() + 1);
+                                    default_proxy_opts
+                                        .push((String::new(), s.settings.none.to_string()));
+                                    for name in &proxy_names {
+                                        default_proxy_opts.push((name.clone(), name.clone()));
+                                    }
+
+                                    winc_group(ui, s.settings.default_proxy, |ui| {
+                                        winc_setting_row(
+                                            ui,
+                                            s.settings.default_proxy,
+                                            None,
+                                            false,
+                                            |ui| {
+                                                ui.select(
+                                                    &mut st.draft.default_proxy,
+                                                    &default_proxy_opts,
+                                                )
+                                                .small()
+                                                .w(170);
+                                            },
+                                        );
+                                    });
+
+                                    proxy_table::render(app, st, ui);
+
+                                    winc_group(ui, s.settings.network, |ui| {
+                                        winc_setting_row(
+                                            ui,
+                                            s.settings.global_rate,
+                                            None,
+                                            false,
+                                            |ui| {
+                                                if ui
+                                                    .text_input(&mut st.global_rate_input)
+                                                    .small()
+                                                    .w(150)
+                                                    .changed()
+                                                {
+                                                    if let Ok(v) =
+                                                        st.global_rate_input.trim().parse::<u64>()
+                                                    {
+                                                        st.draft.global_rate_limit = v;
+                                                    }
+                                                }
+                                            },
+                                        );
+                                        winc_setting_row(
+                                            ui,
+                                            s.settings.user_agent,
+                                            None,
+                                            true,
+                                            |ui| {
+                                                ui.text_input(&mut st.draft.user_agent)
+                                                    .small()
+                                                    .w(240);
+                                            },
+                                        );
+                                        winc_setting_row(
+                                            ui,
+                                            s.settings.tls_skip,
+                                            None,
+                                            true,
+                                            |ui| {
+                                                ui.switch(
+                                                    &mut st.draft.danger_accept_invalid_certs,
+                                                    "",
+                                                )
+                                                .small();
+                                            },
+                                        );
+                                    });
+                                }
+
+                                SettingsTab::App => {
+                                    winc_group(ui, s.settings.home_dir, |ui| {
+                                        ui.container(
+                                            Style::row()
+                                                .w_fill()
+                                                .items_center()
+                                                .gap(8)
+                                                .px(12)
+                                                .py(10),
+                                        )
                                         .children(|ui| {
-                                            ui.text(s.settings.shortcut_label)
-                                                .text_size(12)
-                                                .font_medium()
-                                                .text_color(theme::FG);
-                                            ui.text_input(&mut st.draft.global_shortcut).w_fill();
-                                            ui.text(s.settings.shortcut_caption)
-                                                .text_size(11)
-                                                .muted();
+                                            ui.text_input(&mut st.draft.home_dir).small().w_fill();
+                                            if ui
+                                                .button(s.settings.browse)
+                                                .outline()
+                                                .small()
+                                                .clicked()
+                                            {
+                                                browse_home_dir = true;
+                                            }
                                         });
-                                });
-                        });
+                                    });
+
+                                    winc_group(ui, s.settings.app, |ui| {
+                                        winc_setting_row(
+                                            ui,
+                                            s.settings.language,
+                                            None,
+                                            false,
+                                            |ui| {
+                                                let lang_opts = [
+                                                    ("en".to_string(), s.settings.english),
+                                                    ("zh".to_string(), s.settings.chinese),
+                                                ];
+                                                ui.select(&mut st.draft.language, &lang_opts)
+                                                    .small()
+                                                    .w(140);
+                                            },
+                                        );
+                                        winc_setting_row(
+                                            ui,
+                                            s.settings.launch_startup,
+                                            None,
+                                            true,
+                                            |ui| {
+                                                ui.switch(&mut st.draft.launch_at_startup, "")
+                                                    .small();
+                                            },
+                                        );
+                                        winc_setting_row(
+                                            ui,
+                                            s.settings.silent_startup,
+                                            None,
+                                            true,
+                                            |ui| {
+                                                ui.switch(&mut st.draft.silent_startup, "")
+                                                    .small()
+                                                    .disabled(!st.draft.launch_at_startup);
+                                            },
+                                        );
+                                        winc_setting_row(
+                                            ui,
+                                            s.settings.shortcut_label,
+                                            Some(s.settings.shortcut_caption),
+                                            true,
+                                            |ui| {
+                                                ui.text_input(&mut st.draft.global_shortcut)
+                                                    .small()
+                                                    .w(170);
+                                            },
+                                        );
+                                    });
+                                }
+                            });
                     });
-            });
+                });
 
             if let Some(err) = &st.error {
                 ui.text(err).text_size(12).text_color(theme::DANGER);
@@ -248,7 +365,7 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) -
                     .w_fill()
                     .justify_end()
                     .gap(8)
-                    .pt(8)
+                    .pt(10)
                     .border_t(1, theme::BORDER),
             )
             .children(|ui| {
@@ -289,20 +406,51 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) -
     close
 }
 
-/// Winc-style grouped settings card: subtle section title above a soft rounded container.
-fn settings_group(ui: &mut Ui<'_>, title: &str, body: impl FnOnce(&mut Ui<'_>)) {
-    ui.container(Style::column().w_fill().gap(6))
+/// Winc-style grouped settings block: quiet dim heading above a soft rounded card.
+fn winc_group(ui: &mut Ui<'_>, title: &str, body: impl FnOnce(&mut Ui<'_>)) {
+    ui.container(Style::column().w_fill().gap(5))
         .children(|ui| {
-            ui.text(title).text_size(11).font_semibold().muted();
+            ui.text(title)
+                .text_size(11)
+                .font_medium()
+                .text_color(theme::DIM_FG);
             ui.container(
                 Style::column()
                     .w_fill()
-                    .gap(10)
-                    .p(12)
                     .rounded(8)
                     .bg(theme::GROUP_BG)
                     .border(1, theme::BORDER),
             )
             .children(body);
         });
+}
+
+/// Winc-style horizontal setting row: title + optional description on the left, compact control on the right.
+fn winc_setting_row(
+    ui: &mut Ui<'_>,
+    label: &str,
+    description: Option<&str>,
+    divider: bool,
+    control: impl FnOnce(&mut Ui<'_>),
+) {
+    let mut style = Style::row()
+        .w_fill()
+        .items_center()
+        .justify_between()
+        .gap(16)
+        .px(12)
+        .py(9);
+    if divider {
+        style = style.border_t(1, theme::BORDER.alpha(0.75));
+    }
+    ui.container(style).children(|ui| {
+        ui.container(Style::column().w_fill().gap(2))
+            .children(|ui| {
+                ui.text(label).text_size(12.5).text_color(theme::FG);
+                if let Some(desc) = description {
+                    ui.text(desc).text_size(11).text_color(theme::MUTED_FG);
+                }
+            });
+        control(ui);
+    });
 }

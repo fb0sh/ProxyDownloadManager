@@ -14,7 +14,6 @@ use crate::model::progress::{
 use crate::model::runtime_controls::runtime_control_capabilities;
 use crate::model::speed::compute_eta;
 use crate::model::url::compact_url;
-use crate::ui::main_window::winc_segment_tab;
 use crate::ui::{headers_editor, theme};
 use cpui::{IconName, Rect, Sizing, Style, Ui};
 use pdm_core::types::DownloadStatus;
@@ -88,7 +87,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     }
 
     // Ensure headers are seeded once per download ID & adjust window height on tab switch
-    let (tab, url_copied, busy, control_busy, control_error) = {
+    let (mut tab, url_copied, busy, control_busy, control_error) = {
         let d = app.details.as_mut().unwrap();
         d.ensure_headers_seeded(&item);
         let target_h = match d.tab {
@@ -113,6 +112,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
             d.control_error.clone(),
         )
     };
+    let prev_tab = tab;
 
     let speed_info = app.speed_tracker.speed(item.id);
     let active = is_active_status(&item.status);
@@ -246,7 +246,6 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
 
     let bitmap = app.icon_cache.get(item.id).cloned();
 
-    let mut switch_tab: Option<DetailsTab> = None;
     let mut copy_url_clicked = false;
     let mut save_headers_clicked = false;
     let mut new_proxy: Option<String> = None;
@@ -260,81 +259,75 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     let mut resume_clicked = false;
     let mut cancel_clicked = false;
 
-    // Winc window frame + floating island card
-    ui.container(Style::column().w_fill().h_fill().bg(theme::FRAME_BG).p(10))
+    let bar = ui.title_bar_insets();
+    let left_inset = (bar.left - theme::ISLAND_MARGIN).max(14.0);
+
+    // Winc window frame (6px #E9EBEF all around) + floating pure white island card
+    ui.container(
+        Style::column()
+            .w_fill()
+            .h_fill()
+            .bg(theme::FRAME_BG)
+            .p(theme::ISLAND_MARGIN),
+    )
+    .children(|ui| {
+        ui.container(
+            Style::column()
+                .w_fill()
+                .h_fill()
+                .rounded(theme::RADIUS_ISLAND)
+                .bg(theme::CARD_BG)
+                .overflow_hidden(),
+        )
         .children(|ui| {
+            // Winc integrated draggable top bar inside the white card (40px):
+            // segmented tabs + compact URL + Copy + Winc close button
             ui.container(
-                Style::column()
+                Style::row()
                     .w_fill()
-                    .h_fill()
-                    .rounded(10)
-                    .bg(theme::CARD_BG)
-                    .border(1, theme::CARD_BORDER)
-                    .overflow_hidden(),
+                    .h(theme::TOP_BAR_H)
+                    .items_center()
+                    .pl(left_inset)
+                    .pr(10)
+                    .gap(8)
+                    .border_b(1, theme::BORDER),
             )
+            .drag_window()
             .children(|ui| {
-                // Main body
-                ui.container(
-                    Style::column()
-                        .w_fill()
-                        .h_fill()
-                        .px(14)
-                        .pt(12)
-                        .pb(10)
-                        .gap(10),
-                )
+                ui.segmented(&mut tab).small().children(|group| {
+                    group.item(DetailsTab::Overview, s.headers.tab_overview);
+                    group.item(DetailsTab::Advanced, s.headers.tab_advanced);
+                });
+
+                let url_resp = ui
+                    .text(compact_url(&item.url))
+                    .text_size(11.5)
+                    .text_color(theme::MUTED_FG)
+                    .truncate()
+                    .w_fill()
+                    .response();
+                ui.tooltip(&url_resp, &item.url);
+
+                let copy_lbl = if url_copied { "OK" } else { s.properties.copy };
+                if ui
+                    .button(copy_lbl)
+                    .outline()
+                    .small()
+                    .disabled(busy)
+                    .clicked()
+                {
+                    copy_url_clicked = true;
+                }
+
+                #[cfg(not(target_os = "macos"))]
+                ui.container(Style::row().w(1).h(14).mx(2).bg(theme::BORDER));
+
+                theme::winc_window_controls(ui, false);
+            });
+
+            // Main body
+            ui.container(Style::column().w_fill().h_fill().px(14).py(12).gap(10))
                 .children(|ui| {
-                    // Top bar: Compact URL + Copy + Winc Segmented Tabs
-                    ui.container(Style::row().w_fill().items_center().gap(8))
-                        .children(|ui| {
-                            ui.container(
-                                Style::row()
-                                    .items_center()
-                                    .gap(2)
-                                    .p(2)
-                                    .rounded(7)
-                                    .bg(theme::SEGMENT_TRACK),
-                            )
-                            .children(|ui| {
-                                if winc_segment_tab(
-                                    ui,
-                                    s.headers.tab_overview,
-                                    None,
-                                    tab == DetailsTab::Overview,
-                                ) {
-                                    switch_tab = Some(DetailsTab::Overview);
-                                }
-                                if winc_segment_tab(
-                                    ui,
-                                    s.headers.tab_advanced,
-                                    None,
-                                    tab == DetailsTab::Advanced,
-                                ) {
-                                    switch_tab = Some(DetailsTab::Advanced);
-                                }
-                            });
-
-                            let url_resp = ui
-                                .text(compact_url(&item.url))
-                                .text_size(12)
-                                .muted()
-                                .truncate()
-                                .w_fill()
-                                .response();
-                            ui.tooltip(&url_resp, &item.url);
-
-                            let copy_lbl = if url_copied { "OK" } else { s.properties.copy };
-                            if ui
-                                .button(copy_lbl)
-                                .outline()
-                                .small()
-                                .disabled(busy)
-                                .clicked()
-                            {
-                                copy_url_clicked = true;
-                            }
-                        });
-
                     if tab == DetailsTab::Advanced {
                         if let Some(d) = &mut app.details {
                             headers_editor::render(
@@ -366,13 +359,14 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                 }
                             });
                     } else {
-                        // Overview Tab: Winc-style grouped metadata card + 52px FileIcon
+                        // Overview Tab: Winc-style grouped metadata card + 44px FileIcon
                         ui.container(
                             Style::row()
                                 .w_fill()
                                 .items_center()
                                 .gap(12)
-                                .p(10)
+                                .px(12)
+                                .py(10)
                                 .rounded(8)
                                 .bg(theme::GROUP_BG)
                                 .border(1, theme::BORDER),
@@ -384,7 +378,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                     ui.container(Style::row().w_fill().gap(10)).children(|ui| {
                                         meta_field_w(
                                             ui,
-                                            215.0,
+                                            196.0,
                                             s.properties.status,
                                             &status_text,
                                             failed,
@@ -403,7 +397,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                     ui.container(Style::row().w_fill().gap(10)).children(|ui| {
                                         meta_field_w(
                                             ui,
-                                            215.0,
+                                            196.0,
                                             s.properties.downloaded,
                                             &downloaded_text,
                                             false,
@@ -428,7 +422,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                     ui.container(Style::row().w_fill().gap(10)).children(|ui| {
                                         meta_field_w(
                                             ui,
-                                            215.0,
+                                            196.0,
                                             s.properties.proxy,
                                             proxy_display,
                                             false,
@@ -446,9 +440,9 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                 });
 
                             if let Some(bmp) = &bitmap {
-                                ui.image(bmp).size(48, 48);
+                                ui.image(bmp).size(44, 44);
                             } else {
-                                ui.icon(IconName::File).size(42).text_color(theme::MUTED_FG);
+                                ui.icon(IconName::File).size(38).text_color(theme::MUTED_FG);
                             }
                         });
 
@@ -457,7 +451,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                             .children(|ui| {
                                 ui.progress(progress as f64 / 100.0).w_fill();
                                 ui.text(format!("{progress}%"))
-                                    .text_size(12)
+                                    .text_size(11.5)
                                     .font_medium()
                                     .tabular_nums(true)
                                     .text_color(theme::FG);
@@ -478,137 +472,140 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                 )
                                 .text_size(11)
                                 .font_medium()
-                                .muted();
+                                .text_color(theme::MUTED_FG);
                                 render_connection_segments_bar(ui, &slices);
                             });
                     }
                 });
 
-                // Bottom Control Bar (Winc quiet strip inside card)
-                ui.container(
-                    Style::row()
-                        .w_fill()
-                        .items_center()
-                        .gap(6)
-                        .px(12)
-                        .py(8)
-                        .bg(theme::GROUP_BG)
-                        .border_t(1, theme::BORDER),
-                )
-                .children(|ui| {
-                    if adjustable {
-                        let mut p_val = item.proxy_name.clone();
-                        if ui
-                            .select(&mut p_val, &proxy_opts)
-                            .w(170)
-                            .disabled(!caps.proxy || control_busy.is_some())
-                            .changed()
-                        {
-                            new_proxy = Some(p_val);
-                        }
-
-                        let mut c_val = item.connections;
-                        let conn_resp = ui
-                            .select(&mut c_val, &conn_opts)
-                            .w(92)
-                            .disabled(!caps.connections || control_busy.is_some())
-                            .response();
-                        if conn_resp.changed() {
-                            new_conns = Some(c_val);
-                        }
-                        if !caps.connections {
-                            ui.tooltip(&conn_resp, s.properties.connections_locked);
-                        }
-
-                        let mut r_val = item.rate_limit_bps;
-                        if ui
-                            .select(&mut r_val, &rate_opts)
-                            .w(122)
-                            .disabled(!caps.rate_limit || control_busy.is_some())
-                            .changed()
-                        {
-                            new_rate = Some(r_val);
-                        }
+            // Bottom Control Bar — ALL controls locked to 26px small height!
+            ui.container(
+                Style::row()
+                    .w_fill()
+                    .items_center()
+                    .gap(6)
+                    .px(14)
+                    .py(8)
+                    .bg(theme::GROUP_BG)
+                    .border_t(1, theme::BORDER),
+            )
+            .children(|ui| {
+                if adjustable {
+                    let mut p_val = item.proxy_name.clone();
+                    if ui
+                        .select(&mut p_val, &proxy_opts)
+                        .small()
+                        .w(148)
+                        .disabled(!caps.proxy || control_busy.is_some())
+                        .changed()
+                    {
+                        new_proxy = Some(p_val);
                     }
 
-                    ui.spacer();
-
-                    if completed {
-                        if ui
-                            .button(s.download_row.open)
-                            .outline()
-                            .small()
-                            .disabled(busy)
-                            .clicked()
-                        {
-                            open_file_clicked = true;
-                        }
-                        if ui
-                            .button(s.download_row.open_folder)
-                            .outline()
-                            .small()
-                            .disabled(busy)
-                            .clicked()
-                        {
-                            open_folder_clicked = true;
-                        }
-                    } else if failed {
-                        if ui
-                            .button(s.properties.retry)
-                            .outline()
-                            .small()
-                            .disabled(busy)
-                            .clicked()
-                        {
-                            retry_clicked = true;
-                        }
-                        if ui
-                            .button(s.properties.close)
-                            .outline()
-                            .small()
-                            .disabled(busy)
-                            .clicked()
-                        {
-                            close_clicked = true;
-                        }
-                    } else {
-                        if paused {
-                            if ui
-                                .button(s.toolbar.resume)
-                                .outline()
-                                .small()
-                                .disabled(busy)
-                                .clicked()
-                            {
-                                resume_clicked = true;
-                            }
-                        } else if ui
-                            .button(s.download_row.pause)
-                            .outline()
-                            .small()
-                            .disabled(busy)
-                            .clicked()
-                        {
-                            pause_clicked = true;
-                        }
-                        if ui
-                            .button(s.new_download.cancel)
-                            .outline()
-                            .small()
-                            .disabled(busy)
-                            .clicked()
-                        {
-                            cancel_clicked = true;
-                        }
+                    let mut c_val = item.connections;
+                    let conn_resp = ui
+                        .select(&mut c_val, &conn_opts)
+                        .small()
+                        .w(84)
+                        .disabled(!caps.connections || control_busy.is_some())
+                        .response();
+                    if conn_resp.changed() {
+                        new_conns = Some(c_val);
                     }
-                });
+                    if !caps.connections {
+                        ui.tooltip(&conn_resp, s.properties.connections_locked);
+                    }
+
+                    let mut r_val = item.rate_limit_bps;
+                    if ui
+                        .select(&mut r_val, &rate_opts)
+                        .small()
+                        .w(108)
+                        .disabled(!caps.rate_limit || control_busy.is_some())
+                        .changed()
+                    {
+                        new_rate = Some(r_val);
+                    }
+                }
+
+                ui.spacer();
+
+                if completed {
+                    if ui
+                        .button(s.download_row.open)
+                        .outline()
+                        .small()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        open_file_clicked = true;
+                    }
+                    if ui
+                        .button(s.download_row.open_folder)
+                        .outline()
+                        .small()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        open_folder_clicked = true;
+                    }
+                } else if failed {
+                    if ui
+                        .button(s.properties.retry)
+                        .outline()
+                        .small()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        retry_clicked = true;
+                    }
+                    if ui
+                        .button(s.properties.close)
+                        .outline()
+                        .small()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        close_clicked = true;
+                    }
+                } else {
+                    if paused {
+                        if ui
+                            .button(s.toolbar.resume)
+                            .outline()
+                            .small()
+                            .disabled(busy)
+                            .clicked()
+                        {
+                            resume_clicked = true;
+                        }
+                    } else if ui
+                        .button(s.download_row.pause)
+                        .outline()
+                        .small()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        pause_clicked = true;
+                    }
+                    if ui
+                        .button(s.new_download.cancel)
+                        .outline()
+                        .small()
+                        .disabled(busy)
+                        .clicked()
+                    {
+                        cancel_clicked = true;
+                    }
+                }
             });
         });
+    });
 
     // Apply interactions
-    if let Some(next_tab) = switch_tab {
+    if tab != prev_tab {
         if let Some(d) = &mut app.details {
-            d.tab = next_tab;
+            d.tab = tab;
         }
     }
     if copy_url_clicked {
@@ -663,22 +660,28 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
 }
 
 fn meta_field(ui: &mut Ui<'_>, label: &str, value: &str, danger: bool, tooltip: Option<&str>) {
-    ui.container(Style::row().w_fill().gap(5).overflow_hidden())
-        .children(|ui| {
-            ui.text(label).text_size(12).muted();
-            let elem = ui
-                .text(value)
-                .text_size(12)
-                .tabular_nums(true)
-                .truncate()
-                .w_fill();
-            let resp = if danger {
-                elem.text_color(theme::DANGER).response()
-            } else {
-                elem.response()
-            };
-            ui.tooltip(&resp, tooltip.unwrap_or(value));
-        });
+    ui.container(
+        Style::row()
+            .w_fill()
+            .items_center()
+            .gap(5)
+            .overflow_hidden(),
+    )
+    .children(|ui| {
+        ui.text(label).text_size(11.5).text_color(theme::MUTED_FG);
+        let elem = ui
+            .text(value)
+            .text_size(12)
+            .tabular_nums(true)
+            .truncate()
+            .w_fill();
+        let resp = if danger {
+            elem.text_color(theme::DANGER).response()
+        } else {
+            elem.response()
+        };
+        ui.tooltip(&resp, tooltip.unwrap_or(value));
+    });
 }
 
 fn meta_field_w(
@@ -689,22 +692,28 @@ fn meta_field_w(
     danger: bool,
     tooltip: Option<&str>,
 ) {
-    ui.container(Style::row().w(width).gap(5).overflow_hidden())
-        .children(|ui| {
-            ui.text(label).text_size(12).muted();
-            let elem = ui
-                .text(value)
-                .text_size(12)
-                .tabular_nums(true)
-                .truncate()
-                .w_fill();
-            let resp = if danger {
-                elem.text_color(theme::DANGER).response()
-            } else {
-                elem.response()
-            };
-            ui.tooltip(&resp, tooltip.unwrap_or(value));
-        });
+    ui.container(
+        Style::row()
+            .w(width)
+            .items_center()
+            .gap(5)
+            .overflow_hidden(),
+    )
+    .children(|ui| {
+        ui.text(label).text_size(11.5).text_color(theme::MUTED_FG);
+        let elem = ui
+            .text(value)
+            .text_size(12)
+            .tabular_nums(true)
+            .truncate()
+            .w_fill();
+        let resp = if danger {
+            elem.text_color(theme::DANGER).response()
+        } else {
+            elem.response()
+        };
+        ui.tooltip(&resp, tooltip.unwrap_or(value));
+    });
 }
 
 fn render_connection_segments_bar(ui: &mut Ui<'_>, slices: &[ConnectionSegment]) {
@@ -732,13 +741,13 @@ fn render_connection_segments_bar(ui: &mut Ui<'_>, slices: &[ConnectionSegment])
             .join("\n")
     };
 
-    let resp = ui.canvas(Sizing::FILL, 10).paint(move |p| {
+    let resp = ui.canvas(Sizing::FILL, 8).paint(move |p| {
         let (w, h) = p.size();
         if slices_owned.is_empty() || w <= 0.0 {
             p.rounded(Rect::new(0.0, 0.0, w, h), 3.0, theme::SEGMENT_TRACK);
             return;
         }
-        let gap = 2.0f32;
+        let gap = 2.5f32;
         let count = slices_owned.len();
         let total_gap = gap * (count.saturating_sub(1) as f32);
         let avail_w = (w - total_gap).max(count as f32);

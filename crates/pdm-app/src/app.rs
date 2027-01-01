@@ -26,12 +26,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 pub const MAIN_WIDTH: f32 = 1040.0;
-pub const MAIN_HEIGHT: f32 = 620.0;
-pub const NEW_DOWNLOAD_WIDTH: f32 = 640.0;
-pub const NEW_DOWNLOAD_HEIGHT: f32 = 524.0;
-pub const DETAILS_WIDTH: f32 = 640.0;
-pub const DETAILS_HEIGHT_OVERVIEW: f32 = 296.0;
-pub const DETAILS_HEIGHT_ADVANCED: f32 = 470.0;
+pub const MAIN_HEIGHT: f32 = 600.0;
+pub const NEW_DOWNLOAD_WIDTH: f32 = 600.0;
+pub const NEW_DOWNLOAD_HEIGHT: f32 = 508.0;
+pub const DETAILS_WIDTH: f32 = 620.0;
+pub const DETAILS_HEIGHT_OVERVIEW: f32 = 290.0;
+pub const DETAILS_HEIGHT_ADVANCED: f32 = 460.0;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -43,15 +43,27 @@ pub fn window_details() -> Window {
     Window::named("download-details")
 }
 
+fn apply_winc_chrome(opts: Options) -> Options {
+    #[cfg(target_os = "macos")]
+    {
+        opts.integrated_title_bar(true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        opts.decorations(false)
+    }
+}
+
 pub fn main_window_options(lang: Lang) -> Options {
-    let mut opts = Options::new(format!("ProxyDownloadManager {VERSION}"))
-        .app_id(APP_ID)
-        .size(MAIN_WIDTH, MAIN_HEIGHT)
-        .min_size(780.0, 440.0)
-        .integrated_title_bar(true)
-        .appearance(Appearance::Light)
-        .theme(theme::light_theme())
-        .fonts(theme::font_set_for_lang(lang.code()));
+    let mut opts = apply_winc_chrome(
+        Options::new(format!("ProxyDownloadManager {VERSION}"))
+            .app_id(APP_ID)
+            .size(MAIN_WIDTH, MAIN_HEIGHT)
+            .min_size(780.0, 440.0)
+            .appearance(Appearance::Light)
+            .theme(theme::light_theme())
+            .fonts(theme::font_set_for_lang(lang.code())),
+    );
     if let Some(icon) = desktop::app_window_icon() {
         opts = opts.icon(icon);
     }
@@ -59,10 +71,12 @@ pub fn main_window_options(lang: Lang) -> Options {
 }
 
 pub fn new_download_window_options(title: &str) -> Options {
-    let mut opts = Options::new(title)
-        .size(NEW_DOWNLOAD_WIDTH, NEW_DOWNLOAD_HEIGHT)
-        .min_size(480.0, 420.0)
-        .centered();
+    let mut opts = apply_winc_chrome(
+        Options::new(title)
+            .size(NEW_DOWNLOAD_WIDTH, NEW_DOWNLOAD_HEIGHT)
+            .min_size(480.0, 420.0)
+            .centered(),
+    );
     if let Some(icon) = desktop::app_window_icon() {
         opts = opts.icon(icon);
     }
@@ -70,9 +84,11 @@ pub fn new_download_window_options(title: &str) -> Options {
 }
 
 pub fn details_window_options(title: &str, height: f32) -> Options {
-    let mut opts = Options::new(title)
-        .size(DETAILS_WIDTH, height)
-        .min_size(460.0, DETAILS_HEIGHT_OVERVIEW);
+    let mut opts = apply_winc_chrome(
+        Options::new(title)
+            .size(DETAILS_WIDTH, height)
+            .min_size(480.0, DETAILS_HEIGHT_OVERVIEW),
+    );
     if let Some(icon) = desktop::app_window_icon() {
         opts = opts.icon(icon);
     }
@@ -121,8 +137,17 @@ pub enum ProxyTestStatus {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Download,
+    Network,
+    App,
+}
+
 #[derive(Debug, Clone)]
 pub struct SettingsDialogState {
+    pub tab: SettingsTab,
     pub draft: Settings,
     pub global_rate_input: String,
     pub show_proxy_form: bool,
@@ -136,6 +161,7 @@ impl SettingsDialogState {
     pub fn from_settings(settings: Settings) -> Self {
         let global_rate_input = settings.global_rate_limit.to_string();
         Self {
+            tab: SettingsTab::Download,
             draft: settings,
             global_rate_input,
             show_proxy_form: false,

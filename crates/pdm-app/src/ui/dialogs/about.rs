@@ -32,7 +32,9 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
 
             ui.container(Style::row().w_fill().items_center().gap(8))
                 .children(|ui| {
-                    ui.select(&mut st.proxy_name, &proxy_options).w_fill();
+                    ui.select(&mut st.proxy_name, &proxy_options)
+                        .small()
+                        .w_fill();
                     let btn_label = if st.checking {
                         s.about.checking
                     } else {
