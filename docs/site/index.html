@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ProxyDownloadManager — 纯 Rust 原生多代理下载管理器</title>
+  <meta name="description" content="纯 Rust + CPUI 原生 CPU 渲染桌面下载管理器。每下载独立 HTTP/SOCKS5 代理、64 线程动态尾块窃取、HLS 合并、内置浏览器扩展、一键自更新，单文件约 7 MB。">
+  <meta name="theme-color" content="#E9EBEF">
+  <link rel="icon" type="image/png" href="assets/favicon.png">
+  <link rel="apple-touch-icon" href="assets/icon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a href="#main-heading" class="skip-link visually-hidden" data-i18n="skipToContent">跳到正文</a>
+
+  <div class="page-frame">
+    <header class="topbar island">
+      <a class="brand" href="#top" id="top">
+        <img class="brand-icon" src="assets/icon.png" alt="" width="28" height="28">
+        <span class="brand-name">ProxyDownloadManager</span>
+        <span class="version-pill" id="header-version">v0.24.4</span>
+      </a>
+
+      <nav class="topbar-nav" aria-label="主导航" data-i18n-aria-label="navPrimary">
+        <a href="#screens" data-i18n="navScreens">界面预览</a>
+        <a href="#capabilities" data-i18n="navCapabilities">核心特性</a>
+        <a href="#downloads" data-i18n="navDownloads">便携下载</a>
+        <a href="https://github.com/fb0sh/ProxyDownloadManager" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+
+      <div class="lang-switch" role="group" aria-label="语言切换" data-i18n-aria-label="langSwitchLabel">
+        <button type="button" class="lang-btn" data-lang="zh" aria-pressed="true">中文</button>
+        <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero island">
+        <div class="hero-top">
+          <div class="hero-copy">
+            <div class="hero-badge-row">
+              <img class="hero-app-icon" src="assets/icon.png" alt="ProxyDownloadManager 图标" data-i18n-alt="iconAlt" width="56" height="56">
+              <div>
+                <h1 id="main-heading" tabindex="-1" data-i18n="heroTitle">每个下载任务，独立选择代理</h1>
+                <p class="hero-lead" data-i18n="heroSubtitle">纯 Rust 与 CPUI 构建的原生 CPU 渲染桌面下载管理器。零 WebView、零 Electron，约 7 MB 免安装单文件，为多代理与高并发下载而生。</p>
+              </div>
+            </div>
+
+            <div class="hero-actions">
+              <a id="primary-download-btn" class="btn btn-primary" href="https://github.com/fb0sh/ProxyDownloadManager/releases/latest">
+                <svg class="btn-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+                  <path fill="currentColor" d="M8 2a.75.75 0 0 1 .75.75v6.69l2.22-2.22a.75.75 0 1 1 1.06 1.06l-3.5 3.5a.75.75 0 0 1-1.06 0l-3.5-3.5a.75.75 0 1 1 1.06-1.06l2.22 2.22V2.75A.75.75 0 0 1 8 2ZM3.25 13a.75.75 0 0 0 0 1.5h9.5a.75.75 0 0 0 0-1.5h-9.5Z"/>
+                </svg>
+                <span id="primary-download-label" data-i18n="downloadLatest">下载最新版本</span>
+                <span id="primary-download-meta" class="btn-meta"></span>
+              </a>
+
+              <a class="btn btn-secondary" href="#downloads" data-i18n="allPlatforms">全部平台与扩展</a>
+              <a class="btn btn-ghost" href="https://github.com/fb0sh/ProxyDownloadManager/releases" target="_blank" rel="noopener noreferrer" data-i18n="viewReleases">Releases</a>
+            </div>
+
+            <p class="release-status" id="release-status" data-i18n="releaseFallbackNote">免安装便携运行：Windows 单文件 .exe、macOS .app.zip、Linux .tar.gz。</p>
+          </div>
+
+          <dl class="hero-facts">
+            <div class="fact-item">
+              <dt data-i18n="factBinaryLabel">单文件体积</dt>
+              <dd class="tabular">~7 MB</dd>
+            </div>
+            <div class="fact-item">
+              <dt data-i18n="factEngineLabel">渲染引擎</dt>
+              <dd>CPUI 0.5</dd>
+            </div>
+            <div class="fact-item">
+              <dt data-i18n="factProxyLabel">代理协议</dt>
+              <dd>HTTP / SOCKS5</dd>
+            </div>
+            <div class="fact-item">
+              <dt data-i18n="factConnLabel">并发连接</dt>
+              <dd class="tabular">Auto / 1–64</dd>
+            </div>
+          </dl>
+        </div>
+
+        <div class="showcase" id="screens">
+          <div class="showcase-bar">
+            <div class="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="应用界面视图" data-i18n-aria-label="screensTablistLabel">
+              <button type="button" role="tab" id="tab-main" class="tab-btn" aria-selected="true" focusgroupstart data-panel="panel-main" data-i18n="tabMain">主窗口</button>
+              <button type="button" role="tab" id="tab-new" class="tab-btn" aria-selected="false" data-panel="panel-new" data-i18n="tabNew">新建下载</button>
+              <button type="button" role="tab" id="tab-details" class="tab-btn" aria-selected="false" data-panel="panel-details" data-i18n="tabDetails">下载详情</button>
+              <button type="button" role="tab" id="tab-settings" class="tab-btn" aria-selected="false" data-panel="panel-settings" data-i18n="tabSettings">设置与代理</button>
+            </div>
+            <span class="showcase-hint" data-i18n="clickToZoom">点击截图可全尺寸查看</span>
+          </div>
+
+          <div class="panels-stack">
+            <div role="tabpanel" id="panel-main" aria-labelledby="tab-main" class="screen-panel">
+              <div class="screen-frame">
+                <button type="button" class="screen-trigger" data-shot="main" aria-label="全尺寸查看主窗口截图" data-i18n-aria-label="zoomMain">
+                  <img
+                    src="screenshots/main-window.png"
+                    alt="ProxyDownloadManager 主窗口：Winc 浅色圆角浮岛界面，展示任务列表、每任务独立代理列、实时速度、搜索过滤与状态栏"
+                    data-i18n-alt="altMain"
+                    width="2080"
+                    height="1200"
+                    fetchpriority="high"
+                  >
+                </button>
+                <p class="screen-caption" data-i18n="captionMain">Winc 浅色无边框浮岛主窗口：分段筛选标签、每任务独立代理列、全局限速与底部实时状态栏。</p>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-new" aria-labelledby="tab-new" class="screen-panel" hidden="until-found">
+              <div class="screen-frame screen-frame-compact">
+                <button type="button" class="screen-trigger" data-shot="new" aria-label="全尺寸查看新建下载窗口截图" data-i18n-aria-label="zoomNew">
+                  <img
+                    src="screenshots/new-download.png"
+                    alt="ProxyDownloadManager 新建下载窗口：URL 自动探测文件大小与 Range 断点续传支持、代理与连接数选择、高级请求头编辑"
+                    data-i18n-alt="altNew"
+                    width="1200"
+                    height="1016"
+                    fetchpriority="low"
+                    loading="lazy"
+                  >
+                </button>
+                <p class="screen-caption" data-i18n="captionNew">异步 URL 探测实时展示文件大小、类型、Range 续传与最终重定向地址；支持单任务选代理、连接数与可编辑请求头。</p>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-details" aria-labelledby="tab-details" class="screen-panel" hidden="until-found">
+              <div class="screen-frame screen-frame-medium">
+                <button type="button" class="screen-trigger" data-shot="details" aria-label="全尺寸查看下载详情窗口截图" data-i18n-aria-label="zoomDetails">
+                  <img
+                    src="screenshots/details.png"
+                    alt="ProxyDownloadManager 下载详情窗口：总进度条、8 连接实时分片进度条、系统文件图标，底部可实时切换代理、连接数与限速"
+                    data-i18n-alt="altDetails"
+                    width="1240"
+                    height="580"
+                    fetchpriority="low"
+                    loading="lazy"
+                  >
+                </button>
+                <p class="screen-caption" data-i18n="captionDetails">横向紧凑详情窗一屏掌握状态、速度、代理与各连接分片进度；下载进行中可直接切换代理、调整连接数与限速。</p>
+              </div>
+            </div>
+
+            <div role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" class="screen-panel" hidden="until-found">
+              <div class="screen-frame">
+                <button type="button" class="screen-trigger" data-shot="settings" aria-label="全尺寸查看设置窗口截图" data-i18n-aria-label="zoomSettings">
+                  <img
+                    src="screenshots/settings.png"
+                    alt="ProxyDownloadManager 设置窗口：Winc 双栏分类导航与分组键值卡片，配置下载目录、默认线程、同时任务数、重试次数与代理管理"
+                    data-i18n-alt="altSettings"
+                    width="2080"
+                    height="1200"
+                    fetchpriority="low"
+                    loading="lazy"
+                  >
+                </button>
+                <p class="screen-caption" data-i18n="captionSettings">Winc 双栏分类设置与分组卡片：配置下载目录、默认线程、同时下载任务上限、重试策略、HTTP/SOCKS5 代理库与应用偏好。</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="island section-card" id="capabilities">
+        <div class="section-head">
+          <h2 data-i18n="capTitle">核心能力</h2>
+          <p class="section-desc" data-i18n="capSubtitle">核心引擎 pdm-core 与桌面界面 pdm-app 完全解耦，全部用纯 Rust 编写，专注稳定吞吐与原生轻量体验。</p>
+        </div>
+
+        <ul class="cap-grid">
+          <li class="cap-item">
+            <div class="cap-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="18" height="18"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M10 2.5a7.5 7.5 0 1 0 0 15 7.5 7.5 0 0 0 0-15ZM2.8 10h14.4M10 2.5c2 2.1 3 4.6 3 7.5s-1 5.4-3 7.5c-2-2.1-3-4.6-3-7.5s1-5.4 3-7.5Z"/></svg>
+            </div>
+            <h3 data-i18n="capProxyTitle">每下载独立代理</h3>
+            <p data-i18n="capProxyDesc">每个任务可单独指定直连或已配置的 HTTP / SOCKS5 代理（含认证）。直连模式显式禁用系统代理环境变量，探测 3 秒无响应自动回退默认代理。</p>
+          </li>
+
+          <li class="cap-item">
+            <div class="cap-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="18" height="18"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M3 5.5h14M3 10h10M3 14.5h14M15 8l2.5 2-2.5 2"/></svg>
+            </div>
+            <h3 data-i18n="capRangeTitle">多线程 Range 与动态尾块窃取</h3>
+            <p data-i18n="capRangeDesc">支持 1–64 连接或吞吐自适应 Auto，基于 SpanLease 区间租约在运行中对半切分慢速尾块（1 MiB 粒度），消除长尾拖速；ProgressLedger 保证断点续传与崩溃恢复零空洞。</p>
+          </li>
+
+          <li class="cap-item">
+            <div class="cap-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="18" height="18"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M4 4.5h12a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 14V6A1.5 1.5 0 0 1 4 4.5Zm4.5 3.3 4 2.2-4 2.2V7.8Z"/></svg>
+            </div>
+            <h3 data-i18n="capHlsTitle">HLS 流媒体分片合并</h3>
+            <p data-i18n="capHlsDesc">解析未加密 m3u8 主/子播放列表，支持多清晰度选择与 fMP4（#EXT-X-MAP）初始化头，8 路滑动窗口并发拉取并自动合并为可播放的 .mp4 / .ts。</p>
+          </li>
+
+          <li class="cap-item">
+            <div class="cap-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="18" height="18"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M7.5 3.5h5v2.2a1.8 1.8 0 1 1 0 3.6v2.2h-2.2a1.8 1.8 0 1 0-3.6 0H4.5v-5h2.2a1.8 1.8 0 1 0 0-3.6V3.5h.8Z"/></svg>
+            </div>
+            <h3 data-i18n="capExtTitle">编译内置浏览器扩展</h3>
+            <p data-i18n="capExtDesc">Chrome / Edge（MV3）与 Firefox（MV2）扩展直接编译内嵌在可执行文件中，启动即按版本自动同步到应用数据目录。通过本地 ws://127.0.0.1:18999 传递真实请求头与媒体嗅探列表。</p>
+          </li>
+
+          <li class="cap-item">
+            <div class="cap-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="18" height="18"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6M16.5 3.5v3.2h-3.2"/></svg>
+            </div>
+            <h3 data-i18n="capUpdateTitle">Winc 风格自动更新（直连或代理）</h3>
+            <p data-i18n="capUpdateDesc">后台静默检查新版本并在状态栏右下角呈现柔和蓝底更新胶囊；点击可选择直连或任一已配置代理下载，原地显示环形进度，完成后一键原子替换重启。</p>
+          </li>
+
+          <li class="cap-item">
+            <div class="cap-icon" aria-hidden="true">
+              <svg viewBox="0 0 20 20" width="18" height="18"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M11 2.5 4.5 11h5l-.5 6.5L15.5 9h-5l.5-6.5Z"/></svg>
+            </div>
+            <h3 data-i18n="capNativeTitle">纯 Rust + CPUI 原生速度</h3>
+            <p data-i18n="capNativeDesc">基于 CPUI 0.5 纯 CPU 渲染，无 WebView2 / Chromium 运行时与 GPU 上下文负担；约 7 MB 单文件冷启动即开，集成系统托盘、全局快捷键与原生文件图标。</p>
+          </li>
+        </ul>
+      </section>
+
+      <section class="island section-card" id="downloads">
+        <div class="section-head section-head-row">
+          <div>
+            <h2 data-i18n="dlTitle">便携下载</h2>
+            <p class="section-desc" data-i18n="dlSubtitle">全部平台均为免安装可执行产物，自动从 GitHub Releases 获取最新构建。</p>
+          </div>
+          <div class="release-meta-badge" id="release-meta-badge">
+            <span id="release-tag-label" class="tabular">v0.24.4</span>
+            <span id="release-date-label" class="release-date"></span>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="dl-table">
+            <caption class="visually-hidden" data-i18n="dlTableCaption">各平台便携可执行文件与浏览器扩展下载列表</caption>
+            <thead>
+              <tr>
+                <th scope="col" data-i18n="colPlatform">平台</th>
+                <th scope="col" data-i18n="colArtifact">产物形式</th>
+                <th scope="col" data-i18n="colSize">大小</th>
+                <th scope="col" data-i18n="colAction">获取</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Windows (x64)</th>
+                <td data-i18n="artWin">单文件便携 .exe（内置浏览器扩展）</td>
+                <td class="tabular" data-asset-size="win">—</td>
+                <td><a class="table-link" data-asset-link="win" href="https://github.com/fb0sh/ProxyDownloadManager/releases/latest" data-i18n="dlBtn">下载</a></td>
+              </tr>
+              <tr>
+                <th scope="row">macOS (Apple Silicon)</th>
+                <td data-i18n="artMacArm">便携 .app.zip（aarch64）</td>
+                <td class="tabular" data-asset-size="mac-arm">—</td>
+                <td><a class="table-link" data-asset-link="mac-arm" href="https://github.com/fb0sh/ProxyDownloadManager/releases/latest" data-i18n="dlBtn">下载</a></td>
+              </tr>
+              <tr>
+                <th scope="row">macOS (Intel)</th>
+                <td data-i18n="artMacX64">便携 .app.zip（x86_64）</td>
+                <td class="tabular" data-asset-size="mac-x64">—</td>
+                <td><a class="table-link" data-asset-link="mac-x64" href="https://github.com/fb0sh/ProxyDownloadManager/releases/latest" data-i18n="dlBtn">下载</a></td>
+              </tr>
+              <tr>
+                <th scope="row">Linux (x64)</th>
+                <td data-i18n="artLinux">便携 .tar.gz（含二进制与 extensions/）</td>
+                <td class="tabular" data-asset-size="linux">—</td>
+                <td><a class="table-link" data-asset-link="linux" href="https://github.com/fb0sh/ProxyDownloadManager/releases/latest" data-i18n="dlBtn">下载</a></td>
+              </tr>
+              <tr>
+                <th scope="row" data-i18n="rowExtensions">浏览器扩展独立包</th>
+                <td data-i18n="artExt">Chrome / Edge / Firefox .zip（应用已内置，按需单下）</td>
+                <td class="tabular" data-asset-size="ext">—</td>
+                <td>
+                  <span class="ext-links">
+                    <a class="table-link" data-asset-link="ext-chrome" href="https://github.com/fb0sh/ProxyDownloadManager/releases/latest">Chrome</a>
+                    <a class="table-link" data-asset-link="ext-edge" href="https://github.com/fb0sh/ProxyDownloadManager/releases/latest">Edge</a>
+                    <a class="table-link" data-asset-link="ext-firefox" href="https://github.com/fb0sh/ProxyDownloadManager/releases/latest">Firefox</a>
+                  </span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="ext-callout">
+          <p data-i18n="extTip">桌面端已内置 Chrome / Edge / Firefox 扩展。运行应用后点击工具栏「浏览器 → 打开扩展目录」，按开发者模式加载即可，升级应用后自动同步到最新版本。</p>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer island">
+      <div class="footer-left">
+        <span>ProxyDownloadManager</span>
+        <span class="footer-sep" aria-hidden="true">/</span>
+        <span>MIT License</span>
+        <span class="footer-sep" aria-hidden="true">/</span>
+        <span>Rust + CPUI</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/fb0sh/ProxyDownloadManager" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/fb0sh/ProxyDownloadManager/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/fb0sh/ProxyDownloadManager/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" data-i18n="footerChangelog">更新日志</a>
+        <a href="privacy.html" data-i18n="footerPrivacy">隐私政策</a>
+      </div>
+    </footer>
+  </div>
+
+  <dialog id="lightbox" class="lightbox" closedby="any" aria-labelledby="lightbox-title">
+    <div class="lightbox-header">
+      <h1 id="lightbox-title" class="lightbox-title">主窗口</h1>
+      <form method="dialog">
+        <button type="submit" class="btn btn-secondary lightbox-close" autofocus data-i18n="closeLabel">关闭</button>
+      </form>
+    </div>
+    <div class="lightbox-body">
+      <img id="lightbox-img" src="screenshots/main-window.png" alt="" width="2080" height="1200">
+    </div>
+    <p id="lightbox-caption" class="lightbox-caption"></p>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
