@@ -1,3 +1,4 @@
+use crate::types::{DownloadItem, DownloadPart, PartStatus, Phase};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -5,6 +6,9 @@ use std::sync::Mutex;
 /// Updates are cheap (no DB). Flushed to DB periodically by a background task.
 pub struct DownloadManagerState {
     inner: Mutex<HashMap<u64, DownloadRuntime>>,
+    /// Serializes DB progress flushes with `invalidate_for_restart` without
+    /// ever holding `inner` across SQLite disk I/O.
+    flush_gate: Mutex<()>,
 }
 
 #[derive(Clone, Debug)]
@@ -23,6 +27,12 @@ pub struct DownloadRuntime {
     /// progress events already queued before the restart are stale and must
     /// be dropped until the restart's own reset event arrives.
     restart_pending: bool,
+    /// Cached known total size (0 = unknown), avoiding SQLite SELECT on every HLS segment.
+    total_size: u64,
+    /// Cached last phase, avoiding SQLite SELECT/UPDATE on unchanged phases.
+    last_phase: Option<Phase>,
+    /// Generation bumped on `register` / `arm_restart` to guard async batch flushes.
+    generation: u64,
 }
 
 /// Result of applying one progress event.
@@ -47,12 +57,25 @@ impl DownloadManagerState {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
+            flush_gate: Mutex::new(()),
         }
+    }
+
+    /// Acquire the flush serialization gate (used by `invalidate_for_restart`
+    /// so an in-flight batch flush finishes before a DB reset).
+    pub fn lock_flush_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        recover_lock(self.flush_gate.lock())
     }
 
     /// Register a new active download (called when download starts).
     pub fn register(&self, id: u64) {
+        self.register_with_meta(id, 0, Some(Phase::Downloading));
+    }
+
+    /// Register a new active download with cached metadata (`total_size` and initial phase).
+    pub fn register_with_meta(&self, id: u64, total_size: u64, phase: Option<Phase>) {
         let mut map = recover_lock(self.inner.lock());
+        let next_gen = map.get(&id).map(|rt| rt.generation + 1).unwrap_or(1);
         map.insert(
             id,
             DownloadRuntime {
@@ -62,14 +85,58 @@ impl DownloadManagerState {
                 parts_dirty: false,
                 single_reset: false,
                 restart_pending: false,
+                total_size,
+                last_phase: phase,
+                generation: next_gen,
             },
         );
     }
 
+    pub fn is_registered(&self, id: u64) -> bool {
+        let map = recover_lock(self.inner.lock());
+        map.contains_key(&id)
+    }
+
+    /// Update cached `total_size` when unknown. Returns `true` when SQLite must
+    /// be updated (either transitioned from 0 → `total`, or `id` is unregistered).
+    pub fn check_and_set_total_if_unknown(&self, id: u64, total: u64) -> bool {
+        if total == 0 {
+            return false;
+        }
+        let mut map = recover_lock(self.inner.lock());
+        match map.get_mut(&id) {
+            Some(rt) => {
+                if rt.total_size == 0 {
+                    rt.total_size = total;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        }
+    }
+
+    /// Update cached phase. Returns `true` when SQLite must be updated
+    /// (actual state transition, or `id` is unregistered).
+    pub fn check_and_set_phase(&self, id: u64, phase: Phase) -> bool {
+        let mut map = recover_lock(self.inner.lock());
+        match map.get_mut(&id) {
+            Some(rt) => {
+                if rt.last_phase == Some(phase) {
+                    false
+                } else {
+                    rt.last_phase = Some(phase);
+                    true
+                }
+            }
+            None => true,
+        }
+    }
+
     /// Invalidate for a truncate-and-restart, atomically: zero the entry and
     /// arm the restart gate under ONE lock. Must run BEFORE the caller's DB
-    /// reset — the flush loop checks the gate under the same lock it writes
-    /// under, so no flush can land stale numbers after the DB reset.
+    /// reset (while holding `lock_flush_gate()`).
     pub fn arm_restart(&self, id: u64) {
         let mut map = recover_lock(self.inner.lock());
         if let Some(rt) = map.get_mut(&id) {
@@ -78,6 +145,7 @@ impl DownloadManagerState {
             rt.parts_dirty = true;
             rt.single_reset = true;
             rt.restart_pending = true;
+            rt.generation = rt.generation.wrapping_add(1);
         }
     }
 
@@ -136,9 +204,37 @@ impl DownloadManagerState {
         }
     }
 
-    pub(crate) fn get_part_downloaded(&self, id: u64) -> Option<Vec<u64>> {
+    /// Overlay live runtime progress onto all items under a single lock.
+    pub(crate) fn overlay_items(&self, items: &mut [DownloadItem]) {
         let map = recover_lock(self.inner.lock());
-        map.get(&id).map(|rt| rt.part_downloaded.clone())
+        if map.is_empty() {
+            return;
+        }
+        for item in items.iter_mut() {
+            let Some(rt) = map.get(&item.id) else {
+                continue;
+            };
+            item.downloaded = rt.downloaded;
+            if !rt.part_downloaded.is_empty() {
+                if item.parts.is_empty() {
+                    item.parts = vec![DownloadPart {
+                        index: 0,
+                        start: 0,
+                        end: item.total_size,
+                        downloaded: rt.part_downloaded.first().copied().unwrap_or(0),
+                        temp_path: String::new(),
+                        status: PartStatus::Downloading,
+                        retries: 0,
+                    }];
+                } else {
+                    for (i, d) in rt.part_downloaded.iter().enumerate() {
+                        if let Some(part) = item.parts.get_mut(i) {
+                            part.downloaded = *d;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Remove a download from runtime state (called on complete/error/cancel).
@@ -147,41 +243,52 @@ impl DownloadManagerState {
         map.remove(&id);
     }
 
-    /// Flush all dirty entries to the database.
-    /// Each entry's check and DB write happen while holding the map lock, so
-    /// a flush can never write numbers that predate an `arm_restart` (which
-    /// mutates the entry under the same lock BEFORE its own DB reset).
-    /// Returns the number of entries successfully flushed.
-    /// Failed entries stay dirty and retry on the next flush cycle.
+    /// Flush all dirty entries to the database in a single SQLite transaction
+    /// without holding `inner` across disk I/O. Serialized with
+    /// `invalidate_for_restart` via `flush_gate` and guarded by `generation`.
     pub fn flush_to_db(&self, db: &crate::state::db::Db) -> usize {
-        let ids: Vec<u64> = {
+        let _gate = recover_lock(self.flush_gate.lock());
+
+        let snapshot: Vec<(u64, u64, u64, Option<Vec<u64>>)> = {
             let map = recover_lock(self.inner.lock());
-            map.keys().copied().collect()
+            map.iter()
+                .filter_map(|(&id, rt)| {
+                    if rt.restart_pending || (rt.downloaded == rt.last_flushed && !rt.parts_dirty) {
+                        return None;
+                    }
+                    let parts = if rt.parts_dirty && !rt.part_downloaded.is_empty() {
+                        Some(rt.part_downloaded.clone())
+                    } else {
+                        None
+                    };
+                    Some((id, rt.generation, rt.downloaded, parts))
+                })
+                .collect()
         };
-        let mut flushed = 0usize;
-        for id in ids {
-            let mut map = recover_lock(self.inner.lock());
-            let Some(rt) = map.get_mut(&id) else { continue };
-            if rt.restart_pending {
-                // Mid-invalidation: the reset event will re-dirty the entry.
-                continue;
+
+        if snapshot.is_empty() {
+            return 0;
+        }
+
+        let batch: Vec<(u64, u64, Option<Vec<u64>>)> = snapshot
+            .iter()
+            .map(|(id, _, dl, parts)| (*id, *dl, parts.clone()))
+            .collect();
+
+        let Ok(flushed) = db.flush_progress_batch(&batch) else {
+            return 0;
+        };
+
+        let mut map = recover_lock(self.inner.lock());
+        for (id, generation, downloaded, had_parts) in snapshot {
+            if let Some(rt) = map.get_mut(&id) {
+                if rt.generation == generation && !rt.restart_pending {
+                    rt.last_flushed = downloaded;
+                    if had_parts.is_some() && rt.downloaded == downloaded {
+                        rt.parts_dirty = false;
+                    }
+                }
             }
-            if rt.downloaded == rt.last_flushed && !rt.parts_dirty {
-                continue;
-            }
-            let downloaded = rt.downloaded;
-            let parts = if rt.parts_dirty && !rt.part_downloaded.is_empty() {
-                Some(rt.part_downloaded.clone())
-            } else {
-                None
-            };
-            if db.flush_progress(id, downloaded, parts.as_deref()).is_ok() {
-                rt.last_flushed = downloaded;
-                rt.parts_dirty = false;
-                flushed += 1;
-            }
-            // Failed entries keep their last_flushed / parts_dirty, so they stay dirty
-            // and will be retried on the next flush cycle.
         }
         flushed
     }

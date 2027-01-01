@@ -17,6 +17,9 @@ use crate::types::*;
 pub struct ProgressLedger {
     db: Db,
     runtime: DownloadManagerState,
+    /// Serializes `mark_queued` vs `on_started` so a fast slot handoff can never
+    /// have `mark_queued` overwrite `Downloading` back to `Queued`.
+    status_lock: std::sync::Mutex<()>,
 }
 
 /// Reconciled progress for one download, derived from a single chosen source.
@@ -162,6 +165,7 @@ impl ProgressLedger {
         Self {
             db,
             runtime: DownloadManagerState::new(),
+            status_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -171,36 +175,11 @@ impl ProgressLedger {
         self.db.get_by_id(id)
     }
 
-    /// List rows with live runtime progress overlaid, so the Progress Map and
-    /// the table stay current between flushes.
+    /// List rows with live runtime progress overlaid under a single lock, so the
+    /// Progress Map and the table stay current between flushes.
     pub fn list_items(&self) -> PdmResult<Vec<DownloadItem>> {
         let mut items = self.db.list_downloads()?;
-        for item in items.iter_mut() {
-            if let Some(dl) = self.runtime.get_downloaded(item.id) {
-                item.downloaded = dl;
-            }
-            if let Some(parts) = self.runtime.get_part_downloaded(item.id) {
-                if !parts.is_empty() {
-                    if item.parts.is_empty() {
-                        item.parts = vec![DownloadPart {
-                            index: 0,
-                            start: 0,
-                            end: item.total_size,
-                            downloaded: parts.first().copied().unwrap_or(0),
-                            temp_path: String::new(),
-                            status: PartStatus::Downloading,
-                            retries: 0,
-                        }];
-                    } else {
-                        for (i, d) in parts.iter().enumerate() {
-                            if let Some(part) = item.parts.get_mut(i) {
-                                part.downloaded = *d;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.runtime.overlay_items(&mut items);
         Ok(items)
     }
 
@@ -235,7 +214,14 @@ impl ProgressLedger {
 
     /// Admission outcome: no slot was free — the row waits as Queued and
     /// flips back to Downloading when the engine actually starts.
+    /// Serialized against `on_started` and guarded by `runtime.is_registered(id)`
+    /// so an immediate slot handoff can never be reverted from Downloading back
+    /// to Queued.
     pub fn mark_queued(&self, id: u64) {
+        let _guard = self.status_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.runtime.is_registered(id) {
+            return;
+        }
         if let Ok(Some(mut item)) = self.db.get_by_id(id) {
             if matches!(
                 item.status,
@@ -252,8 +238,10 @@ impl ProgressLedger {
     /// first engine event. A Queued row becomes Downloading here — the engine
     /// actually starting IS the Queued → Downloading transition.
     fn on_started(&self, id: u64) {
-        self.runtime.register(id);
+        let _guard = self.status_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(Some(mut item)) = self.db.get_by_id(id) {
+            self.runtime
+                .register_with_meta(id, item.total_size, Some(Phase::Downloading));
             if matches!(
                 item.status,
                 DownloadStatus::Queued | DownloadStatus::Connecting | DownloadStatus::Retrying
@@ -268,6 +256,8 @@ impl ProgressLedger {
                 self.runtime
                     .update_progress(id, basis.downloaded, Some(basis.part_downloaded));
             }
+        } else {
+            self.runtime.register(id);
         }
     }
 
@@ -302,46 +292,53 @@ impl ProgressLedger {
     }
 
     /// Fill in an unknown total (HLS segment count) without touching a known size.
+    /// Uses the runtime cache so SQLite is only touched once per download.
     fn set_total_if_unknown(&self, id: u64, total: u64) {
-        if total == 0 {
+        if !self.runtime.check_and_set_total_if_unknown(id, total) {
             return;
         }
-        if let Ok(Some(mut item)) = self.db.get_by_id(id) {
-            if item.total_size == 0 {
-                item.total_size = total;
-                let _ = self.db.update_download(&item);
-            }
-        }
+        let _ = self.db.update_total_size_if_unknown(id, total);
     }
 
     /// Reflect retrying / merging / downloading on a live row. Ignores a
     /// worker that lost the race with pause, complete, or failure.
+    /// Uses the runtime phase cache so SQLite is only hit on actual transitions.
     fn note_phase(&self, id: u64, phase: Phase) {
+        if !self.runtime.check_and_set_phase(id, phase) {
+            return;
+        }
         let next = match phase {
             Phase::Retrying => DownloadStatus::Retrying,
             Phase::Merging => DownloadStatus::Merging,
             Phase::Downloading => DownloadStatus::Downloading,
         };
-        if let Ok(Some(mut item)) = self.db.get_by_id(id) {
-            if matches!(
-                item.status,
-                DownloadStatus::Paused | DownloadStatus::Completed | DownloadStatus::Failed(_)
-            ) {
-                return;
-            }
-            if std::mem::discriminant(&item.status) != std::mem::discriminant(&next) {
-                item.status = next;
-                let _ = self.db.update_download(&item);
-            }
-        }
+        let _ = self.db.update_status_if_live(id, &next);
     }
 
     /// Mark download as completed: clean up runtime, update DB status.
+    /// For unknown-size downloads (`total_size == 0`), resolves the actual byte
+    /// count from the finalized file or runtime counter instead of wiping to 0.
     pub fn on_completed(&self, id: u64) {
+        let rt_downloaded = self.runtime.get_downloaded(id);
         self.runtime.remove(id);
         if let Ok(Some(mut item)) = self.db.get_by_id(id) {
             item.status = DownloadStatus::Completed;
-            item.downloaded = item.total_size;
+            if item.total_size == 0 {
+                let disk_len = std::fs::metadata(&item.save_path)
+                    .map(|m| m.len())
+                    .ok()
+                    .filter(|&n| n > 0);
+                let actual = disk_len
+                    .or_else(|| rt_downloaded.filter(|&n| n > 0))
+                    .unwrap_or(item.downloaded);
+                item.total_size = actual;
+                item.downloaded = actual;
+                if item.parts.len() == 1 && item.parts[0].end == 0 {
+                    item.parts[0].end = actual;
+                }
+            } else {
+                item.downloaded = item.total_size;
+            }
             for part in item.parts.iter_mut() {
                 let len = part.end.saturating_sub(part.start);
                 part.downloaded = len;
@@ -431,7 +428,7 @@ impl ProgressLedger {
     /// parts (all zero) win and the total is corrected down.
     /// Returns how many items were recovered.
     pub fn recover_stale_downloads(&self) -> usize {
-        let Ok(items) = self.db.list_downloads() else {
+        let Ok(items) = self.db.list_live_downloads() else {
             return 0;
         };
         let mut n = 0usize;
@@ -483,20 +480,16 @@ impl ProgressLedger {
         self.db.update_download(&item)
     }
 
-    pub fn find_active_duplicate(&self, url: &str, save_path: &str) -> PdmResult<Option<u64>> {
-        let items = self.db.list_downloads()?;
-        Ok(items.into_iter().find_map(|i| {
-            let same_url = i.url == url || (!i.final_url.is_empty() && i.final_url == url);
-            let same_path = i.save_path == save_path;
-            if (same_url || same_path)
-                && (i.status.is_live()
-                    || matches!(i.status, DownloadStatus::Queued | DownloadStatus::Paused))
-            {
-                Some(i.id)
-            } else {
-                None
-            }
-        }))
+    /// Check whether the same URL is already active, queued, or paused.
+    /// Distinct URLs that happen to share a filename are NOT duplicates — they
+    /// are resolved through `apply_conflict_policy` (e.g. auto-renamed).
+    pub fn find_active_duplicate(&self, url: &str, _save_path: &str) -> PdmResult<Option<u64>> {
+        self.db.find_active_duplicate_url(url)
+    }
+
+    /// Return all `save_path`s currently reserved by active, queued, or paused downloads.
+    pub fn reserved_save_paths(&self) -> PdmResult<std::collections::HashSet<String>> {
+        self.db.list_reserved_save_paths()
     }
 
     /// Replace the URL (and optional validators) after a refresh-URL probe.
@@ -551,6 +544,7 @@ impl ProgressLedger {
     /// the DB reset, and the flush loop checks the gate under that same lock
     /// — so no flush can write pre-restart numbers over the reset row.
     pub fn invalidate_for_restart(&self, id: u64) {
+        let _gate = self.runtime.lock_flush_gate();
         self.runtime.arm_restart(id);
         let _ = self.db.reset_parts_to_single(id, 0);
         let _ = gob::delete_state(id);
@@ -1265,6 +1259,51 @@ mod tests {
         assert_eq!(ledger.runtime.get_downloaded(10), Some(500));
 
         ledger.on_deleted(10).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn on_completed_preserves_unknown_size_download_bytes() {
+        let (ledger, dir) = test_ledger("unknown_size_done");
+        let mut item = sample_item(91);
+        item.total_size = 0;
+        item.downloaded = 0;
+        item.status = DownloadStatus::Downloading;
+        item.save_path = dir.join("stream.bin").to_string_lossy().into_owned();
+        std::fs::write(&item.save_path, vec![0xABu8; 4321]).unwrap();
+        ledger.insert_item(&item).unwrap();
+        ledger.on_started(91);
+        ledger.record_progress(91, 4321, Some(vec![4321]), true);
+
+        ledger.on_completed(91);
+        let got = ledger.get_item(91).unwrap().unwrap();
+        assert!(matches!(got.status, DownloadStatus::Completed));
+        assert_eq!(got.total_size, 4321);
+        assert_eq!(got.downloaded, 4321);
+
+        ledger.on_deleted(91).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_queued_after_on_started_does_not_revert_downloading() {
+        let (ledger, dir) = test_ledger("mark_queued_race");
+        let mut item = sample_item(92);
+        item.status = DownloadStatus::Connecting;
+        ledger.insert_item(&item).unwrap();
+
+        // Simulate immediate slot handoff: DownloadStarted arrived before mark_queued.
+        ledger.on_started(92);
+        ledger.mark_queued(92);
+
+        let got = ledger.get_item(92).unwrap().unwrap();
+        assert!(
+            matches!(got.status, DownloadStatus::Downloading),
+            "mark_queued must not overwrite Downloading after on_started, got {:?}",
+            got.status
+        );
+
+        ledger.on_deleted(92).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

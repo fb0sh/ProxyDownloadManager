@@ -6,7 +6,7 @@ use crate::types::{EngineConfig, Event, PdmResult};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::sync::{mpsc, Mutex};
 
 /// Outcome of submitting a download to the pool.
 #[derive(Debug, PartialEq, Eq)]
@@ -43,6 +43,26 @@ struct ActiveDownload {
 
 type ActiveMap = Arc<Mutex<HashMap<u64, ActiveDownload>>>;
 
+/// Active download admission counter.
+/// `max_active == 0` means unlimited. `running` tracks every admitted task
+/// until its `SlotGuard` drops, so changing `max_active` at runtime never
+/// orphans permits or exceeds the limit.
+struct SlotState {
+    max_active: u32,
+    running: u32,
+}
+
+struct SlotGuard {
+    slots: Arc<std::sync::Mutex<SlotState>>,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        let mut state = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        state.running = state.running.saturating_sub(1);
+    }
+}
+
 /// Everything a running task needs to clean up after itself and hand its
 /// permit to the next queued download.
 #[derive(Clone)]
@@ -51,15 +71,12 @@ struct SpawnCtx {
     event_tx: mpsc::UnboundedSender<Event>,
     active: ActiveMap,
     pending: Arc<Mutex<VecDeque<PendingDownload>>>,
-    /// `None` is unlimited: every download starts immediately. `Some` holds the
-    /// user's explicit concurrent-download limit. The holder is a `std::sync`
-    /// mutex because admission only does a non-blocking `try_acquire_owned`.
-    slots: Arc<std::sync::Mutex<Option<Arc<Semaphore>>>>,
+    slots: Arc<std::sync::Mutex<SlotState>>,
     global_limiter: Arc<crate::network::limiter::RateLimiter>,
 }
 
 pub struct WorkerPool {
-    slots: Arc<std::sync::Mutex<Option<Arc<Semaphore>>>>,
+    slots: Arc<std::sync::Mutex<SlotState>>,
     pool: Arc<NetworkPool>,
     event_tx: mpsc::UnboundedSender<Event>,
     active: ActiveMap,
@@ -88,13 +105,11 @@ impl WorkerPool {
                 max_workers.to_string()
             }
         );
-        let slots = if max_workers == 0 {
-            None
-        } else {
-            Some(Arc::new(Semaphore::new(max_workers as usize)))
-        };
         Self {
-            slots: Arc::new(std::sync::Mutex::new(slots)),
+            slots: Arc::new(std::sync::Mutex::new(SlotState {
+                max_active: max_workers,
+                running: 0,
+            })),
             pool: Arc::new(NetworkPool::new(danger_accept_invalid_certs)),
             event_tx,
             active: Arc::new(Mutex::new(HashMap::new())),
@@ -104,15 +119,16 @@ impl WorkerPool {
         }
     }
 
-    /// Try to reserve one running-download slot. `Ok(None)` is an unlimited
-    /// pool, `Ok(Some(permit))` a reserved slot, `Err(())` a full pool.
-    fn try_acquire_slot(
-        slots: &std::sync::Mutex<Option<Arc<Semaphore>>>,
-    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, ()> {
-        let guard = slots.lock().map_err(|_| ())?;
-        match guard.as_ref() {
-            None => Ok(None),
-            Some(sem) => sem.clone().try_acquire_owned().map(Some).map_err(|_| ()),
+    /// Try to reserve one running-download slot.
+    fn try_acquire_slot(slots: &Arc<std::sync::Mutex<SlotState>>) -> Result<SlotGuard, ()> {
+        let mut state = slots.lock().unwrap_or_else(|e| e.into_inner());
+        if state.max_active == 0 || state.running < state.max_active {
+            state.running += 1;
+            Ok(SlotGuard {
+                slots: Arc::clone(slots),
+            })
+        } else {
+            Err(())
         }
     }
 
@@ -174,7 +190,7 @@ impl WorkerPool {
     fn launch(
         ctx: SpawnCtx,
         mut cfg: EngineConfig,
-        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        permit: SlotGuard,
         id: u64,
         hooks: EngineHooks,
     ) -> ActiveDownload {
@@ -305,15 +321,20 @@ impl WorkerPool {
     }
 
     /// Change the number of simultaneously running downloads. `0` means
-    /// unlimited. Queued downloads start immediately when the new limit allows.
+    /// unlimited. Queued downloads start immediately when the new limit allows,
+    /// accounting for already-running downloads.
     pub async fn set_max_active(&self, max_active: u32) {
-        let slots = if max_active == 0 {
-            None
-        } else {
-            Some(Arc::new(Semaphore::new(max_active as usize)))
+        let changed = {
+            let mut state = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if state.max_active == max_active {
+                false
+            } else {
+                state.max_active = max_active;
+                true
+            }
         };
-        if let Ok(mut guard) = self.slots.lock() {
-            *guard = slots;
+        if !changed {
+            return;
         }
         log::info!(
             "[ProxyDM] max active downloads = {}",
@@ -845,5 +866,42 @@ mod tests {
         assert!(pool.pending.lock().await.is_empty());
 
         pool.cancel_and_wait(id1).await;
+    }
+
+    #[tokio::test]
+    async fn set_max_active_does_not_bypass_limit_while_download_is_running() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let pool = WorkerPool::new(1, tx, false, 1, 0);
+        let slow_url = spawn_slow_server().await;
+
+        let mut cfg1 = test_config();
+        cfg1.url = slow_url.clone();
+        let id1 = pool.next_id();
+        assert_eq!(
+            pool.add_with_id(cfg1, id1, hooks()).await.unwrap(),
+            Admission::Started
+        );
+
+        let mut cfg2 = test_config();
+        cfg2.url = slow_url;
+        let id2 = pool.next_id();
+        assert_eq!(
+            pool.add_with_id(cfg2, id2, hooks()).await.unwrap(),
+            Admission::Queued
+        );
+
+        // Re-applying the same limit (e.g. saving unrelated Settings) must NOT
+        // replace the slot tracker and launch id2 concurrently with id1.
+        pool.set_max_active(1).await;
+        assert_eq!(pool.active.lock().await.len(), 1);
+        assert_eq!(pool.pending.lock().await.len(), 1);
+
+        // Raising the limit from 1 -> 2 should dispatch exactly 1 queued item.
+        pool.set_max_active(2).await;
+        assert_eq!(pool.active.lock().await.len(), 2);
+        assert!(pool.pending.lock().await.is_empty());
+
+        pool.cancel_and_wait(id1).await;
+        pool.cancel_and_wait(id2).await;
     }
 }

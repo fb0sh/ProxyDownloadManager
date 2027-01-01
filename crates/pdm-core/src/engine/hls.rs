@@ -1,4 +1,4 @@
-use crate::engine::transfer::{send_headers, Fetched, Transfer, Want};
+use crate::engine::transfer::{send_headers, Fetched, Transfer, TransferBuffers, Want};
 use crate::network::limiter::MultiLimiter;
 use crate::network::pool::NetworkPool;
 use crate::network::protocol::PerfStats;
@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use url::Url;
 
 #[derive(Debug, Clone)]
@@ -32,9 +32,10 @@ pub struct HlsPlaylist {
 pub struct HlsSegment {
     pub uri: String,
     pub duration: f64,
+    pub byte_range: Option<Task>,
 }
 
-fn parse_byterange(spec: &str) -> Option<Task> {
+fn parse_byterange(spec: &str, default_offset: u64) -> Option<Task> {
     // RFC 8216: BYTERANGE="<n>[@<o>]"
     let s = spec.trim();
     if let Some((len_s, off_s)) = s.split_once('@') {
@@ -47,7 +48,10 @@ fn parse_byterange(spec: &str) -> Option<Task> {
     } else {
         let length: u64 = s.parse().ok()?;
         if length > 0 {
-            Some(Task { offset: 0, length })
+            Some(Task {
+                offset: default_offset,
+                length,
+            })
         } else {
             None
         }
@@ -66,6 +70,8 @@ pub fn parse_playlist(text: &str, base: &str) -> PdmResult<HlsPlaylist> {
     let mut drm = false;
     let mut pending_stream: Option<(u64, String, String)> = None;
     let mut pending_dur: Option<f64> = None;
+    let mut pending_byterange: Option<Task> = None;
+    let mut next_byterange_offset: u64 = 0;
 
     for raw in text.lines() {
         let line = raw.trim();
@@ -91,12 +97,20 @@ pub fn parse_playlist(text: &str, base: &str) -> PdmResult<HlsPlaylist> {
         if line.starts_with("#EXT-X-MAP") {
             if init_map.is_none() {
                 if let Some(raw_uri) = attr(line, "URI").filter(|u| !u.is_empty()) {
-                    let byte_range = attr(line, "BYTERANGE").and_then(|b| parse_byterange(&b));
+                    let byte_range = attr(line, "BYTERANGE").and_then(|b| parse_byterange(&b, 0));
                     init_map = Some(HlsInitMap {
                         uri: resolve(&base_url, &raw_uri),
                         byte_range,
                     });
                 }
+            }
+            continue;
+        }
+        if line.starts_with("#EXT-X-BYTERANGE:") {
+            let spec = line.split_once(':').map(|(_, v)| v).unwrap_or("");
+            if let Some(task) = parse_byterange(spec, next_byterange_offset) {
+                next_byterange_offset = task.offset.saturating_add(task.length);
+                pending_byterange = Some(task);
             }
             continue;
         }
@@ -134,6 +148,7 @@ pub fn parse_playlist(text: &str, base: &str) -> PdmResult<HlsPlaylist> {
             segments.push(HlsSegment {
                 uri,
                 duration: pending_dur.take().unwrap_or(0.0),
+                byte_range: pending_byterange.take(),
             });
         }
     }
@@ -268,70 +283,95 @@ impl HlsDownloader {
         }
 
         let part_dir = crate::engine::file_io::hls_part_dir(cfg.id);
-        std::fs::create_dir_all(&part_dir)?;
+        tokio::fs::create_dir_all(&part_dir)
+            .await
+            .map_err(|e| PdmError::Io(e.to_string()))?;
 
         // Separate internal `stop` from user `cancel` so a fatal segment failure
         // immediately stops sibling workers without masquerading as user pause.
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
         let cancel_mirror = {
             let cancel = cancel.clone();
             let stop = stop.clone();
+            let stop_notify = stop_notify.clone();
             tokio::spawn(async move {
                 while !stop.load(Ordering::Relaxed) {
                     if cancel.load(Ordering::Relaxed) {
-                        stop.store(true, Ordering::Relaxed);
+                        stop.store(true, Ordering::Release);
+                        stop_notify.notify_waiters();
                         break;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    tokio::select! {
+                        biased;
+                        _ = stop_notify.notified() => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                    }
                 }
             })
         };
 
-        let transfer = Arc::new(Transfer::new(
-            self.pool.get_client(proxy)?,
-            cfg,
-            limiter,
-            stop.clone(),
-            Arc::new(PerfStats::new(cfg.id)),
-        ));
+        let transfer = Arc::new(
+            Transfer::new(
+                self.pool.get_client(proxy)?,
+                cfg,
+                limiter,
+                stop.clone(),
+                Arc::new(PerfStats::new(cfg.id)),
+            )
+            .with_stop_notify(stop_notify.clone()),
+        );
 
         // Fetch fMP4 `#EXT-X-MAP` initialization segment first if present.
         let init_map = media.init_map.clone();
         if let Some(ref map) = init_map {
             let init_final = part_dir.join("init.part");
-            let already_ok = std::fs::metadata(&init_final)
+            let already_ok = tokio::fs::metadata(&init_final)
+                .await
                 .map(|m| m.len() > 0)
                 .unwrap_or(false);
             if !already_ok {
                 let init_tmp = part_dir.join("init.part.tmp");
-                let file = std::fs::File::create(&init_tmp)?;
+                let tmp_for_open = init_tmp.clone();
+                let file =
+                    tokio::task::spawn_blocking(move || std::fs::File::create(&tmp_for_open))
+                        .await
+                        .map_err(|e| PdmError::Io(e.to_string()))?
+                        .map_err(|e| PdmError::Io(e.to_string()))?;
+                let file = Arc::new(file);
                 let want = match map.byte_range.clone() {
                     Some(task) => Want::Range(task),
                     None => Want::Whole,
                 };
+                let mut buffers = TransferBuffers::new();
                 let fetched = transfer
-                    .fetch(&map.uri, &file, want, 0, &|_, _| {}, &|_| {})
+                    .fetch_buffered(&map.uri, &file, want, 0, &mut buffers, &|_, _| {}, &|_| {})
                     .await;
                 drop(file);
                 match fetched {
                     Fetched::Complete => {
-                        std::fs::rename(&init_tmp, &init_final)?;
+                        tokio::fs::rename(&init_tmp, &init_final)
+                            .await
+                            .map_err(|e| PdmError::Io(e.to_string()))?;
                     }
                     Fetched::Stopped => {
-                        let _ = std::fs::remove_file(&init_tmp);
-                        stop.store(true, Ordering::Relaxed);
+                        let _ = tokio::fs::remove_file(&init_tmp).await;
+                        stop.store(true, Ordering::Release);
+                        stop_notify.notify_waiters();
                         let _ = cancel_mirror.await;
                         return Err(PdmError::Cancelled);
                     }
                     Fetched::RangeLost => {
-                        let _ = std::fs::remove_file(&init_tmp);
-                        stop.store(true, Ordering::Relaxed);
+                        let _ = tokio::fs::remove_file(&init_tmp).await;
+                        stop.store(true, Ordering::Release);
+                        stop_notify.notify_waiters();
                         let _ = cancel_mirror.await;
                         return Err(PdmError::RangeLost);
                     }
                     Fetched::Failed(err) => {
-                        let _ = std::fs::remove_file(&init_tmp);
-                        stop.store(true, Ordering::Relaxed);
+                        let _ = tokio::fs::remove_file(&init_tmp).await;
+                        stop.store(true, Ordering::Release);
+                        stop_notify.notify_waiters();
                         let _ = cancel_mirror.await;
                         return Err(err);
                     }
@@ -355,18 +395,25 @@ impl HlsDownloader {
         let abort_err: Arc<Mutex<Option<PdmError>>> = Arc::new(Mutex::new(None));
         let mut workers = Vec::with_capacity(conns);
 
-        for _ in 0..conns {
+        for worker_idx in 0..conns {
             let segments = segments.clone();
             let cursor = cursor.clone();
             let done_count = done_count.clone();
             let part_dir = part_dir.clone();
-            let transfer = transfer.clone();
+            // Stripe HLS workers across NetworkPool lanes so shaped CDNs don't
+            // bottleneck all 8-16 workers onto a single TCP/H2 connection.
+            let worker_transfer = match self.pool.get_lane_client(proxy, worker_idx as u32) {
+                Ok(client) => transfer.with_client(client),
+                Err(_) => transfer.with_client(transfer.client.clone()),
+            };
             let stop = stop.clone();
+            let stop_notify = stop_notify.clone();
             let abort_err = abort_err.clone();
             let event_tx = self.event_tx.clone();
             let download_id = cfg.id;
 
             workers.push(tokio::spawn(async move {
+                let mut buffers = TransferBuffers::new();
                 loop {
                     if stop.load(Ordering::Relaxed) {
                         return;
@@ -376,54 +423,84 @@ impl HlsDownloader {
                         return;
                     }
                     let final_path = part_dir.join(format!("{i:06}.part"));
-                    let cached = std::fs::metadata(&final_path)
+                    let cached = tokio::fs::metadata(&final_path)
+                        .await
                         .map(|m| m.len() > 0)
                         .unwrap_or(false);
                     if !cached {
                         let tmp_path = part_dir.join(format!("{i:06}.part.tmp"));
-                        let file = match std::fs::File::create(&tmp_path) {
-                            Ok(f) => f,
+                        let tmp_for_open = tmp_path.clone();
+                        let file = match tokio::task::spawn_blocking(move || {
+                            std::fs::File::create(&tmp_for_open)
+                        })
+                        .await
+                        {
+                            Ok(Ok(f)) => Arc::new(f),
+                            Ok(Err(e)) => {
+                                if let Ok(mut g) = abort_err.lock() {
+                                    g.get_or_insert(PdmError::Io(e.to_string()));
+                                }
+                                stop.store(true, Ordering::Release);
+                                stop_notify.notify_waiters();
+                                return;
+                            }
                             Err(e) => {
                                 if let Ok(mut g) = abort_err.lock() {
                                     g.get_or_insert(PdmError::Io(e.to_string()));
                                 }
-                                stop.store(true, Ordering::Relaxed);
+                                stop.store(true, Ordering::Release);
+                                stop_notify.notify_waiters();
                                 return;
                             }
                         };
-                        let outcome = transfer
-                            .fetch(&segments[i].uri, &file, Want::Whole, 0, &|_, _| {}, &|_| {})
+                        let want = match segments[i].byte_range.clone() {
+                            Some(range) => Want::Range(range),
+                            None => Want::Whole,
+                        };
+                        let outcome = worker_transfer
+                            .fetch_buffered(
+                                &segments[i].uri,
+                                &file,
+                                want,
+                                0,
+                                &mut buffers,
+                                &|_, _| {},
+                                &|_| {},
+                            )
                             .await;
                         drop(file);
                         match outcome {
                             Fetched::Complete => {
-                                if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
-                                    let _ = std::fs::remove_file(&tmp_path);
+                                if let Err(e) = tokio::fs::rename(&tmp_path, &final_path).await {
+                                    let _ = tokio::fs::remove_file(&tmp_path).await;
                                     if let Ok(mut g) = abort_err.lock() {
                                         g.get_or_insert(PdmError::Io(e.to_string()));
                                     }
-                                    stop.store(true, Ordering::Relaxed);
+                                    stop.store(true, Ordering::Release);
+                                    stop_notify.notify_waiters();
                                     return;
                                 }
                             }
                             Fetched::Stopped => {
-                                let _ = std::fs::remove_file(&tmp_path);
+                                let _ = tokio::fs::remove_file(&tmp_path).await;
                                 return;
                             }
                             Fetched::RangeLost => {
-                                let _ = std::fs::remove_file(&tmp_path);
+                                let _ = tokio::fs::remove_file(&tmp_path).await;
                                 if let Ok(mut g) = abort_err.lock() {
                                     g.get_or_insert(PdmError::RangeLost);
                                 }
-                                stop.store(true, Ordering::Relaxed);
+                                stop.store(true, Ordering::Release);
+                                stop_notify.notify_waiters();
                                 return;
                             }
                             Fetched::Failed(err) => {
-                                let _ = std::fs::remove_file(&tmp_path);
+                                let _ = tokio::fs::remove_file(&tmp_path).await;
                                 if let Ok(mut g) = abort_err.lock() {
                                     g.get_or_insert(err);
                                 }
-                                stop.store(true, Ordering::Relaxed);
+                                stop.store(true, Ordering::Release);
+                                stop_notify.notify_waiters();
                                 return;
                             }
                         }
@@ -445,7 +522,8 @@ impl HlsDownloader {
         for w in workers {
             let _ = w.await;
         }
-        stop.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Release);
+        stop_notify.notify_waiters();
         let _ = cancel_mirror.await;
 
         if cancel.load(Ordering::Relaxed) {
@@ -468,35 +546,63 @@ impl HlsDownloader {
         let pdm = crate::engine::file_io::temp_path(cfg.id);
         let seg_count = segments.len();
         let part_dir_merge = part_dir.clone();
+        let seg_ranges: Vec<Option<Task>> = segments.iter().map(|s| s.byte_range.clone()).collect();
         tokio::task::spawn_blocking(move || -> PdmResult<()> {
             if let Some(parent) = std::path::Path::new(&pdm).parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let out_file = std::fs::File::create(&pdm)?;
-            let mut writer = std::io::BufWriter::with_capacity(512 * 1024, out_file);
+            let mut out_file = std::fs::File::create(&pdm)?;
+            // On Linux, `std::io::copy(&mut File, &mut File)` specializes to
+            // kernel `copy_file_range` zero-copy. For slices (`Take`) and non-Linux
+            // targets, reuse a single 2 MiB buffer instead of std::io::copy's 8 KiB.
+            let mut copy_buf = vec![0u8; 2 * 1024 * 1024];
+
+            let copy_with_buf = |src: &mut dyn Read,
+                                 dst: &mut std::fs::File,
+                                 buf: &mut [u8]|
+             -> std::io::Result<()> {
+                loop {
+                    let n = src.read(buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    dst.write_all(&buf[..n])?;
+                }
+                Ok(())
+            };
+
             if let Some(map) = init_map {
                 let init_path = part_dir_merge.join("init.part");
                 let mut init_file = std::fs::File::open(&init_path)?;
                 if let Some(range) = map.byte_range {
                     init_file.seek(SeekFrom::Start(range.offset))?;
                     let mut slice = init_file.take(range.length);
-                    std::io::copy(&mut slice, &mut writer)?;
+                    copy_with_buf(&mut slice, &mut out_file, &mut copy_buf)?;
                 } else {
-                    std::io::copy(&mut init_file, &mut writer)?;
+                    #[cfg(target_os = "linux")]
+                    std::io::copy(&mut init_file, &mut out_file)?;
+                    #[cfg(not(target_os = "linux"))]
+                    copy_with_buf(&mut init_file, &mut out_file, &mut copy_buf)?;
                 }
             }
-            for i in 0..seg_count {
+            for (i, byte_range) in seg_ranges.iter().enumerate().take(seg_count) {
                 let path = part_dir_merge.join(format!("{i:06}.part"));
                 let mut part = std::fs::File::open(&path)?;
-                std::io::copy(&mut part, &mut writer)?;
-                drop(part);
+                if let Some(range) = byte_range {
+                    // `Transfer::attempt` with `Want::Range(range)` writes at
+                    // `range.offset` in the segment temp file.
+                    part.seek(SeekFrom::Start(range.offset))?;
+                    let mut slice = part.take(range.length);
+                    copy_with_buf(&mut slice, &mut out_file, &mut copy_buf)?;
+                } else {
+                    #[cfg(target_os = "linux")]
+                    std::io::copy(&mut part, &mut out_file)?;
+                    #[cfg(not(target_os = "linux"))]
+                    copy_with_buf(&mut part, &mut out_file, &mut copy_buf)?;
+                }
                 let _ = std::fs::remove_file(&path);
             }
-            writer.flush()?;
-            let file = writer
-                .into_inner()
-                .map_err(|e| PdmError::Io(e.error().to_string()))?;
-            file.sync_all()?;
+            out_file.sync_all()?;
             let _ = std::fs::remove_dir_all(&part_dir_merge);
             Ok(())
         })
@@ -587,5 +693,35 @@ seg1.m4s
             })
         );
         assert_eq!(p.segments.len(), 2);
+    }
+
+    #[test]
+    fn parse_media_byterange_explicit_and_implicit_offsets() {
+        let text = r#"#EXTM3U
+#EXT-X-VERSION:4
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:1000@500
+media.mp4
+#EXTINF:4.0,
+#EXT-X-BYTERANGE:2000
+media.mp4
+#EXT-X-ENDLIST
+"#;
+        let p = parse_playlist(text, "https://cdn.example/live/stream.m3u8").unwrap();
+        assert_eq!(p.segments.len(), 2);
+        assert_eq!(
+            p.segments[0].byte_range,
+            Some(Task {
+                offset: 500,
+                length: 1000
+            })
+        );
+        assert_eq!(
+            p.segments[1].byte_range,
+            Some(Task {
+                offset: 1500,
+                length: 2000
+            })
+        );
     }
 }

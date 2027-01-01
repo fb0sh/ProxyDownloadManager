@@ -21,12 +21,18 @@ impl PartRange {
 pub struct PartProgressTracker {
     ranges: Vec<PartRange>,
     downloaded: Vec<AtomicU64>,
+    sorted: bool,
 }
 
 impl PartProgressTracker {
     pub fn new(ranges: Vec<PartRange>) -> Arc<Self> {
+        let sorted = ranges.windows(2).all(|w| w[0].end <= w[1].start);
         let downloaded = ranges.iter().map(|_| AtomicU64::new(0)).collect();
-        Arc::new(Self { ranges, downloaded })
+        Arc::new(Self {
+            ranges,
+            downloaded,
+            sorted,
+        })
     }
 
     /// Seed each part's downloaded bytes (e.g. from DB after pause). Caps at part length.
@@ -42,11 +48,39 @@ impl PartProgressTracker {
     }
 
     /// Attribute `len` bytes written at absolute file `offset` into overlapping parts.
+    /// Uses O(log N) binary search (`partition_point`) when ranges are sorted & disjoint.
     pub fn record_write(&self, offset: u64, len: u64) {
-        if len == 0 {
+        if len == 0 || self.ranges.is_empty() {
             return;
         }
         let write_end = offset.saturating_add(len);
+        if self.sorted {
+            let start_idx = self.ranges.partition_point(|r| r.end <= offset);
+            for i in start_idx..self.ranges.len() {
+                let range = &self.ranges[i];
+                if range.start >= write_end {
+                    break;
+                }
+                let overlap_start = offset.max(range.start);
+                let overlap_end = write_end.min(range.end);
+                if overlap_end > overlap_start {
+                    let add = overlap_end - overlap_start;
+                    let cap = range.len();
+                    loop {
+                        let cur = self.downloaded[i].load(Ordering::Relaxed);
+                        let next = (cur + add).min(cap);
+                        if self.downloaded[i]
+                            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
         for (i, range) in self.ranges.iter().enumerate() {
             let overlap_start = offset.max(range.start);
             let overlap_end = write_end.min(range.end);
@@ -272,5 +306,29 @@ mod tests {
         assert_eq!(part_percent(100, 0, 100), 100);
         assert_eq!(part_percent(200, 0, 100), 100);
         assert_eq!(part_percent(0, 0, 0), 0);
+    }
+
+    #[test]
+    fn tracker_binary_search_across_64_parts_matches_linear() {
+        let ranges: Vec<PartRange> = (0..64)
+            .map(|i| PartRange {
+                start: i * 1000,
+                end: (i + 1) * 1000,
+            })
+            .collect();
+        let tracker = PartProgressTracker::new(ranges.clone());
+        let mut expected = vec![0u64; 64];
+
+        for (offset, len) in [
+            (0, 500),
+            (950, 150),
+            (31_900, 2200),
+            (63_500, 1000),
+            (70_000, 500),
+        ] {
+            tracker.record_write(offset, len);
+            apply_write_to_parts(&ranges, &mut expected, offset, len);
+        }
+        assert_eq!(tracker.snapshot(), expected);
     }
 }

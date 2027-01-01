@@ -16,6 +16,9 @@ pub struct DownloadManager {
     pub(crate) settings: Arc<SettingsService>,
     bus: Arc<EventBus>,
     probe_cache: crate::probe::ProbeCache,
+    /// Serializes duplicate check + conflict-policy path reservation + DB insert
+    /// so concurrent starts never claim the same `save_path`.
+    reserve_lock: Mutex<()>,
 }
 
 impl DownloadManager {
@@ -33,6 +36,7 @@ impl DownloadManager {
             settings,
             bus,
             probe_cache: crate::probe::ProbeCache::new(),
+            reserve_lock: Mutex::new(()),
         }
     }
 
@@ -74,34 +78,37 @@ impl DownloadManager {
     /// refetch must see what the report changed.
     pub fn handle_event(&self, event: Event) {
         let id = event.download_id;
-        let item = self.ledger.get_item(id).ok().flatten();
-        let url_info = item
-            .as_ref()
-            .map(|item| format!(" url={}", item.url))
-            .unwrap_or_default();
-        self.log_info(&format!(
-            "Event: {} id={}{}",
-            event.kind.name(),
-            id,
-            url_info
-        ));
-
         self.ledger.apply(id, &event.kind);
 
         let ui_event = match event.kind {
-            EventKind::DownloadStarted => CoreEvent::DownloadStarted(id),
+            EventKind::DownloadStarted => {
+                self.log_info(&format!("Event: DownloadStarted id={}", id));
+                CoreEvent::DownloadStarted(id)
+            }
             EventKind::DownloadCompleted => {
+                let item = self.ledger.get_item(id).ok().flatten();
+                let url_info = item
+                    .as_ref()
+                    .map(|i| format!(" url={}", i.url))
+                    .unwrap_or_default();
+                self.log_info(&format!("Event: DownloadCompleted id={}{}", id, url_info));
                 let file_name = item.map(|item| item.file_name).unwrap_or_default();
                 CoreEvent::DownloadCompleted { id, file_name }
             }
             EventKind::DownloadErrored(error) => {
+                let item = self.ledger.get_item(id).ok().flatten();
                 let url = item.map(|item| item.url).unwrap_or_default();
+                self.log_info(&format!(
+                    "Event: DownloadErrored id={} url={} err={}",
+                    id, url, error
+                ));
                 CoreEvent::DownloadError {
                     id,
                     url,
                     message: error.to_string(),
                 }
             }
+            // Hot path: skip SQLite SELECT and log writes on high-frequency progress/phase events.
             EventKind::DownloadProgress {
                 downloaded,
                 parts,
@@ -657,10 +664,18 @@ impl DownloadManager {
         } else {
             outcome.file_name
         };
-        let file_size = outcome.file_size;
+        // For HLS, the probed HTTP Content-Length is the `.m3u8` playlist size,
+        // NOT the segment count. Leave `total_size` at 0 so `set_total_if_unknown`
+        // records the real segment count once the playlist is parsed.
+        let file_size = if outcome.is_hls { 0 } else { outcome.file_size };
         let supports_range = outcome.supports_range;
 
-        if file_size > 0 {
+        if outcome.is_hls {
+            self.log_info(&format!(
+                "Probe ok (HLS) url={} name={}",
+                spec.url, file_name
+            ));
+        } else if file_size > 0 {
             self.log_info(&format!(
                 "Probe ok url={} size={} range={} name={}",
                 spec.url, file_size, supports_range, file_name
@@ -684,76 +699,89 @@ impl DownloadManager {
         } else {
             spec.save_path.clone()
         };
-        let candidate = std::path::Path::new(&save_dir).join(&file_name);
-        let candidate_str = candidate.to_string_lossy().to_string();
 
-        if let Some(dup) = self
-            .ledger
-            .find_active_duplicate(&spec.url, &candidate_str)?
-        {
-            return Err(PdmError::DuplicateDownload(dup));
-        }
+        // Serialize duplicate URL check + conflict-policy path reservation + DB
+        // insert so two concurrent starts never race to the same `save_path`.
+        let (id, item) = {
+            let _reserve_guard = self.reserve_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let full_path = apply_conflict_policy(&save_dir, &file_name, settings.file_conflict)?;
+            if let Some(dup) = self.ledger.find_active_duplicate(&spec.url, "")? {
+                return Err(PdmError::DuplicateDownload(dup));
+            }
 
-        crate::engine::chunk::check_disk_space(&full_path, file_size)?;
+            let reserved = self.ledger.reserved_save_paths()?;
+            let full_path = apply_conflict_policy_with_reserved(
+                &save_dir,
+                &file_name,
+                settings.file_conflict,
+                &reserved,
+            )?;
+            let resolved_file_name = std::path::Path::new(&full_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(file_name);
 
-        let id = self.worker_pool.next_id();
-        let planning = Instant::now();
-        let plan = crate::engine::chunk::plan_chunks(
-            file_size,
-            requested_connections,
-            supports_range && !outcome.is_hls,
-            settings.max_connections,
-        );
-        log::debug!("[startup] planning={}ms", planning.elapsed().as_millis());
+            crate::engine::chunk::check_disk_space(&full_path, file_size)?;
 
-        let item = DownloadItem {
-            id,
-            url: spec.url.clone(),
-            file_name,
-            save_path: full_path,
-            total_size: file_size,
-            downloaded: 0,
-            status: if spec.start_paused {
-                DownloadStatus::Paused
-            } else {
-                DownloadStatus::Connecting
-            },
-            parts: plan.parts,
-            proxy_name: spec.proxy_name,
-            // 0 stays Auto only when settings is also Auto. A settings default
-            // is applied once and stored, so the worker does not size-detect.
-            connections: if requested_connections == 0 && settings.max_connections == 0 {
-                0
-            } else {
-                connections
-            },
-            resumable: Some(supports_range),
-            created_at: now_str(),
-            last_try: String::new(),
-            headers,
-            final_url: if outcome.final_url.is_empty() {
-                spec.url
-            } else {
-                outcome.final_url
-            },
-            content_type: if outcome.is_hls
-                && !outcome
-                    .content_type
-                    .to_ascii_lowercase()
-                    .contains("mpegurl")
-            {
-                "application/vnd.apple.mpegurl".into()
-            } else {
-                outcome.content_type
-            },
-            etag: outcome.etag,
-            last_modified: outcome.last_modified,
-            rate_limit_bps: spec.rate_limit_bps,
-            ..Default::default()
+            let id = self.worker_pool.next_id();
+            let planning = Instant::now();
+            let plan = crate::engine::chunk::plan_chunks(
+                file_size,
+                requested_connections,
+                supports_range && !outcome.is_hls,
+                settings.max_connections,
+            );
+            log::debug!("[startup] planning={}ms", planning.elapsed().as_millis());
+
+            let item = DownloadItem {
+                id,
+                url: spec.url.clone(),
+                file_name: resolved_file_name,
+                save_path: full_path,
+                total_size: file_size,
+                downloaded: 0,
+                status: if spec.start_paused {
+                    DownloadStatus::Paused
+                } else {
+                    DownloadStatus::Connecting
+                },
+                parts: plan.parts,
+                proxy_name: spec.proxy_name,
+                // 0 stays Auto only when settings is also Auto. A settings default
+                // is applied once and stored, so the worker does not size-detect.
+                connections: if requested_connections == 0 && settings.max_connections == 0 {
+                    0
+                } else {
+                    connections
+                },
+                resumable: Some(supports_range),
+                created_at: now_str(),
+                last_try: String::new(),
+                headers,
+                final_url: if outcome.final_url.is_empty() {
+                    spec.url
+                } else {
+                    outcome.final_url
+                },
+                content_type: if outcome.is_hls
+                    && !outcome
+                        .content_type
+                        .to_ascii_lowercase()
+                        .contains("mpegurl")
+                {
+                    "application/vnd.apple.mpegurl".into()
+                } else {
+                    outcome.content_type
+                },
+                etag: outcome.etag,
+                last_modified: outcome.last_modified,
+                rate_limit_bps: spec.rate_limit_bps,
+                ..Default::default()
+            };
+            self.ledger.insert_item(&item)?;
+            (id, item)
         };
-        self.ledger.insert_item(&item)?;
 
         if spec.start_paused {
             self.bus.emit(CoreEvent::DownloadCreated(id));
@@ -859,6 +887,16 @@ pub fn apply_conflict_policy(
     filename: &str,
     policy: crate::types::FileConflictPolicy,
 ) -> PdmResult<String> {
+    let empty = std::collections::HashSet::new();
+    apply_conflict_policy_with_reserved(dir, filename, policy, &empty)
+}
+
+pub fn apply_conflict_policy_with_reserved(
+    dir: &str,
+    filename: &str,
+    policy: crate::types::FileConflictPolicy,
+    reserved: &std::collections::HashSet<String>,
+) -> PdmResult<String> {
     let trimmed = dir.trim_end_matches(['/', '\\']);
     let dir = if trimmed.is_empty() || trimmed.ends_with(':') {
         dir
@@ -867,19 +905,32 @@ pub fn apply_conflict_policy(
     };
     let dir_path = std::path::Path::new(dir);
     let candidate = dir_path.join(filename);
-    if !candidate.exists() {
-        return Ok(candidate.to_string_lossy().to_string());
+    let candidate_str = candidate.to_string_lossy().to_string();
+    let taken = candidate.exists() || reserved.contains(&candidate_str);
+    if !taken {
+        return Ok(candidate_str);
     }
     match policy {
-        crate::types::FileConflictPolicy::Rename => Ok(unique_filename(dir, filename)),
-        crate::types::FileConflictPolicy::Overwrite => Ok(candidate.to_string_lossy().to_string()),
-        crate::types::FileConflictPolicy::Skip | crate::types::FileConflictPolicy::Ask => Err(
-            PdmError::FileExists(candidate.to_string_lossy().to_string()),
-        ),
+        crate::types::FileConflictPolicy::Rename => {
+            Ok(unique_filename_with_reserved(dir, filename, reserved))
+        }
+        crate::types::FileConflictPolicy::Overwrite => Ok(candidate_str),
+        crate::types::FileConflictPolicy::Skip | crate::types::FileConflictPolicy::Ask => {
+            Err(PdmError::FileExists(candidate_str))
+        }
     }
 }
 
 pub fn unique_filename(dir: &str, filename: &str) -> String {
+    let empty = std::collections::HashSet::new();
+    unique_filename_with_reserved(dir, filename, &empty)
+}
+
+pub fn unique_filename_with_reserved(
+    dir: &str,
+    filename: &str,
+    reserved: &std::collections::HashSet<String>,
+) -> String {
     // Trim trailing separators, but keep them for bare roots ("/" or "C:\"),
     // where trimming would yield "" or a drive-relative "C:".
     let trimmed = dir.trim_end_matches(['/', '\\']);
@@ -890,8 +941,9 @@ pub fn unique_filename(dir: &str, filename: &str) -> String {
     };
     let dir = std::path::Path::new(dir);
     let candidate = dir.join(filename);
-    if !candidate.exists() {
-        return candidate.to_string_lossy().to_string();
+    let candidate_str = candidate.to_string_lossy().to_string();
+    if !candidate.exists() && !reserved.contains(&candidate_str) {
+        return candidate_str;
     }
     let (stem, ext) = match filename.rfind('.') {
         Some(dot) => (&filename[..dot], &filename[dot..]),
@@ -900,8 +952,9 @@ pub fn unique_filename(dir: &str, filename: &str) -> String {
     let mut n = 1;
     loop {
         let candidate = dir.join(format!("{}.{}{}", stem, n, ext));
-        if !candidate.exists() {
-            return candidate.to_string_lossy().to_string();
+        let candidate_str = candidate.to_string_lossy().to_string();
+        if !candidate.exists() && !reserved.contains(&candidate_str) {
+            return candidate_str;
         }
         n += 1;
     }

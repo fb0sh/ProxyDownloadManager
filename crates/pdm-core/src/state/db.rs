@@ -1,51 +1,169 @@
 use crate::types::*;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-/// All columns in the downloads table, in order. Used for SELECT queries and row mapping.
-const COLUMNS: &str = "id, url, file_name, save_path, total_size, downloaded, status, last_try, \
-                        created_at, proxy_name, connections, parts, resumable, headers, final_url, \
-                        content_type, etag, last_modified, rate_limit_bps, error_code, error_message, \
-                        http_status, retry_count, last_error_at";
+const SELECT_ALL_SQL: &str =
+    "SELECT id, url, file_name, save_path, total_size, downloaded, status, last_try, \
+            created_at, proxy_name, connections, parts, resumable, headers, final_url, \
+            content_type, etag, last_modified, rate_limit_bps, error_code, error_message, \
+            http_status, retry_count, last_error_at \
+     FROM downloads";
 
-fn row_get_str(row: &rusqlite::Row, name: &str) -> String {
-    row.get::<_, String>(name).unwrap_or_default()
+const SELECT_BY_ID_SQL: &str =
+    "SELECT id, url, file_name, save_path, total_size, downloaded, status, last_try, \
+            created_at, proxy_name, connections, parts, resumable, headers, final_url, \
+            content_type, etag, last_modified, rate_limit_bps, error_code, error_message, \
+            http_status, retry_count, last_error_at \
+     FROM downloads WHERE id=?1";
+
+const SELECT_LIVE_SQL: &str =
+    "SELECT id, url, file_name, save_path, total_size, downloaded, status, last_try, \
+            created_at, proxy_name, connections, parts, resumable, headers, final_url, \
+            content_type, etag, last_modified, rate_limit_bps, error_code, error_message, \
+            http_status, retry_count, last_error_at \
+     FROM downloads WHERE status IN ('downloading','connecting','retrying','merging')";
+
+const SELECT_ACTIVE_DUPLICATE_URL_SQL: &str = "SELECT id FROM downloads \
+     WHERE (url=?1 OR (final_url != '' AND final_url=?1)) \
+       AND status IN ('downloading','connecting','retrying','merging','queued','paused') \
+     LIMIT 1";
+
+const SELECT_RESERVED_PATHS_SQL: &str = "SELECT save_path FROM downloads \
+     WHERE status IN ('downloading','connecting','retrying','merging','queued','paused')";
+
+const INSERT_SQL: &str =
+    "INSERT INTO downloads (id, url, file_name, save_path, total_size, downloaded, status, last_try, \
+                            created_at, proxy_name, connections, parts, resumable, \
+                            headers, final_url, content_type, etag, last_modified, rate_limit_bps, \
+                            error_code, error_message, http_status, retry_count, last_error_at) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, \
+             ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)";
+
+const UPDATE_SQL: &str =
+    "UPDATE downloads SET url=?1, file_name=?2, save_path=?3, total_size=?4, downloaded=?5, \
+                          status=?6, last_try=?7, created_at=?8, proxy_name=?9, \
+                          connections=?10, parts=?11, resumable=?12, \
+                          headers=?13, final_url=?14, content_type=?15, etag=?16, \
+                          last_modified=?17, rate_limit_bps=?18, error_code=?19, \
+                          error_message=?20, http_status=?21, retry_count=?22, last_error_at=?23 \
+     WHERE id=?24";
+
+const FLUSH_DOWNLOADED_SQL: &str = "UPDATE downloads SET downloaded=?1 \
+     WHERE id=?2 AND status IN ('downloading','connecting','retrying','merging')";
+
+const SELECT_PARTS_SQL: &str = "SELECT parts, total_size FROM downloads WHERE id=?1";
+
+const FLUSH_PARTS_SQL: &str = "UPDATE downloads SET downloaded=?1, parts=?2 \
+     WHERE id=?3 AND status IN ('downloading','connecting','retrying','merging')";
+
+const UPDATE_TOTAL_IF_UNKNOWN_SQL: &str =
+    "UPDATE downloads SET total_size=?1 WHERE id=?2 AND total_size=0";
+
+const UPDATE_STATUS_IF_LIVE_SQL: &str = "UPDATE downloads SET status=?1 \
+     WHERE id=?2 AND status NOT IN ('paused','completed') AND status NOT LIKE 'failed%'";
+
+const DELETE_SQL: &str = "DELETE FROM downloads WHERE id=?1";
+
+const MAX_ID_SQL: &str = "SELECT COALESCE(MAX(id), 0) FROM downloads";
+
+fn row_get_str(row: &rusqlite::Row, idx: usize) -> String {
+    row.get::<_, String>(idx).unwrap_or_default()
 }
 
 fn row_to_item(row: &rusqlite::Row) -> rusqlite::Result<DownloadItem> {
-    let parts_str: String = row.get("parts")?;
-    let status_str: String = row.get("status")?;
-    let resumable: Option<i32> = row.get("resumable")?;
-    let headers_str: String = row.get("headers").unwrap_or_else(|_| "{}".into());
-    let http_status: Option<i64> = row.get::<_, Option<i64>>("http_status").unwrap_or(None);
+    let status_str: String = row.get(6)?;
+    let parts_str: String = row.get(11)?;
+    let resumable: Option<i32> = row.get(12)?;
+    let headers_str: String = row.get(13).unwrap_or_else(|_| "{}".into());
+    let http_status: Option<i64> = row.get::<_, Option<i64>>(21).unwrap_or(None);
 
     Ok(DownloadItem {
-        id: row.get("id")?,
-        url: row.get("url")?,
-        file_name: row.get("file_name")?,
-        save_path: row.get("save_path")?,
-        total_size: row.get("total_size")?,
-        downloaded: row.get("downloaded")?,
+        id: row.get(0)?,
+        url: row.get(1)?,
+        file_name: row.get(2)?,
+        save_path: row.get(3)?,
+        total_size: row.get(4)?,
+        downloaded: row.get(5)?,
         status: parse_status(&status_str),
+        last_try: row.get(7)?,
+        created_at: row.get(8)?,
+        proxy_name: row.get(9)?,
+        connections: row.get(10)?,
         parts: serde_json::from_str(&parts_str).unwrap_or_default(),
-        proxy_name: row.get("proxy_name")?,
-        connections: row.get("connections")?,
         resumable: resumable.map(|v| v != 0),
-        created_at: row.get("created_at")?,
-        last_try: row.get("last_try")?,
         headers: serde_json::from_str(&headers_str).unwrap_or_default(),
-        final_url: row_get_str(row, "final_url"),
-        content_type: row_get_str(row, "content_type"),
-        etag: row_get_str(row, "etag"),
-        last_modified: row_get_str(row, "last_modified"),
-        rate_limit_bps: row.get("rate_limit_bps").unwrap_or(0),
-        error_code: row_get_str(row, "error_code"),
-        error_message: row_get_str(row, "error_message"),
+        final_url: row_get_str(row, 14),
+        content_type: row_get_str(row, 15),
+        etag: row_get_str(row, 16),
+        last_modified: row_get_str(row, 17),
+        rate_limit_bps: row.get(18).unwrap_or(0),
+        error_code: row_get_str(row, 19),
+        error_message: row_get_str(row, 20),
         http_status: http_status.map(|v| v as u16),
-        retry_count: row.get("retry_count").unwrap_or(0),
-        last_error_at: row_get_str(row, "last_error_at"),
+        retry_count: row.get(22).unwrap_or(0),
+        last_error_at: row_get_str(row, 23),
     })
+}
+
+fn flush_one_progress(
+    conn: &Connection,
+    id: u64,
+    downloaded: u64,
+    part_downloaded: Option<&[u64]>,
+) -> PdmResult<()> {
+    let Some(part_downloaded) = part_downloaded else {
+        let mut stmt = conn
+            .prepare_cached(FLUSH_DOWNLOADED_SQL)
+            .map_err(PdmError::from)?;
+        stmt.execute(params![downloaded, id])
+            .map_err(PdmError::from)?;
+        return Ok(());
+    };
+    let row: Option<(String, u64)> = {
+        let mut stmt = conn
+            .prepare_cached(SELECT_PARTS_SQL)
+            .map_err(PdmError::from)?;
+        stmt.query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(PdmError::from)?
+    };
+    let Some((parts_str, total_size)) = row else {
+        return Ok(());
+    };
+    let mut parts: Vec<crate::types::DownloadPart> =
+        serde_json::from_str(&parts_str).unwrap_or_default();
+    if parts.is_empty() && !part_downloaded.is_empty() {
+        parts = vec![crate::types::DownloadPart {
+            index: 0,
+            start: 0,
+            end: total_size,
+            downloaded: part_downloaded.first().copied().unwrap_or(0),
+            temp_path: String::new(),
+            status: crate::types::PartStatus::Downloading,
+            retries: 0,
+        }];
+    } else {
+        for (i, d) in part_downloaded.iter().enumerate() {
+            if let Some(part) = parts.get_mut(i) {
+                part.downloaded = *d;
+                let len = part.end.saturating_sub(part.start);
+                if *d >= len && len > 0 {
+                    part.status = crate::types::PartStatus::Completed;
+                } else if *d > 0 {
+                    part.status = crate::types::PartStatus::Downloading;
+                }
+            }
+        }
+    }
+    let parts_str = serde_json::to_string(&parts).map_err(PdmError::from)?;
+    let mut stmt = conn
+        .prepare_cached(FLUSH_PARTS_SQL)
+        .map_err(PdmError::from)?;
+    stmt.execute(params![downloaded, parts_str, id])
+        .map_err(PdmError::from)?;
+    Ok(())
 }
 
 pub struct Db {
@@ -84,6 +202,10 @@ impl Db {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA cache_size=-16000;
+             PRAGMA mmap_size=67108864;
+             PRAGMA busy_timeout=5000;
              CREATE TABLE IF NOT EXISTS downloads (
                 id INTEGER PRIMARY KEY,
                 url TEXT NOT NULL,
@@ -98,7 +220,8 @@ impl Db {
                 connections INTEGER NOT NULL DEFAULT 4,
                 parts TEXT NOT NULL DEFAULT '[]',
                 resumable INTEGER
-            );",
+            );
+            CREATE INDEX IF NOT EXISTS idx_downloads_status ON downloads(status);",
         )
         .map_err(PdmError::from)?;
         migrate_columns(&conn)?;
@@ -109,10 +232,9 @@ impl Db {
     /// Used to initialize the worker pool's ID counter across restarts.
     pub fn max_id(&self) -> PdmResult<u64> {
         let conn = self.conn.lock().map_err(PdmError::from)?;
-        let max: u64 = conn
-            .query_row("SELECT COALESCE(MAX(id), 0) FROM downloads", [], |row| {
-                row.get(0)
-            })
+        let mut stmt = conn.prepare_cached(MAX_ID_SQL).map_err(PdmError::from)?;
+        let max: u64 = stmt
+            .query_row([], |row| row.get(0))
             .map_err(PdmError::from)?;
         Ok(max)
     }
@@ -120,12 +242,10 @@ impl Db {
     pub fn list_downloads(&self) -> PdmResult<Vec<DownloadItem>> {
         let conn = self.conn.lock().map_err(PdmError::from)?;
         let mut stmt = conn
-            .prepare(&format!("SELECT {} FROM downloads", COLUMNS))
+            .prepare_cached(SELECT_ALL_SQL)
             .map_err(PdmError::from)?;
 
-        let rows = stmt
-            .query_map([], |row| row_to_item(row))
-            .map_err(PdmError::from)?;
+        let rows = stmt.query_map([], row_to_item).map_err(PdmError::from)?;
 
         let mut items = Vec::new();
         for row in rows {
@@ -134,44 +254,79 @@ impl Db {
         Ok(items)
     }
 
+    /// Targeted query for startup recovery: only live rows instead of scanning
+    /// the entire historical table.
+    pub fn list_live_downloads(&self) -> PdmResult<Vec<DownloadItem>> {
+        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let mut stmt = conn
+            .prepare_cached(SELECT_LIVE_SQL)
+            .map_err(PdmError::from)?;
+        let rows = stmt.query_map([], row_to_item).map_err(PdmError::from)?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(PdmError::from)?);
+        }
+        Ok(items)
+    }
+
+    /// Targeted query for active/queued/paused duplicate URL detection.
+    pub fn find_active_duplicate_url(&self, url: &str) -> PdmResult<Option<u64>> {
+        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let mut stmt = conn
+            .prepare_cached(SELECT_ACTIVE_DUPLICATE_URL_SQL)
+            .map_err(PdmError::from)?;
+        stmt.query_row(params![url], |row| row.get(0))
+            .optional()
+            .map_err(PdmError::from)
+    }
+
+    /// Return all `save_path`s currently claimed by live, queued, or paused downloads.
+    pub fn list_reserved_save_paths(&self) -> PdmResult<HashSet<String>> {
+        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let mut stmt = conn
+            .prepare_cached(SELECT_RESERVED_PATHS_SQL)
+            .map_err(PdmError::from)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(PdmError::from)?;
+        let mut set = HashSet::new();
+        for row in rows {
+            set.insert(row.map_err(PdmError::from)?);
+        }
+        Ok(set)
+    }
+
     pub fn insert_download(&self, item: &DownloadItem) -> PdmResult<()> {
         let conn = self.conn.lock().map_err(PdmError::from)?;
         let parts_str = serde_json::to_string(&item.parts).map_err(PdmError::from)?;
         let headers_str = serde_json::to_string(&item.headers).unwrap_or_else(|_| "{}".into());
-        conn.execute(
-            "INSERT INTO downloads (id, url, file_name, save_path, total_size, downloaded, status, last_try,
-                                    created_at, proxy_name, connections, parts, resumable,
-                                    headers, final_url, content_type, etag, last_modified, rate_limit_bps,
-                                    error_code, error_message, http_status, retry_count, last_error_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                     ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
-            params![
-                item.id,
-                item.url,
-                item.file_name,
-                item.save_path,
-                item.total_size,
-                item.downloaded,
-                status_to_string(&item.status),
-                item.last_try,
-                item.created_at,
-                item.proxy_name,
-                item.connections,
-                parts_str,
-                item.resumable.map(|v| if v { 1 } else { 0 }),
-                headers_str,
-                item.final_url,
-                item.content_type,
-                item.etag,
-                item.last_modified,
-                item.rate_limit_bps,
-                item.error_code,
-                item.error_message,
-                item.http_status.map(|v| v as i64),
-                item.retry_count,
-                item.last_error_at,
-            ],
-        )
+        let mut stmt = conn.prepare_cached(INSERT_SQL).map_err(PdmError::from)?;
+        stmt.execute(params![
+            item.id,
+            item.url,
+            item.file_name,
+            item.save_path,
+            item.total_size,
+            item.downloaded,
+            status_to_string(&item.status),
+            item.last_try,
+            item.created_at,
+            item.proxy_name,
+            item.connections,
+            parts_str,
+            item.resumable.map(|v| if v { 1 } else { 0 }),
+            headers_str,
+            item.final_url,
+            item.content_type,
+            item.etag,
+            item.last_modified,
+            item.rate_limit_bps,
+            item.error_code,
+            item.error_message,
+            item.http_status.map(|v| v as i64),
+            item.retry_count,
+            item.last_error_at,
+        ])
         .map_err(PdmError::from)?;
         Ok(())
     }
@@ -179,18 +334,12 @@ impl Db {
     pub fn get_by_id(&self, id: u64) -> PdmResult<Option<DownloadItem>> {
         let conn = self.conn.lock().map_err(PdmError::from)?;
         let mut stmt = conn
-            .prepare(&format!("SELECT {} FROM downloads WHERE id=?1", COLUMNS))
+            .prepare_cached(SELECT_BY_ID_SQL)
             .map_err(PdmError::from)?;
 
-        let mut rows = stmt
-            .query_map(params![id], |row| row_to_item(row))
-            .map_err(PdmError::from)?;
-
-        match rows.next() {
-            Some(Ok(item)) => Ok(Some(item)),
-            Some(Err(e)) => Err(PdmError::from(e)),
-            None => Ok(None),
-        }
+        stmt.query_row(params![id], row_to_item)
+            .optional()
+            .map_err(PdmError::from)
     }
 
     /// Flush progress: `downloaded` and `parts` land in one statement under one
@@ -202,62 +351,50 @@ impl Db {
         downloaded: u64,
         part_downloaded: Option<&[u64]>,
     ) -> PdmResult<()> {
-        use rusqlite::OptionalExtension;
-        // Progress only ever applies to a live download: the status predicate
-        // keeps a late flush (batch snapshotted just before completion/pause)
-        // from overwriting a finalized row with stale numbers.
         let conn = self.conn.lock().map_err(PdmError::from)?;
-        let Some(part_downloaded) = part_downloaded else {
-            conn.execute(
-                "UPDATE downloads SET downloaded=?1 WHERE id=?2 AND status IN ('downloading','connecting','retrying','merging')",
-                params![downloaded, id],
-            )
-            .map_err(PdmError::from)?;
-            return Ok(());
-        };
-        let row: Option<(String, u64)> = conn
-            .query_row(
-                "SELECT parts, total_size FROM downloads WHERE id=?1",
-                params![id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(PdmError::from)?;
-        let Some((parts_str, total_size)) = row else {
-            return Ok(());
-        };
-        let mut parts: Vec<crate::types::DownloadPart> =
-            serde_json::from_str(&parts_str).unwrap_or_default();
-        if parts.is_empty() && !part_downloaded.is_empty() {
-            // Single-part fallback when parts were never planned
-            parts = vec![crate::types::DownloadPart {
-                index: 0,
-                start: 0,
-                end: total_size,
-                downloaded: part_downloaded.first().copied().unwrap_or(0),
-                temp_path: String::new(),
-                status: crate::types::PartStatus::Downloading,
-                retries: 0,
-            }];
-        } else {
-            for (i, d) in part_downloaded.iter().enumerate() {
-                if let Some(part) = parts.get_mut(i) {
-                    part.downloaded = *d;
-                    let len = part.end.saturating_sub(part.start);
-                    if *d >= len && len > 0 {
-                        part.status = crate::types::PartStatus::Completed;
-                    } else if *d > 0 {
-                        part.status = crate::types::PartStatus::Downloading;
-                    }
-                }
-            }
+        flush_one_progress(&conn, id, downloaded, part_downloaded)
+    }
+
+    /// Flush a batch of active downloads inside a single SQLite transaction.
+    pub fn flush_progress_batch(
+        &self,
+        entries: &[(u64, u64, Option<Vec<u64>>)],
+    ) -> PdmResult<usize> {
+        if entries.is_empty() {
+            return Ok(0);
         }
-        let parts_str = serde_json::to_string(&parts).map_err(PdmError::from)?;
-        conn.execute(
-            "UPDATE downloads SET downloaded=?1, parts=?2 WHERE id=?3 AND status IN ('downloading','connecting','retrying','merging')",
-            params![downloaded, parts_str, id],
-        )
-        .map_err(PdmError::from)?;
+        let mut conn = self.conn.lock().map_err(PdmError::from)?;
+        let tx = conn.transaction().map_err(PdmError::from)?;
+        let mut flushed = 0usize;
+        for (id, downloaded, parts) in entries {
+            flush_one_progress(&tx, *id, *downloaded, parts.as_deref())?;
+            flushed += 1;
+        }
+        tx.commit().map_err(PdmError::from)?;
+        Ok(flushed)
+    }
+
+    /// Targeted update for HLS segment count discovery without deserializing parts/headers.
+    pub fn update_total_size_if_unknown(&self, id: u64, total: u64) -> PdmResult<()> {
+        if total == 0 {
+            return Ok(());
+        }
+        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let mut stmt = conn
+            .prepare_cached(UPDATE_TOTAL_IF_UNKNOWN_SQL)
+            .map_err(PdmError::from)?;
+        stmt.execute(params![total, id]).map_err(PdmError::from)?;
+        Ok(())
+    }
+
+    /// Targeted status update for phase changes on live rows without deserializing parts/headers.
+    pub fn update_status_if_live(&self, id: u64, status: &DownloadStatus) -> PdmResult<()> {
+        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let mut stmt = conn
+            .prepare_cached(UPDATE_STATUS_IF_LIVE_SQL)
+            .map_err(PdmError::from)?;
+        stmt.execute(params![status_to_string(status), id])
+            .map_err(PdmError::from)?;
         Ok(())
     }
 
@@ -302,49 +439,41 @@ impl Db {
         let conn = self.conn.lock().map_err(PdmError::from)?;
         let parts_str = serde_json::to_string(&item.parts).map_err(PdmError::from)?;
         let headers_str = serde_json::to_string(&item.headers).unwrap_or_else(|_| "{}".into());
-        conn.execute(
-            "UPDATE downloads SET url=?1, file_name=?2, save_path=?3, total_size=?4, downloaded=?5,
-                                   status=?6, last_try=?7, created_at=?8, proxy_name=?9,
-                                   connections=?10, parts=?11, resumable=?12,
-                                   headers=?13, final_url=?14, content_type=?15, etag=?16,
-                                   last_modified=?17, rate_limit_bps=?18, error_code=?19,
-                                   error_message=?20, http_status=?21, retry_count=?22, last_error_at=?23
-             WHERE id=?24",
-            params![
-                item.url,
-                item.file_name,
-                item.save_path,
-                item.total_size,
-                item.downloaded,
-                status_to_string(&item.status),
-                item.last_try,
-                item.created_at,
-                item.proxy_name,
-                item.connections,
-                parts_str,
-                item.resumable.map(|v| if v { 1 } else { 0 }),
-                headers_str,
-                item.final_url,
-                item.content_type,
-                item.etag,
-                item.last_modified,
-                item.rate_limit_bps,
-                item.error_code,
-                item.error_message,
-                item.http_status.map(|v| v as i64),
-                item.retry_count,
-                item.last_error_at,
-                item.id,
-            ],
-        )
+        let mut stmt = conn.prepare_cached(UPDATE_SQL).map_err(PdmError::from)?;
+        stmt.execute(params![
+            item.url,
+            item.file_name,
+            item.save_path,
+            item.total_size,
+            item.downloaded,
+            status_to_string(&item.status),
+            item.last_try,
+            item.created_at,
+            item.proxy_name,
+            item.connections,
+            parts_str,
+            item.resumable.map(|v| if v { 1 } else { 0 }),
+            headers_str,
+            item.final_url,
+            item.content_type,
+            item.etag,
+            item.last_modified,
+            item.rate_limit_bps,
+            item.error_code,
+            item.error_message,
+            item.http_status.map(|v| v as i64),
+            item.retry_count,
+            item.last_error_at,
+            item.id,
+        ])
         .map_err(PdmError::from)?;
         Ok(())
     }
 
     pub fn delete_download(&self, id: u64) -> PdmResult<()> {
         let conn = self.conn.lock().map_err(PdmError::from)?;
-        conn.execute("DELETE FROM downloads WHERE id=?1", params![id])
-            .map_err(PdmError::from)?;
+        let mut stmt = conn.prepare_cached(DELETE_SQL).map_err(PdmError::from)?;
+        stmt.execute(params![id]).map_err(PdmError::from)?;
         Ok(())
     }
 }
@@ -420,7 +549,6 @@ fn migrate_columns(conn: &rusqlite::Connection) -> PdmResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     fn test_db() -> Db {
         let dir = std::env::temp_dir().join(format!("pdm_test_{}_{}", std::process::id(), rand()));
@@ -552,5 +680,62 @@ mod tests {
         assert!(matches!(parse_status("failed:"), DownloadStatus::Failed(msg) if msg == ""));
         assert!(matches!(parse_status("failed"), DownloadStatus::Failed(msg) if msg == ""));
         assert!(matches!(parse_status("unknown"), DownloadStatus::Queued));
+    }
+
+    #[test]
+    fn test_targeted_queries_and_batch_flush() {
+        let db = test_db();
+        let mut live = sample_item(1);
+        live.status = DownloadStatus::Downloading;
+        live.parts = vec![DownloadPart {
+            index: 0,
+            start: 0,
+            end: 1000,
+            downloaded: 0,
+            temp_path: String::new(),
+            status: PartStatus::Pending,
+            retries: 0,
+        }];
+        let mut completed = sample_item(2);
+        completed.status = DownloadStatus::Completed;
+        let mut paused = sample_item(3);
+        paused.status = DownloadStatus::Paused;
+
+        db.insert_download(&live).unwrap();
+        db.insert_download(&completed).unwrap();
+        db.insert_download(&paused).unwrap();
+
+        let live_rows = db.list_live_downloads().unwrap();
+        assert_eq!(live_rows.len(), 1);
+        assert_eq!(live_rows[0].id, 1);
+
+        assert_eq!(
+            db.find_active_duplicate_url("https://example.com/file1.zip")
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            db.find_active_duplicate_url("https://example.com/file2.zip")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.find_active_duplicate_url("https://example.com/file3.zip")
+                .unwrap(),
+            Some(3)
+        );
+
+        let reserved = db.list_reserved_save_paths().unwrap();
+        assert!(reserved.contains("/tmp/file1.zip"));
+        assert!(!reserved.contains("/tmp/file2.zip"));
+        assert!(reserved.contains("/tmp/file3.zip"));
+
+        let flushed = db
+            .flush_progress_batch(&[(1, 450, Some(vec![450]))])
+            .unwrap();
+        assert_eq!(flushed, 1);
+        let got = db.get_by_id(1).unwrap().unwrap();
+        assert_eq!(got.downloaded, 450);
+        assert_eq!(got.parts[0].downloaded, 450);
     }
 }

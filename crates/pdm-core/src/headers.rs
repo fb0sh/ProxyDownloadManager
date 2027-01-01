@@ -1,4 +1,5 @@
 use crate::types::PendingDownloadRequest;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Headers that must never be replayed, rather than a list of the ones that
@@ -153,59 +154,142 @@ pub fn redact_headers(headers: &HashMap<String, String>) -> HashMap<String, Stri
         .collect()
 }
 
-/// Redact sensitive tokens inside a free-form log line.
-pub fn redact_log(line: &str) -> String {
+/// Fast-path check: zero-allocation ASCII case-insensitive substring match.
+fn find_ascii_ci_from(hay: &[u8], needle_lower: &[u8], from: usize) -> Option<usize> {
+    if needle_lower.is_empty() || from + needle_lower.len() > hay.len() {
+        return None;
+    }
+    let first = needle_lower[0];
+    let limit = hay.len() - needle_lower.len();
+    let mut i = from;
+    while i <= limit {
+        if hay[i].to_ascii_lowercase() == first
+            && hay[i..i + needle_lower.len()]
+                .iter()
+                .zip(needle_lower)
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Zero-allocation fast path when no sensitive headers or URL credentials appear.
+pub fn redact_log_cow(line: &str) -> Cow<'_, str> {
+    let bytes = line.as_bytes();
+    let has_header = find_ascii_ci_from(bytes, b"cookie", 0).is_some()
+        || find_ascii_ci_from(bytes, b"authorization", 0).is_some();
+    let has_url_creds = bytes.contains(&b'@') && line.contains("://");
+    if !has_header && !has_url_creds {
+        return Cow::Borrowed(line);
+    }
+
     let mut out = line.to_string();
-    for name in [
-        "Authorization",
-        "Cookie",
-        "Proxy-Authorization",
-        "Set-Cookie",
-    ] {
-        // JSON: "Cookie": "..."
-        let json_pat = format!("\"{}\"", name);
-        if let Some(idx) = find_ci(&out, &json_pat) {
-            if let Some(colon) = out[idx + json_pat.len()..].find(':') {
-                let start = idx + json_pat.len() + colon + 1;
-                out = redact_from(&out, start);
+
+    if has_header {
+        const PATTERNS: &[(&[u8], &[u8])] = &[
+            (b"\"authorization\"", b"authorization:"),
+            (b"\"cookie\"", b"cookie:"),
+            (b"\"proxy-authorization\"", b"proxy-authorization:"),
+            (b"\"set-cookie\"", b"set-cookie:"),
+        ];
+        for &(json_pat, hdr_pat) in PATTERNS {
+            // JSON: "Cookie": "..." (redact all occurrences)
+            let mut cursor = 0usize;
+            while let Some(idx) = find_ascii_ci_from(out.as_bytes(), json_pat, cursor) {
+                let after_key = idx + json_pat.len();
+                if let Some(colon) = out[after_key..].find(':') {
+                    let start = after_key + colon + 1;
+                    let (next, new_cursor) = redact_from(&out, start);
+                    out = next;
+                    cursor = new_cursor;
+                } else {
+                    cursor = after_key;
+                }
+            }
+            // Header-style: Cookie: value (redact all occurrences)
+            let mut cursor = 0usize;
+            while let Some(idx) = find_ascii_ci_from(out.as_bytes(), hdr_pat, cursor) {
+                let start = idx + hdr_pat.len();
+                let (next, new_cursor) = redact_from(&out, start);
+                out = next;
+                cursor = new_cursor;
             }
         }
-        // Header-style: Cookie: value
-        let hdr_pat = format!("{}:", name);
-        if let Some(idx) = find_ci(&out, &hdr_pat) {
-            let start = idx + hdr_pat.len();
-            out = redact_from(&out, start);
-        }
     }
-    out
+
+    if has_url_creds {
+        out = redact_url_userinfo(out);
+    }
+
+    Cow::Owned(out)
 }
 
-fn find_ci(hay: &str, needle: &str) -> Option<usize> {
-    hay.to_ascii_lowercase().find(&needle.to_ascii_lowercase())
+/// Redact sensitive tokens inside a free-form log line.
+pub fn redact_log(line: &str) -> String {
+    redact_log_cow(line).into_owned()
 }
 
-fn redact_from(s: &str, start: usize) -> String {
+/// Redact `scheme://user:pass@host` (or `scheme://user@host`) credentials in URLs.
+fn redact_url_userinfo(mut s: String) -> String {
+    let mut cursor = 0usize;
+    while let Some(rel) = s[cursor..].find("://") {
+        let auth_start = cursor + rel + 3;
+        let rest = &s[auth_start..];
+        let auth_end_rel = rest
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '/' | '?' | '#' | '"' | '\'' | ',' | ';' | ')' | ']' | '}'
+                    )
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end_rel];
+        if let Some(at_rel) = authority.rfind('@') {
+            let userinfo = &authority[..at_rel];
+            let at_abs = auth_start + at_rel;
+            if userinfo != "<redacted>" {
+                let mut next = String::with_capacity(s.len());
+                next.push_str(&s[..auth_start]);
+                next.push_str("<redacted>");
+                next.push_str(&s[at_abs..]);
+                s = next;
+                cursor = auth_start + "<redacted>".len() + 1;
+                continue;
+            }
+        }
+        cursor = auth_start + auth_end_rel;
+    }
+    s
+}
+
+fn redact_from(s: &str, start: usize) -> (String, usize) {
     let rest = &s[start..];
     let trimmed = rest.trim_start();
     let pad = rest.len() - trimmed.len();
     let at = start + pad;
     if trimmed.starts_with('"') {
         if let Some(end) = trimmed[1..].find('"') {
-            let mut out = String::new();
+            let mut out = String::with_capacity(s.len());
             out.push_str(&s[..at]);
             out.push_str("\"<redacted>\"");
+            let next_cursor = out.len();
             out.push_str(&trimmed[end + 2..]);
-            return out;
+            return (out, next_cursor);
         }
     }
     let end_rel = trimmed
         .find(|c: char| c == ',' || c == ';' || c == '\n' || c == '}')
         .unwrap_or(trimmed.len());
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
     out.push_str(&s[..at]);
     out.push_str("<redacted>");
+    let next_cursor = out.len();
     out.push_str(&trimmed[end_rel..]);
-    out
+    (out, next_cursor)
 }
 
 fn is_header_token(name: &str) -> bool {
@@ -382,6 +466,34 @@ mod tests {
         assert!(out.contains("<redacted>"));
         assert!(!out.contains("sid=abc"));
         assert!(out.contains("https://x"));
+    }
+
+    #[test]
+    fn redact_log_fast_path_borrows_clean_line() {
+        let clean = "Download started id=42 url=https://cdn.example.com/archive.zip";
+        let cow = redact_log_cow(clean);
+        assert!(matches!(cow, Cow::Borrowed(_)));
+        assert_eq!(cow.as_ref(), clean);
+    }
+
+    #[test]
+    fn redact_log_scrubs_proxy_credentials_and_repeated_headers() {
+        let line = "proxy=http://alice:s3cr3t@proxy.local:8080 backup=socks5://bob:pw@10.0.0.1:1080 Cookie: a=1, Cookie: b=2 Authorization: Bearer tok1; Authorization: Bearer tok2";
+        let out = redact_log(line);
+        assert!(!out.contains("alice"), "{out}");
+        assert!(!out.contains("s3cr3t"), "{out}");
+        assert!(!out.contains("bob"), "{out}");
+        assert!(!out.contains("pw@"), "{out}");
+        assert!(out.contains("http://<redacted>@proxy.local:8080"), "{out}");
+        assert!(out.contains("socks5://<redacted>@10.0.0.1:1080"), "{out}");
+        assert!(!out.contains("a=1"), "{out}");
+        assert!(!out.contains("b=2"), "{out}");
+        assert!(!out.contains("tok1"), "{out}");
+        assert!(!out.contains("tok2"), "{out}");
+
+        // '@' in path (not authority) must not be mangled.
+        let path_at = "url=https://example.com/@user/file.zip";
+        assert_eq!(redact_log(path_at), path_at);
     }
 
     #[test]

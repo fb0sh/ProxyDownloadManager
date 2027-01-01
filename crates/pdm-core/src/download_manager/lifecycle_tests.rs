@@ -497,3 +497,76 @@ async fn engine_reports_reach_the_frontend_in_their_typed_shape() {
         ]
     );
 }
+
+#[tokio::test]
+async fn distinct_urls_sharing_filename_auto_rename_and_finish_without_clobbering() {
+    let rig = Rig::new(0);
+    let size_a = 128 * 1024u64;
+    let size_b = 192 * 1024u64;
+    let (url_a, srv_a) = spawn_server(size_a, BodyMode::Exact, true).await;
+    let (url_b, srv_b) = spawn_server(size_b, BodyMode::Exact, true).await;
+
+    // Launch both concurrently targeting the exact same filename "shared.bin".
+    let (res_a, res_b) = tokio::join!(
+        rig.start(&url_a, "shared.bin", false),
+        rig.start(&url_b, "shared.bin", false),
+    );
+    let id_a = res_a.expect("first download must start");
+    let id_b = res_b
+        .expect("second distinct URL with same filename must auto-rename, not DuplicateDownload");
+
+    let item_a = rig.item(id_a);
+    let item_b = rig.item(id_b);
+    assert_ne!(
+        item_a.save_path, item_b.save_path,
+        "concurrent downloads with same filename must receive distinct save_paths"
+    );
+    assert_ne!(
+        item_a.file_name, item_b.file_name,
+        "renamed download must update item.file_name to match save_path"
+    );
+    let names: std::collections::HashSet<&str> =
+        [item_a.file_name.as_str(), item_b.file_name.as_str()]
+            .into_iter()
+            .collect();
+    assert!(names.contains("shared.bin"), "{names:?}");
+    assert!(names.contains("shared.1.bin"), "{names:?}");
+
+    srv_a.stall.store(false, Ordering::Relaxed);
+    srv_b.stall.store(false, Ordering::Relaxed);
+
+    let done_a = rig.wait_completed(id_a).await;
+    let done_b = rig.wait_completed(id_b).await;
+    assert_file(&done_a.save_path, size_a);
+    assert_file(&done_b.save_path, size_b);
+}
+
+#[tokio::test]
+async fn distinct_url_sharing_filename_with_queued_and_disk_files_skips_both() {
+    let rig = Rig::new(1);
+    let size = 64 * 1024u64;
+    let (url_a, srv_a) = spawn_server(size, BodyMode::Exact, true).await;
+    let (url_b, _srv_b) = spawn_server(size, BodyMode::Exact, false).await;
+
+    // Pre-create video.mp4 on disk, then start A (active -> video.1.mp4) and B (queued -> video.2.mp4).
+    std::fs::write(rig.dir.join("video.mp4"), b"existing").unwrap();
+    let id_a = rig.start(&url_a, "video.mp4", false).await.unwrap();
+    let id_b = rig.start(&url_b, "video.mp4", false).await.unwrap();
+
+    let item_a = rig.item(id_a);
+    let item_b = rig.item(id_b);
+    assert_eq!(item_a.file_name, "video.1.mp4");
+    assert_eq!(item_b.file_name, "video.2.mp4");
+    assert!(item_a.save_path.ends_with("video.1.mp4"));
+    assert!(item_b.save_path.ends_with("video.2.mp4"));
+
+    srv_a.stall.store(false, Ordering::Relaxed);
+    rig.wait_completed(id_a).await;
+    rig.wait_completed(id_b).await;
+    assert_eq!(
+        std::fs::read(rig.dir.join("video.mp4")).unwrap(),
+        b"existing"
+    );
+    assert_file(&item_a.save_path, size);
+    assert_file(&item_b.save_path, size);
+}

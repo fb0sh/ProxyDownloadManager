@@ -12,15 +12,32 @@ use crate::types::{EngineConfig, PdmError, Phase, Task};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::sync::Notify;
 
 /// How long a body may sit with no bytes before it is stalled.
 /// Limiter waits happen outside this timer.
 pub const BODY_IDLE: Duration = Duration::from_secs(30);
-const WRITE_BUFFER: usize = 512 * 1024;
+/// 2 MiB write buffer (double-buffered via `spawn_blocking`) keeps syscall
+/// overhead minimal while `PROGRESS_FLUSH` keeps UI updates responsive.
+const WRITE_BUFFER: usize = 2 * 1024 * 1024;
 const PROGRESS_FLUSH: Duration = Duration::from_millis(250);
-/// Longest a blocked read or backoff goes without looking at the stop flag.
+/// Fallback poll cadence when no `Notify` is attached to `stop`.
 const STOP_POLL: Duration = Duration::from_millis(100);
+
+/// Reusable double-buffer pair owned by a worker across attempts so the hot
+/// body loop performs zero heap allocations per 2 MiB flush.
+#[derive(Default)]
+pub struct TransferBuffers {
+    active: Vec<u8>,
+    spare: Vec<u8>,
+}
+
+impl TransferBuffers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
 
 /// What to ask the server for, and where the answer goes in the file.
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +108,9 @@ pub struct Transfer {
     pub limiter: Arc<MultiLimiter>,
     /// Set to stop every fetch: a user pause, or an abort the engine decided.
     pub stop: Arc<AtomicBool>,
+    /// Optional wakeup paired with `stop` for sub-millisecond stop cancellation
+    /// without timer polling.
+    pub stop_notify: Option<Arc<Notify>>,
     pub max_retries: u32,
     pub perf: Arc<PerfStats>,
     pub idle: Duration,
@@ -111,11 +131,17 @@ impl Transfer {
             user_agent: cfg.user_agent.clone(),
             limiter,
             stop,
+            stop_notify: None,
             max_retries: cfg.max_retries,
             perf,
             idle: BODY_IDLE,
             backoff: backoff_delay,
         }
+    }
+
+    pub fn with_stop_notify(mut self, notify: Arc<Notify>) -> Self {
+        self.stop_notify = Some(notify);
+        self
     }
 
     pub fn retry_budget(&self) -> RetryBudget {
@@ -133,6 +159,7 @@ impl Transfer {
             user_agent: self.user_agent.clone(),
             limiter: self.limiter.clone(),
             stop: self.stop.clone(),
+            stop_notify: self.stop_notify.clone(),
             max_retries: self.max_retries,
             perf: self.perf.clone(),
             idle: self.idle,
@@ -146,16 +173,16 @@ impl Transfer {
 
     /// Wait out a backoff. False when the stop flag was set first.
     pub async fn wait(&self, delay: Duration) -> bool {
-        let deadline = Instant::now() + delay;
-        loop {
-            if self.stopped() {
-                return false;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return true;
-            }
-            tokio::time::sleep(left.min(STOP_POLL)).await;
+        if self.stopped() {
+            return false;
+        }
+        if delay.is_zero() {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            _ = until_stopped(&self.stop, self.stop_notify.as_deref()) => false,
+            _ = tokio::time::sleep(delay) => !self.stopped(),
         }
     }
 
@@ -182,6 +209,35 @@ impl Transfer {
         want: &Want,
         expected_total: u64,
         lease: Option<&SpanLease>,
+        on_write: &(dyn Fn(u64, u64) + Sync),
+    ) -> Attempt {
+        let file = match file.try_clone() {
+            Ok(f) => Arc::new(f),
+            Err(e) => return Attempt::Failed(PdmError::Io(e.to_string())),
+        };
+        let mut buffers = TransferBuffers::new();
+        self.attempt_leased_buffered(
+            url,
+            &file,
+            want,
+            expected_total,
+            lease,
+            &mut buffers,
+            on_write,
+        )
+        .await
+    }
+
+    /// High-throughput entry point reusing worker-owned double buffers and an
+    /// `Arc<std::fs::File>` so blocking disk writes run off Tokio's async pool.
+    pub async fn attempt_leased_buffered(
+        &self,
+        url: &str,
+        file: &Arc<std::fs::File>,
+        want: &Want,
+        expected_total: u64,
+        lease: Option<&SpanLease>,
+        buffers: &mut TransferBuffers,
         on_write: &(dyn Fn(u64, u64) + Sync),
     ) -> Attempt {
         let (task, range) = match want {
@@ -212,21 +268,22 @@ impl Transfer {
             task.offset,
             range
         );
-        let resp = match send_headers(req, Some(&self.stop)).await {
-            Ok(resp) => resp,
-            Err(HeaderWait::Cancelled) => return Attempt::Partial { remaining: task },
-            Err(HeaderWait::TimedOut) => {
-                return Attempt::Failed(PdmError::Timeout(HeaderWait::TimedOut.to_string()));
-            }
-            Err(HeaderWait::Failed(msg)) => {
-                log::error!(
-                    "[ProxyDM] transfer REQUEST ERROR offset={}: {}",
-                    task.offset,
-                    msg
-                );
-                return Attempt::Failed(PdmError::Network(msg));
-            }
-        };
+        let resp =
+            match send_headers_notified(req, Some(&self.stop), self.stop_notify.as_deref()).await {
+                Ok(resp) => resp,
+                Err(HeaderWait::Cancelled) => return Attempt::Partial { remaining: task },
+                Err(HeaderWait::TimedOut) => {
+                    return Attempt::Failed(PdmError::Timeout(HeaderWait::TimedOut.to_string()));
+                }
+                Err(HeaderWait::Failed(msg)) => {
+                    log::error!(
+                        "[ProxyDM] transfer REQUEST ERROR offset={}: {}",
+                        task.offset,
+                        msg
+                    );
+                    return Attempt::Failed(PdmError::Network(msg));
+                }
+            };
 
         self.perf.note_header(resp.version());
         let status = resp.status();
@@ -346,88 +403,192 @@ impl Transfer {
                 task.length == 0 && total.is_some_and(|total| end < total.saturating_sub(1));
         }
         if at == 0 && task.length == 0 {
-            if let Err(e) = file.set_len(0) {
-                return Attempt::Failed(PdmError::Io(e.to_string()));
+            let f = Arc::clone(file);
+            match tokio::task::spawn_blocking(move || f.set_len(0)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return Attempt::Failed(PdmError::Io(e.to_string())),
+                Err(e) => return Attempt::Failed(PdmError::Io(e.to_string())),
             }
         }
 
         let stream = resp.bytes_stream();
         use futures_util::StreamExt;
         let mut stream = std::pin::pin!(stream);
-        let mut written = 0u64;
-        let mut buf = Vec::with_capacity(WRITE_BUFFER);
-        let mut last_flush = Instant::now();
-        let mut last_byte = Instant::now();
+        let mut committed = 0u64;
+        let mut pending_write: Option<PendingWrite> = None;
+        let mut noted_body = false;
+        let mut pending_limit_bytes = 0u64;
+
+        let target_cap = if cap > 0 {
+            (cap as usize).min(WRITE_BUFFER)
+        } else {
+            WRITE_BUFFER
+        };
+        buffers.active.clear();
+        if buffers.active.capacity() < target_cap {
+            buffers
+                .active
+                .reserve(target_cap - buffers.active.capacity());
+        }
+        buffers.spare.clear();
+
+        // Single pinned timer reused for the entire body loop — zero per-chunk
+        // timer allocations and zero per-chunk Instant::now() syscalls.
+        let half_idle = (self.idle / 2).max(Duration::from_millis(10));
+        let tick_interval = if self.stop_notify.is_some() {
+            PROGRESS_FLUSH.min(half_idle)
+        } else {
+            PROGRESS_FLUSH.min(STOP_POLL).min(half_idle)
+        };
+        let mut now = tokio::time::Instant::now();
+        let mut idle_deadline = now + self.idle;
+        let mut flush_due = now + PROGRESS_FLUSH;
+        let mut got_data_since_tick = false;
+        let timer = tokio::time::sleep_until(now + tick_interval);
+        tokio::pin!(timer);
+
+        // Pin one stop waiter outside the loop so polling per chunk never
+        // re-registers/locks the Notify waiter list across concurrent workers.
+        // When no Notify is attached, `timer` already polls `self.stopped()` at
+        // `<= STOP_POLL`, so `stop_fut` stays a zero-cost `pending()`.
+        let stop_fut = async {
+            if let Some(notify) = self.stop_notify.as_deref() {
+                until_stopped(&self.stop, Some(notify)).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(stop_fut);
 
         let end = loop {
             if self.stopped() {
                 break BodyEnd::Stopped;
             }
-            let idle_left = self.idle.saturating_sub(last_byte.elapsed());
-            if idle_left.is_zero() {
-                log::debug!(
-                    "[ProxyDM] body idle offset={} written={} for {}s",
-                    at,
-                    written,
-                    self.idle.as_secs()
-                );
-                break BodyEnd::Idle;
-            }
-            // The read never blocks longer than STOP_POLL, so a stop is seen
-            // while the server is silent instead of after the idle window.
-            let read = tokio::time::timeout(idle_left.min(STOP_POLL), stream.next());
-            // Flush while the next read is still blocked, so a small chunk is
-            // visible within PROGRESS_FLUSH instead of sitting until the next packet.
-            let next = if buf.is_empty() {
-                read.await
-            } else {
-                tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep(PROGRESS_FLUSH.saturating_sub(last_flush.elapsed())) => {
-                        match flush_leased(file, &mut buf, at + written, lease, on_write) {
-                            Ok((n, reached_limit)) => {
-                                written += n;
-                                if reached_limit {
-                                    break BodyEnd::Ended;
-                                }
-                            }
-                            Err(e) => break BodyEnd::WriteFailed(e),
-                        }
-                        last_flush = Instant::now();
-                        continue;
-                    }
-                    next = read => next,
-                }
+
+            // Biased priority: (1) immediate stop, (2) 250ms progress/idle timer
+            // so a rate-limited fast stream never starves progress flushes until
+            // the 2 MiB buffer fills, (3) next network chunk.
+            let next = tokio::select! {
+                biased;
+                _ = &mut stop_fut => break BodyEnd::Stopped,
+                _ = &mut timer => None,
+                next = stream.next() => Some(next),
             };
+
+            let Some(next) = next else {
+                // Timer tick: check stop, idle deadline, and periodic progress flush.
+                if self.stopped() {
+                    break BodyEnd::Stopped;
+                }
+                now = tokio::time::Instant::now();
+                if got_data_since_tick {
+                    idle_deadline = now + self.idle - (tick_interval / 2);
+                    got_data_since_tick = false;
+                } else if now >= idle_deadline {
+                    log::debug!(
+                        "[ProxyDM] body idle offset={} written={} for {}s",
+                        at,
+                        committed,
+                        self.idle.as_secs()
+                    );
+                    break BodyEnd::Idle;
+                }
+                if (!buffers.active.is_empty() || pending_write.is_some()) && now >= flush_due {
+                    // Drain any batched limiter tokens before flushing to disk.
+                    if pending_limit_bytes > 0 && !self.limiter.is_unlimited() {
+                        let n = std::mem::take(&mut pending_limit_bytes);
+                        tokio::select! {
+                            biased;
+                            _ = self.limiter.wait_n(n) => {}
+                            _ = until_stopped(&self.stop, self.stop_notify.as_deref()) => {}
+                        }
+                        now = tokio::time::Instant::now();
+                        idle_deadline = now + self.idle;
+                    }
+                    // Socket is currently quiet: flush and complete so progress
+                    // reaches the ledger/UI within PROGRESS_FLUSH.
+                    match submit_write(
+                        file,
+                        &mut buffers.active,
+                        &mut buffers.spare,
+                        &mut pending_write,
+                        at,
+                        &mut committed,
+                        lease,
+                        on_write,
+                    )
+                    .await
+                    {
+                        Ok(true) => break BodyEnd::Ended,
+                        Ok(false) => {
+                            match complete_pending_write(
+                                &mut pending_write,
+                                &mut buffers.spare,
+                                lease,
+                                on_write,
+                            )
+                            .await
+                            {
+                                Ok((n, reached_limit)) => {
+                                    committed += n;
+                                    if reached_limit {
+                                        break BodyEnd::Ended;
+                                    }
+                                }
+                                Err(e) => break BodyEnd::WriteFailed(e),
+                            }
+                        }
+                        Err(e) => break BodyEnd::WriteFailed(e),
+                    }
+                    now = tokio::time::Instant::now();
+                    flush_due = now + PROGRESS_FLUSH;
+                }
+                let next_wake = (now + tick_interval).min(idle_deadline);
+                timer.as_mut().reset(next_wake);
+                continue;
+            };
+
             let chunk = match next {
-                Ok(Some(Ok(chunk))) => chunk,
-                Ok(Some(Err(e))) => break BodyEnd::Broken(e.to_string()),
-                Ok(None) => break BodyEnd::Ended,
-                Err(_) => continue,
+                Some(Ok(chunk)) => chunk,
+                Some(Err(e)) => break BodyEnd::Broken(e.to_string()),
+                None => break BodyEnd::Ended,
             };
             if chunk.is_empty() {
                 continue;
             }
-            self.perf.note_body();
-            // Fast-path when neither global nor per-download limit is active.
-            if !self.limiter.is_unlimited() {
-                // A stop ends the throttle wait: the bytes are already here, and
-                // a tight limit must not hold a pause. The chunk below is kept and
-                // written either way, so dropping the wait costs at most the burst
-                // one limiter accounts for — it never loses bytes.
-                tokio::select! {
-                    biased;
-                    _ = self.limiter.wait_n(chunk.len() as u64) => {}
-                    _ = until_cancelled(Some(&self.stop)) => {}
-                }
+            got_data_since_tick = true;
+            if !noted_body {
+                noted_body = true;
+                self.perf.note_body();
             }
-            // Idle starts after throttling. A user limit must not look like a stall.
-            last_byte = Instant::now();
 
-            buf.extend_from_slice(&chunk);
+            // Batched rate-limiter acquisition: avoids per-16 KiB Mutex<Bucket>
+            // contention across 64 concurrent workers while staying smooth.
+            let batch_threshold = self.limiter.batch_bytes();
+            if batch_threshold > 0 {
+                pending_limit_bytes += chunk.len() as u64;
+                if pending_limit_bytes >= batch_threshold {
+                    let n = std::mem::take(&mut pending_limit_bytes);
+                    // A stop ends the throttle wait: the bytes are already here, and
+                    // a tight limit must not hold a pause.
+                    tokio::select! {
+                        biased;
+                        _ = self.limiter.wait_n(n) => {}
+                        _ = until_stopped(&self.stop, self.stop_notify.as_deref()) => {}
+                    }
+                    // Idle starts after throttling. A user limit must not look like a stall.
+                    now = tokio::time::Instant::now();
+                    idle_deadline = now + self.idle;
+                    got_data_since_tick = false;
+                }
+            } else {
+                pending_limit_bytes = 0;
+            }
+
+            buffers.active.extend_from_slice(&chunk);
 
             // Bound the write to what was asked for (and any dynamically shrunk
-            // lease upper bound when an idle worker stole our tail).
+            // lease upper bound via lock-free AtomicU64 load).
             let effective_cap = match lease {
                 Some(l) if task.length > 0 => {
                     let lease_cap = l.limit_end().saturating_sub(at);
@@ -440,33 +601,100 @@ impl Transfer {
                 _ => cap,
             };
             let bounded = cap > 0 || (lease.is_some() && task.length > 0);
-            if bounded && written + buf.len() as u64 >= effective_cap {
-                buf.truncate(effective_cap.saturating_sub(written) as usize);
+            let inflight_len = pending_write.as_ref().map(|p| p.len).unwrap_or(0);
+            let queued = committed + inflight_len + buffers.active.len() as u64;
+            if bounded && queued >= effective_cap {
+                let keep = effective_cap.saturating_sub(committed + inflight_len) as usize;
+                buffers.active.truncate(keep);
                 break BodyEnd::Ended;
             }
-            if buf.len() >= WRITE_BUFFER {
-                match flush_leased(file, &mut buf, at + written, lease, on_write) {
-                    Ok((n, reached_limit)) => {
-                        written += n;
-                        if reached_limit {
-                            break BodyEnd::Ended;
-                        }
-                    }
+            if buffers.active.len() >= WRITE_BUFFER {
+                match submit_write(
+                    file,
+                    &mut buffers.active,
+                    &mut buffers.spare,
+                    &mut pending_write,
+                    at,
+                    &mut committed,
+                    lease,
+                    on_write,
+                )
+                .await
+                {
+                    Ok(true) => break BodyEnd::Ended,
+                    Ok(false) => {}
                     Err(e) => break BodyEnd::WriteFailed(e),
                 }
-                last_flush = Instant::now();
+                now = tokio::time::Instant::now();
+                flush_due = now + PROGRESS_FLUSH;
+                idle_deadline = now + self.idle;
+                got_data_since_tick = false;
             }
         };
 
-        // Whatever is buffered goes to disk before the rest is handed back.
-        let end = match flush_leased(file, &mut buf, at + written, lease, on_write) {
-            Ok((n, _)) => {
-                written += n;
-                end
+        // Drain any remaining batched limiter tokens on clean completion (not stop).
+        if pending_limit_bytes > 0
+            && !self.stopped()
+            && !self.limiter.is_unlimited()
+            && matches!(end, BodyEnd::Ended)
+        {
+            tokio::select! {
+                biased;
+                _ = self.limiter.wait_n(pending_limit_bytes) => {}
+                _ = until_stopped(&self.stop, self.stop_notify.as_deref()) => {}
             }
-            Err(e) => BodyEnd::WriteFailed(e),
-        };
+        }
 
+        // Complete any in-flight blocking write and flush whatever remains in `active`.
+        let mut end = end;
+        if pending_write.is_some() {
+            match complete_pending_write(&mut pending_write, &mut buffers.spare, lease, on_write)
+                .await
+            {
+                Ok((n, reached_limit)) => {
+                    committed += n;
+                    if reached_limit {
+                        buffers.active.clear();
+                    }
+                }
+                Err(e) => {
+                    buffers.active.clear();
+                    end = BodyEnd::WriteFailed(e);
+                }
+            }
+        }
+        if !matches!(end, BodyEnd::WriteFailed(_)) && !buffers.active.is_empty() {
+            match submit_write(
+                file,
+                &mut buffers.active,
+                &mut buffers.spare,
+                &mut pending_write,
+                at,
+                &mut committed,
+                lease,
+                on_write,
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    match complete_pending_write(
+                        &mut pending_write,
+                        &mut buffers.spare,
+                        lease,
+                        on_write,
+                    )
+                    .await
+                    {
+                        Ok((n, _)) => committed += n,
+                        Err(e) => end = BodyEnd::WriteFailed(e),
+                    }
+                }
+                Err(e) => end = BodyEnd::WriteFailed(e),
+            }
+        }
+
+        let written = committed;
         let target_length = match lease {
             Some(l) if task.length > 0 => l.limit_end().saturating_sub(at).min(task.length),
             _ => task.length,
@@ -518,6 +746,34 @@ impl Transfer {
         on_write: &(dyn Fn(u64, u64) + Sync),
         on_phase: &(dyn Fn(Phase) + Sync),
     ) -> Fetched {
+        let file = match file.try_clone() {
+            Ok(f) => Arc::new(f),
+            Err(e) => return Fetched::Failed(PdmError::Io(e.to_string())),
+        };
+        let mut buffers = TransferBuffers::new();
+        self.fetch_buffered(
+            url,
+            &file,
+            want,
+            expected_total,
+            &mut buffers,
+            on_write,
+            on_phase,
+        )
+        .await
+    }
+
+    /// Fetch `want` reusing caller-owned `Arc<std::fs::File>` and `TransferBuffers`.
+    pub async fn fetch_buffered(
+        &self,
+        url: &str,
+        file: &Arc<std::fs::File>,
+        want: Want,
+        expected_total: u64,
+        buffers: &mut TransferBuffers,
+        on_write: &(dyn Fn(u64, u64) + Sync),
+        on_phase: &(dyn Fn(Phase) + Sync),
+    ) -> Fetched {
         // A server asked for the whole object has not shown it honors Range,
         // so a broken body starts over instead of asking for the tail.
         let whole = want == Want::Whole;
@@ -531,7 +787,7 @@ impl Transfer {
         };
         loop {
             let failure = match self
-                .attempt(url, file, &want, expected_total, on_write)
+                .attempt_leased_buffered(url, file, &want, expected_total, None, buffers, on_write)
                 .await
             {
                 Attempt::Complete => return Fetched::Complete,
@@ -572,6 +828,97 @@ impl Transfer {
     }
 }
 
+struct PendingWrite {
+    handle: tokio::task::JoinHandle<(std::io::Result<()>, Vec<u8>)>,
+    offset: u64,
+    len: u64,
+}
+
+async fn complete_pending_write(
+    pending: &mut Option<PendingWrite>,
+    spare: &mut Vec<u8>,
+    lease: Option<&SpanLease>,
+    on_write: &(dyn Fn(u64, u64) + Sync),
+) -> std::io::Result<(u64, bool)> {
+    let Some(pw) = pending.take() else {
+        return Ok((0, false));
+    };
+    let (res, mut recycled) = pw
+        .handle
+        .await
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    recycled.clear();
+    *spare = recycled;
+    match res {
+        Ok(()) => {
+            if let Some(lease) = lease {
+                let (committed, done) = lease.commit_write();
+                on_write(pw.offset, committed);
+                Ok((committed, done))
+            } else {
+                on_write(pw.offset, pw.len);
+                Ok((pw.len, false))
+            }
+        }
+        Err(e) => {
+            if let Some(lease) = lease {
+                lease.rollback_write();
+            }
+            Err(e)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_write(
+    file: &Arc<std::fs::File>,
+    buf: &mut Vec<u8>,
+    spare: &mut Vec<u8>,
+    pending: &mut Option<PendingWrite>,
+    at: u64,
+    committed: &mut u64,
+    lease: Option<&SpanLease>,
+    on_write: &(dyn Fn(u64, u64) + Sync),
+) -> std::io::Result<bool> {
+    if pending.is_some() {
+        let (n, reached_limit) = complete_pending_write(pending, spare, lease, on_write).await?;
+        *committed += n;
+        if reached_limit {
+            buf.clear();
+            return Ok(true);
+        }
+    }
+    if buf.is_empty() {
+        return Ok(lease.is_some_and(|l| l.limit_end() <= at + *committed));
+    }
+    let (write_off, allow) = if let Some(lease) = lease {
+        let (off, allow) = lease.begin_write(buf.len());
+        if allow == 0 {
+            buf.clear();
+            return Ok(true);
+        }
+        (off, allow)
+    } else {
+        (at + *committed, buf.len())
+    };
+
+    let to_write = std::mem::take(buf);
+    *buf = std::mem::take(spare);
+    buf.clear();
+
+    let f = Arc::clone(file);
+    let handle = tokio::task::spawn_blocking(move || {
+        let res = write_at(&f, &to_write[..allow], write_off);
+        (res, to_write)
+    });
+    *pending = Some(PendingWrite {
+        handle,
+        offset: write_off,
+        len: allow as u64,
+    });
+    Ok(false)
+}
+
 /// How a response body stopped being read.
 enum BodyEnd {
     /// The server finished it, or it reached the cap.
@@ -581,42 +928,6 @@ enum BodyEnd {
     Idle,
     Broken(String),
     WriteFailed(std::io::Error),
-}
-
-fn flush_leased(
-    file: &std::fs::File,
-    buf: &mut Vec<u8>,
-    at: u64,
-    lease: Option<&SpanLease>,
-    on_write: &(dyn Fn(u64, u64) + Sync),
-) -> std::io::Result<(u64, bool)> {
-    let Some(lease) = lease else {
-        if buf.is_empty() {
-            return Ok((0, false));
-        }
-        write_at(file, buf, at)?;
-        let n = buf.len() as u64;
-        on_write(at, n);
-        buf.clear();
-        return Ok((n, false));
-    };
-
-    if buf.is_empty() {
-        return Ok((0, lease.limit_end() <= at));
-    }
-    let (write_off, allow) = lease.begin_write(buf.len());
-    if allow == 0 {
-        buf.clear();
-        return Ok((0, true));
-    }
-    if let Err(e) = write_at(file, &buf[..allow], write_off) {
-        lease.rollback_write();
-        return Err(e);
-    }
-    let (committed, done) = lease.commit_write();
-    on_write(write_off, committed);
-    buf.clear();
-    Ok((committed, done))
 }
 
 /// `Content-Range: bytes start-end/total` (`total` may be `*`).
@@ -676,11 +987,19 @@ impl std::fmt::Display for HeaderWait {
 }
 
 /// Send a request and wait only for the response headers.
-/// `cancel` is polled while the headers are outstanding so pause does not
-/// sit behind a 30s header timeout.
 pub async fn send_headers(
     req: reqwest::RequestBuilder,
     cancel: Option<&AtomicBool>,
+) -> Result<reqwest::Response, HeaderWait> {
+    send_headers_notified(req, cancel, None).await
+}
+
+/// Send a request and wait only for response headers, waking immediately when
+/// `notify` fires alongside `cancel`.
+pub async fn send_headers_notified(
+    req: reqwest::RequestBuilder,
+    cancel: Option<&AtomicBool>,
+    notify: Option<&Notify>,
 ) -> Result<reqwest::Response, HeaderWait> {
     let fut = req.send();
     tokio::pin!(fut);
@@ -688,7 +1007,7 @@ pub async fn send_headers(
     tokio::pin!(timeout);
     tokio::select! {
         biased;
-        _ = until_cancelled(cancel) => Err(HeaderWait::Cancelled),
+        _ = until_cancelled_notified(cancel, notify) => Err(HeaderWait::Cancelled),
         result = &mut fut => match result {
             Ok(resp) => Ok(resp),
             Err(e) => {
@@ -705,17 +1024,39 @@ pub async fn send_headers(
     }
 }
 
-async fn until_cancelled(cancel: Option<&AtomicBool>) {
+async fn until_stopped(flag: &AtomicBool, notify: Option<&Notify>) {
+    if let Some(notify) = notify {
+        loop {
+            if flag.load(Ordering::Acquire) {
+                return;
+            }
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            // Register in Notify's waiter list BEFORE re-checking `flag`, closing
+            // the lost-wakeup race when `stop.store(true)` + `notify_waiters()`
+            // fires concurrently.
+            notified.as_mut().enable();
+            if flag.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    } else {
+        loop {
+            if flag.load(Ordering::Acquire) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+async fn until_cancelled_notified(cancel: Option<&AtomicBool>, notify: Option<&Notify>) {
     let Some(flag) = cancel else {
         std::future::pending::<()>().await;
         return;
     };
-    loop {
-        if flag.load(Ordering::Relaxed) {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    until_stopped(flag, notify).await;
 }
 
 #[cfg(test)]
@@ -723,6 +1064,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize};
     use std::sync::Mutex;
+    use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
@@ -980,6 +1322,7 @@ mod tests {
                     user_agent: "pdm-test".into(),
                     limiter: Arc::new(MultiLimiter::new(bps, 0)),
                     stop: Arc::new(AtomicBool::new(false)),
+                    stop_notify: None,
                     max_retries,
                     perf: Arc::new(PerfStats::new(0)),
                     idle,
@@ -1340,5 +1683,53 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn rate_limited_fast_stream_flushes_progress_well_before_two_mib() {
+        // 512 KiB object (< 2 MiB WRITE_BUFFER) served immediately from localhost
+        // while rate-limited to 200 KiB/s (~2.5s total). The 250ms timer must not
+        // be starved by a perpetually-ready TCP buffer.
+        let total = 512 * 1024u64;
+        let (url, _) = origin(total, vec![Step::Range]).await;
+        let bench = Arc::new(Bench::new(BODY_IDLE, 200 * 1024, 0));
+        let running = bench.clone();
+        let handle = tokio::spawn(async move { running.attempt(&url, first(total), total).await });
+
+        let started = Instant::now();
+        let mut seen = 0u64;
+        while started.elapsed() < Duration::from_millis(900) {
+            seen = bench.bytes.load(Ordering::Relaxed);
+            if seen > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            seen > 0 && seen < total,
+            "rate-limited stream must emit incremental progress before completion, got {seen}/{total}"
+        );
+        assert_eq!(handle.await.unwrap(), Attempt::Complete);
+        assert_eq!(bench.on_disk(), object(total));
+    }
+
+    #[tokio::test]
+    async fn until_stopped_wakes_immediately_without_lost_wakeup() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let flag_w = flag.clone();
+        let notify_w = notify.clone();
+
+        let waiter = tokio::spawn(async move {
+            until_stopped(&flag_w, Some(&notify_w)).await;
+        });
+        tokio::task::yield_now().await;
+        flag.store(true, Ordering::Release);
+        notify.notify_waiters();
+
+        tokio::time::timeout(Duration::from_millis(250), waiter)
+            .await
+            .expect("until_stopped must not lose wakeup")
+            .unwrap();
     }
 }

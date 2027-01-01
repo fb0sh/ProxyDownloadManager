@@ -25,10 +25,9 @@ impl RateLimiter {
 
     pub fn set_bps(&self, bps: u64) {
         self.bps.store(bps, Ordering::Relaxed);
-        if let Ok(mut b) = self.bucket.lock() {
-            b.allowance = 0.0;
-            b.last_check = Instant::now();
-        }
+        let mut b = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        b.allowance = 0.0;
+        b.last_check = Instant::now();
     }
 
     pub fn bps(&self) -> u64 {
@@ -43,10 +42,7 @@ impl RateLimiter {
                 return;
             }
             let sleep_secs = {
-                let mut bucket = match self.bucket.lock() {
-                    Ok(g) => g,
-                    Err(_) => return,
-                };
+                let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
                 let elapsed = now.duration_since(bucket.last_check).as_secs_f64();
                 bucket.last_check = now;
@@ -99,6 +95,21 @@ impl MultiLimiter {
     #[inline]
     pub fn is_unlimited(&self) -> bool {
         self.global.bps() == 0 && self.per_download.bps() == 0
+    }
+
+    /// Recommended token acquisition batch size to reduce `Mutex<Bucket>`
+    /// contention across concurrent workers while keeping throttling smooth.
+    /// Targets ~62.5 ms of the effective rate, clamped to [4 KiB, 256 KiB].
+    #[inline]
+    pub fn batch_bytes(&self) -> u64 {
+        let g = self.global.bps();
+        let d = self.per_download.bps();
+        let effective = match (g, d) {
+            (0, 0) => return 0,
+            (0, x) | (x, 0) => x,
+            (a, b) => a.min(b),
+        };
+        (effective / 16).clamp(4 * 1024, 256 * 1024)
     }
 
     pub async fn wait_n(&self, n: u64) {

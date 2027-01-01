@@ -47,21 +47,26 @@ pub async fn create_output_file(
     save_path: &str,
     total_size: u64,
 ) -> Result<std::fs::File, String> {
-    migrate_legacy_temp(download_id, save_path);
-    let path = temp_path(download_id);
-    if let Some(parent) = Path::new(&path).parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .read(true)
-        .open(&path)
-        .map_err(|e| format!("Failed to create output file: {e}"))?;
-    if total_size > 0 {
-        let _ = file.set_len(total_size);
-    }
-    Ok(file)
+    let save_path = save_path.to_string();
+    tokio::task::spawn_blocking(move || {
+        migrate_legacy_temp(download_id, &save_path);
+        let path = temp_path(download_id);
+        if let Some(parent) = Path::new(&path).parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .read(true)
+            .open(&path)
+            .map_err(|e| format!("Failed to create output file: {e}"))?;
+        if total_size > 0 {
+            let _ = file.set_len(total_size);
+        }
+        Ok(file)
+    })
+    .await
+    .map_err(|e| format!("Failed to create output file task: {e}"))?
 }
 
 fn is_cross_device_error(err: &std::io::Error) -> bool {
@@ -77,11 +82,11 @@ fn is_cross_device_error(err: &std::io::Error) -> bool {
     format!("{:?}", err.kind()).eq_ignore_ascii_case("CrossesDevices")
 }
 
-/// Copy `src` to `{dst}.pdm-part` on the destination volume, fsync it, atomically
-/// rename onto `dst`, and only then unlink `src`. A crash or disk-full error leaves
-/// `src` intact for retry.
+/// Copy `src` to `{dst}.pdm-part` on the destination volume using `std::fs::copy`
+/// (which leverages kernel `copy_file_range` / `sendfile` on Linux and `fclonefileat`
+/// on macOS), fsync it, atomically rename onto `dst`, and only then unlink `src`.
+/// A crash or disk-full error leaves `src` intact for retry.
 fn copy_and_swap_sync(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::io::{Read, Write};
     let staging_name = format!(
         ".{}.pdm-part",
         dst.file_name()
@@ -90,23 +95,10 @@ fn copy_and_swap_sync(src: &Path, dst: &Path) -> std::io::Result<()> {
     );
     let staging = dst.with_file_name(staging_name);
     let copy_res = (|| -> std::io::Result<()> {
-        let mut reader = std::fs::File::open(src)?;
-        let mut writer = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&staging)?;
-        let mut buf = vec![0u8; 512 * 1024];
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            writer.write_all(&buf[..n])?;
-        }
-        writer.flush()?;
-        writer.sync_all()?;
-        drop(writer);
+        std::fs::copy(src, &staging)?;
+        let synced = std::fs::OpenOptions::new().write(true).open(&staging)?;
+        synced.sync_data()?;
+        drop(synced);
         std::fs::rename(&staging, dst)?;
         Ok(())
     })();

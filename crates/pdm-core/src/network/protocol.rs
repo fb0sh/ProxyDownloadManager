@@ -56,6 +56,9 @@ impl PerfStats {
     }
 
     pub fn note_header(&self, version: reqwest::Version) {
+        if self.header_logged.load(Ordering::Relaxed) {
+            return;
+        }
         let _ = self.protocol.set(protocol_label(version).to_string());
         if !self.header_logged.swap(true, Ordering::Relaxed) {
             log::debug!(
@@ -68,6 +71,9 @@ impl PerfStats {
     }
 
     pub fn note_body(&self) {
+        if self.body_logged.load(Ordering::Relaxed) {
+            return;
+        }
         if !self.body_logged.swap(true, Ordering::Relaxed) {
             log::debug!(
                 "[startup] first-body id={} at={}ms",
@@ -78,6 +84,9 @@ impl PerfStats {
     }
 
     pub fn note_progress(&self) {
+        if self.progress_logged.load(Ordering::Relaxed) {
+            return;
+        }
         if !self.progress_logged.swap(true, Ordering::Relaxed) {
             log::debug!(
                 "[startup] first-progress id={} at={}ms",

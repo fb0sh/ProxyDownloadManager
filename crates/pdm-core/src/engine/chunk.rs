@@ -1,12 +1,18 @@
 use crate::types::{DownloadPart, PartStatus, PdmError, PdmResult, Task};
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const ALIGN: u64 = 4096;
 pub const MAX_CONNECTIONS: u32 = 64;
 const MIN_SPLIT: u64 = 2 * 1024 * 1024;
 /// Minimum tail size an idle worker may steal from an active in-flight lease.
 pub const MIN_INFLIGHT_SPLIT: u64 = 1024 * 1024;
+/// Grace window before a newly activated lease becomes eligible for in-flight
+/// work-stealing, preventing idle workers from thrashing healthy brand-new
+/// connections before they receive their first packets.
+pub const STEAL_GRACE_WINDOW: Duration = Duration::from_millis(250);
 /// Smallest planned range. Small enough that Auto can add workers all the way
 /// to its ceiling without splitting an in-flight transfer.
 const MIN_CHUNK: u64 = 2 * 1024 * 1024;
@@ -184,40 +190,44 @@ impl ChunkQueue {
     }
 
     pub fn pop(&self) -> Option<Task> {
-        let mut tasks = self.tasks.lock().ok()?;
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         tasks.pop_front()
     }
 
     pub fn push(&self, task: Task) {
-        if let Ok(mut tasks) = self.tasks.lock() {
-            tasks.push_back(task);
-        }
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        tasks.push_back(task);
     }
 
     pub fn drain(&self) -> Vec<Task> {
-        let mut tasks = self.tasks.lock().unwrap();
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         tasks.drain(..).collect()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tasks.lock().map(|t| t.is_empty()).unwrap_or(true)
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.tasks.lock().map(|t| t.len()).unwrap_or(0)
+        self.tasks.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn remaining_bytes(&self) -> u64 {
         self.tasks
             .lock()
-            .map(|t| t.iter().map(|task| task.length).sum())
-            .unwrap_or(0)
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|task| task.length)
+            .sum()
     }
 
     /// Pop a task, splitting the largest remaining range in half when the
     /// queue would otherwise leave idle workers with one fat tail.
     pub fn pop_or_steal(&self) -> Option<Task> {
-        let mut tasks = self.tasks.lock().ok()?;
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(task) = tasks.pop_front() {
             if task.length > MIN_SPLIT * 2 && tasks.is_empty() {
                 let half = align_up(task.length / 2).min(task.length);
@@ -239,7 +249,7 @@ impl ChunkQueue {
 
     /// Split the largest queued task so a newly idle worker can help.
     pub fn split_largest(&self, min_bytes: u64) -> Option<Task> {
-        let mut tasks = self.tasks.lock().ok()?;
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         let idx = tasks
             .iter()
             .enumerate()
@@ -279,11 +289,14 @@ struct LeaseInner {
     inflight_end: u64,
     limit_end: u64,
     active: bool,
+    activated_at: Option<Instant>,
 }
 
 #[derive(Default)]
 pub struct SpanLease {
     inner: Mutex<LeaseInner>,
+    /// Lock-free mirror of `inner.limit_end` for hot-path per-chunk bounds checks.
+    limit_end_atomic: AtomicU64,
 }
 
 impl SpanLease {
@@ -292,24 +305,25 @@ impl SpanLease {
     }
 
     pub fn activate(&self, start: u64, end: u64) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.committed_end = start;
-            g.inflight_end = start;
-            g.limit_end = end.max(start);
-            g.active = end > start;
-        }
+        let limit = end.max(start);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.committed_end = start;
+        g.inflight_end = start;
+        g.limit_end = limit;
+        g.active = end > start;
+        g.activated_at = if g.active { Some(Instant::now()) } else { None };
+        self.limit_end_atomic.store(limit, Ordering::Release);
     }
 
+    #[inline]
     pub fn limit_end(&self) -> u64 {
-        self.inner.lock().map(|g| g.limit_end).unwrap_or(0)
+        self.limit_end_atomic.load(Ordering::Acquire)
     }
 
     /// Reserve up to `want_len` bytes starting at `committed_end` for an
     /// upcoming disk write. Returns `(write_offset, allowed_bytes)`.
     pub fn begin_write(&self, want_len: usize) -> (u64, usize) {
-        let Ok(mut g) = self.inner.lock() else {
-            return (0, 0);
-        };
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let avail = g.limit_end.saturating_sub(g.committed_end);
         let allow = (want_len as u64).min(avail) as usize;
         let at = g.committed_end;
@@ -319,9 +333,7 @@ impl SpanLease {
 
     /// Commit the previously reserved write and return `(written, reached_limit)`.
     pub fn commit_write(&self) -> (u64, bool) {
-        let Ok(mut g) = self.inner.lock() else {
-            return (0, true);
-        };
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let n = g.inflight_end.saturating_sub(g.committed_end);
         g.committed_end = g.inflight_end;
         let done = g.committed_end >= g.limit_end;
@@ -329,15 +341,15 @@ impl SpanLease {
     }
 
     pub fn rollback_write(&self) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.inflight_end = g.committed_end;
-        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.inflight_end = g.committed_end;
     }
 
     /// Deactivate the lease and return any uncommitted `[committed_end .. limit_end)`.
     pub fn finish(&self) -> Option<Task> {
-        let mut g = self.inner.lock().ok()?;
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.active = false;
+        g.activated_at = None;
         g.inflight_end = g.committed_end;
         let rem = g.limit_end.saturating_sub(g.committed_end);
         if rem > 0 {
@@ -350,18 +362,23 @@ impl SpanLease {
         }
     }
 
-    fn stealable(&self) -> u64 {
-        self.inner
-            .lock()
-            .ok()
-            .filter(|g| g.active)
-            .map(|g| g.limit_end.saturating_sub(g.inflight_end))
-            .unwrap_or(0)
+    fn stealable_with_grace(&self, grace: Duration) -> u64 {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.active {
+            return 0;
+        }
+        if !grace.is_zero() && g.activated_at.is_some_and(|at| at.elapsed() < grace) {
+            return 0;
+        }
+        g.limit_end.saturating_sub(g.inflight_end)
     }
 
-    fn try_steal_half(&self, min_split: u64) -> Option<Task> {
-        let mut g = self.inner.lock().ok()?;
+    fn try_steal_half_with_grace(&self, min_split: u64, grace: Duration) -> Option<Task> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.active {
+            return None;
+        }
+        if !grace.is_zero() && g.activated_at.is_some_and(|at| at.elapsed() < grace) {
             return None;
         }
         let stealable = g.limit_end.saturating_sub(g.inflight_end);
@@ -378,6 +395,7 @@ impl SpanLease {
             length: g.limit_end - split_at,
         };
         g.limit_end = split_at;
+        self.limit_end_atomic.store(split_at, Ordering::Release);
         Some(stolen)
     }
 }
@@ -385,7 +403,7 @@ impl SpanLease {
 /// Registry of active worker leases for in-flight tail work stealing.
 #[derive(Default)]
 pub struct LeasePool {
-    leases: Mutex<Vec<std::sync::Arc<SpanLease>>>,
+    leases: Mutex<Vec<Arc<SpanLease>>>,
 }
 
 impl LeasePool {
@@ -393,42 +411,59 @@ impl LeasePool {
         Self::default()
     }
 
-    pub fn register(&self) -> std::sync::Arc<SpanLease> {
-        let lease = std::sync::Arc::new(SpanLease::new());
-        if let Ok(mut list) = self.leases.lock() {
-            list.push(lease.clone());
-        }
+    pub fn register(&self) -> Arc<SpanLease> {
+        let lease = Arc::new(SpanLease::new());
+        let mut list = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        // Prune leases whose owning worker already exited so the registry never grows unboundedly.
+        list.retain(|l| Arc::strong_count(l) > 1);
+        list.push(lease.clone());
         lease
     }
 
     /// Split the largest active in-flight range in half so an idle worker can
     /// help finish a slow tail chunk on a fresh connection.
     pub fn steal_largest(&self, min_split: u64) -> Option<Task> {
-        let snapshot: Vec<std::sync::Arc<SpanLease>> =
-            self.leases.lock().ok()?.iter().cloned().collect();
-        let mut candidates: Vec<(u64, std::sync::Arc<SpanLease>)> = snapshot
+        self.steal_largest_with_grace(min_split, STEAL_GRACE_WINDOW)
+    }
+
+    pub(crate) fn steal_largest_with_grace(&self, min_split: u64, grace: Duration) -> Option<Task> {
+        let snapshot: Vec<Arc<SpanLease>> = {
+            let mut list = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+            list.retain(|l| Arc::strong_count(l) > 1);
+            list.clone()
+        };
+        let mut candidates: Vec<(u64, Arc<SpanLease>)> = snapshot
             .into_iter()
-            .map(|l| (l.stealable(), l))
+            .map(|l| (l.stealable_with_grace(grace), l))
             .filter(|(rem, _)| *rem >= min_split * 2)
             .collect();
         candidates.sort_by(|a, b| b.0.cmp(&a.0));
         for (_, lease) in candidates {
-            if let Some(task) = lease.try_steal_half(min_split) {
+            if let Some(task) = lease.try_steal_half_with_grace(min_split, grace) {
                 return Some(task);
             }
         }
         None
     }
 
-    pub fn any_active(&self) -> bool {
-        let Ok(list) = self.leases.lock() else {
-            return false;
+    /// True if any active lease currently has enough uncommitted tail bytes
+    /// (past the grace window) to be worth spawning/keeping another worker for.
+    pub fn has_stealable(&self, min_split: u64) -> bool {
+        let snapshot: Vec<Arc<SpanLease>> = {
+            let mut list = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+            list.retain(|l| Arc::strong_count(l) > 1);
+            list.clone()
         };
+        snapshot
+            .iter()
+            .any(|l| l.stealable_with_grace(STEAL_GRACE_WINDOW) >= min_split * 2)
+    }
+
+    pub fn any_active(&self) -> bool {
+        let list = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         list.iter().any(|l| {
-            l.inner
-                .lock()
-                .map(|g| g.active && g.limit_end > g.committed_end)
-                .unwrap_or(false)
+            let g = l.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.active && g.limit_end > g.committed_end
         })
     }
 }
@@ -624,13 +659,22 @@ mod tests {
         assert_eq!(off, 0);
         assert_eq!(allow, 512 * 1024);
 
-        // Idle Worker B steals half of the remaining unreserved tail.
+        // Brand-new lease is protected during the grace window so healthy
+        // connections aren't prematurely torn down.
+        assert!(
+            pool.steal_largest(MIN_INFLIGHT_SPLIT).is_none(),
+            "fresh lease must not be stolen inside grace window"
+        );
+
+        // Once grace window elapses (tested via 0 grace), idle Worker B steals
+        // half of the remaining unreserved tail without overlapping inflight_end.
         let stolen = pool
-            .steal_largest(MIN_INFLIGHT_SPLIT)
+            .steal_largest_with_grace(MIN_INFLIGHT_SPLIT, Duration::ZERO)
             .expect("should steal");
         assert!(stolen.offset > 512 * 1024, "must never cross inflight_end");
         assert_eq!(stolen.offset % ALIGN, 0);
         assert_eq!(stolen.offset + stolen.length, total);
+        assert_eq!(lease_a.limit_end(), stolen.offset);
 
         // Worker A commits its 512 KiB write and then pauses (`finish()`).
         let (committed, done) = lease_a.commit_write();

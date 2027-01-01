@@ -385,8 +385,10 @@ async fn auto_connections_follow_planned_parts() {
     let size = 8 * 1024 * 1024;
     let (url, srv) = spawn_server(size, BodyMode::Exact, false).await;
     let parts = split_parts(size, 4);
+    let expected_starts: Vec<u64> = parts.iter().map(|&(s, _)| s).collect();
     let cfg = make_cfg(&url, size, 0, parts, replay_headers());
     let path = cfg.save_path.clone();
+    let id = cfg.id;
     let (result, downloaded) = finish(cfg).await;
     assert!(result.is_ok(), "{:?}", result.err());
     assert!(downloaded > 0);
@@ -398,12 +400,14 @@ async fn auto_connections_follow_planned_parts() {
         .filter_map(|h| first_range(&format!("range: {}", h.ranges[0])))
         .map(|(s, _)| s)
         .collect();
-    assert_eq!(
-        starts.len(),
-        4,
-        "auto planned one full-file range: {starts:?}"
-    );
+    for start in expected_starts {
+        assert!(
+            starts.contains(&start),
+            "planned part offset {start} was never requested: {starts:?}"
+        );
+    }
     let _ = std::fs::remove_file(&path);
+    file_io::remove_temp(id);
 }
 
 #[tokio::test]

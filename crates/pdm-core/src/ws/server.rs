@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::TcpListener;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
@@ -19,9 +19,11 @@ use crate::types::{DownloadAck, Event, PendingDownloadRequest};
 /// 4. Raw URL text
 pub fn parse_message(text: &str) -> PendingDownloadRequest {
     if let Ok(mut req) = serde_json::from_str::<PendingDownloadRequest>(text) {
-        // A claim with an empty URL must stay a claim so the socket can reject
-        // it. A keepalive ping also has an empty URL and must not fall through.
+        // Explicit protocol actions (add / claim / ping) must keep their parsed
+        // action even when url is empty so empty-URL `add` / `claim` frames are
+        // rejected instead of falling back to treating raw JSON as a URL.
         if !req.url.is_empty()
+            || req.action.eq_ignore_ascii_case("add")
             || req.action.eq_ignore_ascii_case("claim")
             || req.action.eq_ignore_ascii_case("ping")
         {
@@ -214,13 +216,13 @@ fn route_request(req: &PendingDownloadRequest) -> WsRoute {
         return WsRoute::Ping;
     }
     if req.action.eq_ignore_ascii_case("claim") {
-        return if req.url.is_empty() {
+        return if req.url.trim().is_empty() {
             WsRoute::RejectEmpty
         } else {
             WsRoute::Claim
         };
     }
-    if req.url.is_empty() {
+    if req.url.trim().is_empty() {
         return WsRoute::RejectEmpty;
     }
     if add_should_forward(&req.request_id) {
@@ -234,6 +236,7 @@ pub struct WsServer {
     event_tx: tokio::sync::mpsc::UnboundedSender<Event>,
     request_tx: tokio::sync::mpsc::UnboundedSender<PendingDownloadRequest>,
     stop_flag: Arc<AtomicBool>,
+    bound_addr: Mutex<Option<SocketAddr>>,
 }
 
 impl WsServer {
@@ -245,29 +248,32 @@ impl WsServer {
             event_tx,
             request_tx,
             stop_flag: Arc::new(AtomicBool::new(false)),
+            bound_addr: Mutex::new(None),
         }
     }
 
     pub fn start(&self, addr: &str) -> std::io::Result<()> {
         let listener = TcpListener::bind(addr)?;
-        listener.set_nonblocking(true)?;
+        let local_addr = listener.local_addr()?;
+        *self.bound_addr.lock().unwrap_or_else(|e| e.into_inner()) = Some(local_addr);
+        self.stop_flag.store(false, Ordering::Release);
 
         let stop_flag = Arc::clone(&self.stop_flag);
         let event_tx = self.event_tx.clone();
         let request_tx = self.request_tx.clone();
-        let addr = addr.to_string();
 
         thread::spawn(move || {
-            log::info!("[WS] Server listening on {}", addr);
+            log::info!("[WS] Server listening on {}", local_addr);
 
-            for stream in listener.incoming() {
-                if stop_flag.load(Ordering::Relaxed) {
-                    log::info!("[WS] Server stopping");
-                    break;
-                }
-
-                match stream {
-                    Ok(stream) => {
+            // Blocking accept: zero idle CPU wakeups and sub-millisecond capture
+            // latency. `stop()` sets `stop_flag` and connects once to wake accept().
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if stop_flag.load(Ordering::Acquire) {
+                            log::info!("[WS] Server stopping");
+                            break;
+                        }
                         let _ = stream.set_nonblocking(false);
                         let et = event_tx.clone();
                         let rt = request_tx.clone();
@@ -275,12 +281,13 @@ impl WsServer {
                             Self::handle_connection(stream, et, rt);
                         });
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(100));
-                    }
                     Err(e) => {
+                        if stop_flag.load(Ordering::Acquire) {
+                            log::info!("[WS] Server stopping");
+                            break;
+                        }
                         log::error!("[WS] Listener error: {}", e);
-                        thread::sleep(Duration::from_millis(100));
+                        thread::sleep(Duration::from_millis(50));
                     }
                 }
             }
@@ -290,7 +297,17 @@ impl WsServer {
     }
 
     pub fn stop(&self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let addr = *self.bound_addr.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(addr) = addr {
+            let wake_ip = match addr.ip() {
+                IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                other => other,
+            };
+            let wake_addr = SocketAddr::new(wake_ip, addr.port());
+            let _ = TcpStream::connect_timeout(&wake_addr, Duration::from_millis(200));
+        }
     }
 
     fn handle_connection(
@@ -512,6 +529,48 @@ mod tests {
         assert_eq!(req.action, "claim");
         assert!(req.url.is_empty());
         assert_eq!(route_request(&req), WsRoute::RejectEmpty);
+    }
+
+    #[test]
+    fn empty_add_is_rejected_not_treated_as_raw_url() {
+        let req = parse_message(r#"{"action":"add","request_id":"e2","url":""}"#);
+        assert_eq!(req.action, "add");
+        assert!(req.url.is_empty());
+        assert_eq!(route_request(&req), WsRoute::RejectEmpty);
+    }
+
+    #[test]
+    fn ws_server_blocking_accept_and_clean_stop() {
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = WsServer::new(event_tx, req_tx);
+        server.start("127.0.0.1:0").unwrap();
+        let addr = server
+            .bound_addr
+            .lock()
+            .unwrap()
+            .expect("bound_addr must be set");
+
+        let started = Instant::now();
+        let (mut socket, _) = tungstenite::connect(format!("ws://{addr}")).unwrap();
+        let hello = socket.read().unwrap();
+        assert!(hello.into_text().unwrap().contains("\"type\":\"hello\""));
+        socket
+            .send(Message::Text(
+                r#"{"action":"add","url":"https://example.com/fast.bin"}"#.into(),
+            ))
+            .unwrap();
+        let ack = socket.read().unwrap().into_text().unwrap();
+        assert!(ack.contains("\"accepted\":true"), "{ack}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "blocking accept should be immediate"
+        );
+        let got = req_rx.try_recv().unwrap();
+        assert_eq!(got.url, "https://example.com/fast.bin");
+
+        let _ = socket.close(None);
+        server.stop();
     }
 
     #[test]

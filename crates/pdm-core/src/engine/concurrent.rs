@@ -2,7 +2,7 @@ use crate::engine::adaptive::{self, AdaptiveConfig, AdaptiveController};
 use crate::engine::chunk::{self, ChunkQueue};
 use crate::engine::file_io::{create_output_file, finalize_file};
 use crate::engine::part_progress::{remaining_tasks_from_parts, PartProgressTracker, PartRange};
-use crate::engine::transfer::{Attempt, Transfer, Want};
+use crate::engine::transfer::{Attempt, Transfer, TransferBuffers, Want};
 use crate::network::limiter::MultiLimiter;
 use crate::network::pool::NetworkPool;
 use crate::network::protocol::PerfStats;
@@ -10,7 +10,7 @@ use crate::types::{EngineConfig, Event, EventKind, PdmError, PdmResult, Phase, T
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 pub struct ConcurrentDownloader {
     pool: Arc<NetworkPool>,
@@ -153,28 +153,37 @@ impl ConcurrentDownloader {
 
         // `cancel` means exactly one thing: user pause. Internal aborts (retry
         // exhaustion, range loss) use `stop` + `abort_reason` instead, so the
-        // outcome ladder below can tell the three apart. Workers only watch
-        // `stop`; a small forwarder mirrors the external pause flag into it.
+        // outcome ladder below can tell the three apart. Workers watch `stop`
+        // + `stop_notify` for immediate (<1ms) wakeup on abort or completion.
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
         let abort_reason: Arc<std::sync::Mutex<Option<PdmError>>> =
             Arc::new(std::sync::Mutex::new(None));
         let forwarder_handle = {
             let cancel = cancel.clone();
             let stop = stop.clone();
+            let stop_notify = stop_notify.clone();
             tokio::spawn(async move {
                 while !stop.load(Ordering::Relaxed) {
                     if cancel.load(Ordering::Relaxed) {
-                        stop.store(true, Ordering::Relaxed);
+                        stop.store(true, Ordering::Release);
+                        stop_notify.notify_waiters();
                         break;
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    tokio::select! {
+                        biased;
+                        _ = stop_notify.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
                 }
             })
         };
 
         // Spawn periodic progress reporter
         let reporter_stop = Arc::new(AtomicBool::new(false));
+        let reporter_notify = Arc::new(Notify::new());
         let progress_cancel = reporter_stop.clone();
+        let progress_notify = reporter_notify.clone();
         let progress_tx = self.event_tx.clone();
         let progress_bytes = bytes_written.clone();
         let progress_parts = parts_tracker.clone();
@@ -205,17 +214,18 @@ impl ConcurrentDownloader {
                         download_id,
                     });
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                tokio::select! {
+                    biased;
+                    _ = progress_notify.notified() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
             }
         });
 
-        let transfer = Arc::new(Transfer::new(
-            client,
-            cfg,
-            limiter,
-            stop.clone(),
-            perf.clone(),
-        ));
+        let transfer = Arc::new(
+            Transfer::new(client, cfg, limiter, stop.clone(), perf.clone())
+                .with_stop_notify(stop_notify.clone()),
+        );
         let leases = Arc::new(chunk::LeasePool::new());
         let next_worker_idx = Arc::new(AtomicU32::new(0));
         let desired = cfg
@@ -233,6 +243,7 @@ impl ConcurrentDownloader {
             next_worker_idx: next_worker_idx.clone(),
             file: file.clone(),
             transfer: transfer.clone(),
+            stop_notify: stop_notify.clone(),
             abort_reason: abort_reason.clone(),
             url: cfg.url.clone(),
             bytes_written: bytes_written.clone(),
@@ -250,15 +261,20 @@ impl ConcurrentDownloader {
         }
 
         // Scale-up watcher: extra workers join the same queue and the same loop.
-        // JoinHandles are retained so finalize cannot race a writer that is
-        // still appending to the temp file.
+        // Gated on actual available work (non-empty queue or stealable tail) so
+        // an unstealable slow tail never spawns unbounded zombie workers.
         let extra_handles: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let accept_scale = Arc::new(AtomicBool::new(true));
+        let scale_notify = Arc::new(Notify::new());
         let scale_handle = {
             let stop = stop.clone();
+            let stop_notify = stop_notify.clone();
+            let scale_notify = scale_notify.clone();
             let desired = desired.clone();
             let live_workers = live_workers.clone();
+            let queue = queue.clone();
+            let leases = leases.clone();
             let prototype = make_worker();
             let extra_handles = extra_handles.clone();
             let accept_scale = accept_scale.clone();
@@ -269,13 +285,20 @@ impl ConcurrentDownloader {
                         .min(chunk::MAX_CONNECTIONS)
                         .max(1);
                     let have = live_workers.load(Ordering::Relaxed);
-                    if want > have {
+                    let has_work =
+                        !queue.is_empty() || leases.has_stealable(chunk::MIN_INFLIGHT_SPLIT);
+                    if want > have && has_work {
                         let handle = spawn_chunk_worker(prototype.clone());
-                        if let Ok(mut guard) = extra_handles.lock() {
-                            guard.push(handle);
-                        }
+                        let mut guard = extra_handles.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.retain(|h| !h.is_finished());
+                        guard.push(handle);
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    tokio::select! {
+                        biased;
+                        _ = scale_notify.notified() => break,
+                        _ = stop_notify.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                    }
                 }
             })
         };
@@ -291,6 +314,7 @@ impl ConcurrentDownloader {
         let adaptive_ceiling = adaptive::ceiling_for(cfg.total_size);
         let controller_handle = {
             let stop = stop.clone();
+            let stop_notify = stop_notify.clone();
             let desired = desired.clone();
             let auto_flag = auto_flag.clone();
             let perf = perf.clone();
@@ -306,7 +330,11 @@ impl ConcurrentDownloader {
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    tokio::select! {
+                        biased;
+                        _ = stop_notify.notified() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    }
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
@@ -343,7 +371,8 @@ impl ConcurrentDownloader {
         for h in handles {
             let _ = h.await;
         }
-        accept_scale.store(false, Ordering::Relaxed);
+        accept_scale.store(false, Ordering::Release);
+        scale_notify.notify_waiters();
         let _ = scale_handle.await;
         let extras = extra_handles
             .lock()
@@ -354,10 +383,12 @@ impl ConcurrentDownloader {
         }
         log::info!("[ProxyDM] concurrent id={} all workers done", cfg.id);
 
-        stop.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Release);
+        stop_notify.notify_waiters();
         let _ = controller_handle.await;
         let _ = forwarder_handle.await;
-        reporter_stop.store(true, Ordering::Relaxed);
+        reporter_stop.store(true, Ordering::Release);
+        reporter_notify.notify_waiters();
         let _ = reporter_handle.await;
 
         // Final progress snapshot so the Progress Map reaches 100% without waiting for poll.
@@ -437,6 +468,7 @@ struct ChunkWorker {
     file: Arc<std::fs::File>,
     /// Its stop flag is this engine's: a user pause or an internal abort.
     transfer: Arc<Transfer>,
+    stop_notify: Arc<Notify>,
     abort_reason: Arc<std::sync::Mutex<Option<PdmError>>>,
     url: String,
     bytes_written: Arc<AtomicU64>,
@@ -500,8 +532,9 @@ fn spawn_chunk_worker(env: ChunkWorker) -> tokio::task::JoinHandle<()> {
         let perf = &transfer.perf;
         let mut budget = transfer.retry_budget();
         let mut budget_key: Option<(u64, u64)> = None;
+        let mut buffers = TransferBuffers::new();
         let stop_worker = |live: &AtomicU32| {
-            live.fetch_sub(1, Ordering::Relaxed);
+            live.fetch_sub(1, Ordering::AcqRel);
         };
         let abort = |task: Option<Task>, reason: PdmError| {
             if let Some(t) = task {
@@ -512,7 +545,8 @@ fn spawn_chunk_worker(env: ChunkWorker) -> tokio::task::JoinHandle<()> {
                     *guard = Some(reason);
                 }
             }
-            stop.store(true, Ordering::Relaxed);
+            stop.store(true, Ordering::Release);
+            env.stop_notify.notify_waiters();
         };
         let on_write = |offset: u64, len: u64| {
             if env.bytes_written.fetch_add(len, Ordering::Relaxed) == 0 {
@@ -525,9 +559,16 @@ fn spawn_chunk_worker(env: ChunkWorker) -> tokio::task::JoinHandle<()> {
                 stop_worker(&env.live_workers);
                 return;
             }
-            if env.live_workers.load(Ordering::Relaxed) > env.desired.load(Ordering::Relaxed).max(1)
+            // Atomic CAS scale-down: prevents concurrent workers from all seeing
+            // `live_workers > desired` simultaneously and dropping live_workers to 0.
+            let want = env.desired.load(Ordering::Relaxed).max(1);
+            if env
+                .live_workers
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    (cur > want).then_some(cur - 1)
+                })
+                .is_ok()
             {
-                stop_worker(&env.live_workers);
                 return;
             }
             let task = match env.queue.pop_or_steal() {
@@ -545,7 +586,14 @@ fn spawn_chunk_worker(env: ChunkWorker) -> tokio::task::JoinHandle<()> {
                             t
                         }
                         None => {
-                            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                            tokio::select! {
+                                biased;
+                                _ = env.stop_notify.notified() => {
+                                    stop_worker(&env.live_workers);
+                                    return;
+                                }
+                                _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+                            }
                             if let Some(stolen) =
                                 env.leases.steal_largest(chunk::MIN_INFLIGHT_SPLIT)
                             {
@@ -588,12 +636,13 @@ fn spawn_chunk_worker(env: ChunkWorker) -> tokio::task::JoinHandle<()> {
             env.phase.working.fetch_add(1, Ordering::Relaxed);
             publish_phase(&env.phase, &env.event_tx, env.download_id);
             let result = transfer
-                .attempt_leased(
+                .attempt_leased_buffered(
                     &env.url,
                     &env.file,
                     &Want::Range(task.clone()),
                     env.expected_total,
                     active_lease,
+                    &mut buffers,
                     &on_write,
                 )
                 .await;

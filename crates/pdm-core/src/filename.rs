@@ -160,7 +160,7 @@ pub fn from_url(url: &str) -> Option<String> {
                     return Some(cd_name);
                 }
             }
-            let lower = val.to_lowercase();
+            let lower = val.to_ascii_lowercase();
             if let Some(pos) = lower.find("filename=") {
                 let after = &val[pos + 9..];
                 let trimmed = strip_rfc5987_prefix(
@@ -383,5 +383,13 @@ mod tests {
     fn test_sanitize_keeps_normal_names() {
         assert_eq!(sanitize("报告 2026.pdf"), "报告 2026.pdf");
         assert_eq!(sanitize("app-1.2.3.dmg"), "app-1.2.3.dmg");
+    }
+
+    #[test]
+    fn test_from_url_unicode_expanding_lowercase_does_not_panic() {
+        // U+0130 ('İ') expands from 2 UTF-8 bytes to 3 bytes under Unicode to_lowercase().
+        // Using to_ascii_lowercase() preserves byte offsets so slicing val never panics.
+        let url = "https://example.com/dl?meta=%C4%B0prefix;filename=safe.zip";
+        assert_eq!(from_url(url).as_deref(), Some("safe.zip"));
     }
 }

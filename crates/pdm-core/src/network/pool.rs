@@ -2,7 +2,7 @@ use crate::types::{PdmError, PdmResult};
 use reqwest::Proxy;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::RwLock;
 use std::time::Duration;
 
 /// Idle sockets are recycled after this long so a host that is no longer
@@ -18,6 +18,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// 64 KiB default caps a 100ms link at ~640 KB/s across all streams combined).
 const H2_INITIAL_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 const H2_INITIAL_CONN_WINDOW: u32 = 32 * 1024 * 1024;
+const H2_MAX_FRAME_SIZE: u32 = 65_536;
 /// Progressive subflow cap: workers 0..3 share Lane 0 (browser-identical single
 /// H2 connection, reusing the warm probe socket); higher worker indices open at
 /// most 3 extra H2 lanes so per-connection shaping is bypassed without triggering
@@ -29,7 +30,7 @@ const WORKERS_PER_LANE: usize = 4;
 /// probe, every download worker and every retry of that path. Cloning a client
 /// is cheap and shares the same hyper connection pool.
 pub struct NetworkPool {
-    clients: Mutex<HashMap<String, reqwest::Client>>,
+    clients: RwLock<HashMap<String, reqwest::Client>>,
     danger_accept_invalid_certs: AtomicBool,
     client_creations: AtomicUsize,
 }
@@ -37,7 +38,7 @@ pub struct NetworkPool {
 impl NetworkPool {
     pub fn new(danger_accept_invalid_certs: bool) -> Self {
         Self {
-            clients: Mutex::new(HashMap::new()),
+            clients: RwLock::new(HashMap::new()),
             danger_accept_invalid_certs: AtomicBool::new(danger_accept_invalid_certs),
             client_creations: AtomicUsize::new(0),
         }
@@ -78,16 +79,19 @@ impl NetworkPool {
         } else {
             format!("{base}#lane{lane}")
         };
-        let mut map = self
-            .clients
-            .lock()
-            .map_err(|e| PdmError::Other(e.to_string()))?;
-        if let Some(client) = map.get(&key) {
-            return Ok(client.clone());
+        // Fast path: concurrent read lock without blocking cache hits.
+        {
+            let map = self.clients.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(client) = map.get(&key) {
+                return Ok(client.clone());
+            }
         }
+
+        // Build the TLS/HTTP client OUTSIDE the lock so cache hits and other
+        // lookups never stall on root-cert / TLS initialization.
         log::info!(
             "[ProxyDM] pool creating new client for proxy={} lane={}",
-            crate::headers::redact_log(base),
+            crate::headers::redact_log_cow(base),
             lane
         );
         // Disable automatic environment proxy detection so "Direct" genuinely
@@ -101,6 +105,7 @@ impl NetworkPool {
             .http2_adaptive_window(true)
             .http2_initial_stream_window_size(Some(H2_INITIAL_STREAM_WINDOW))
             .http2_initial_connection_window_size(Some(H2_INITIAL_CONN_WINDOW))
+            .http2_max_frame_size(Some(H2_MAX_FRAME_SIZE))
             .connect_timeout(CONNECT_TIMEOUT)
             .https_only(false)
             .danger_accept_invalid_certs(self.danger_accept_invalid_certs.load(Ordering::Relaxed));
@@ -110,16 +115,23 @@ impl NetworkPool {
                 .map_err(|e| PdmError::ClientBuild(format!("Invalid proxy URL: {}", e)))?;
             log::info!(
                 "[ProxyDM] pool applying proxy: {}",
-                crate::headers::redact_log(proxy_str)
+                crate::headers::redact_log_cow(proxy_str)
             );
             builder = builder.proxy(proxy);
         }
 
-        let client = builder
+        let built = builder
             .build()
             .map_err(|e| PdmError::ClientBuild(e.to_string()))?;
-        map.insert(key, client.clone());
-        self.client_creations.fetch_add(1, Ordering::Relaxed);
+
+        let mut map = self.clients.write().unwrap_or_else(|e| e.into_inner());
+        let client = map
+            .entry(key)
+            .or_insert_with(|| {
+                self.client_creations.fetch_add(1, Ordering::Relaxed);
+                built
+            })
+            .clone();
         Ok(client)
     }
 
@@ -131,13 +143,13 @@ impl NetworkPool {
 
     /// Number of cached clients (one per distinct network path).
     pub fn cached_client_count(&self) -> usize {
-        self.clients.lock().map(|m| m.len()).unwrap_or(0)
+        self.clients.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Clear cached clients so next get_client() rebuilds with current settings
     /// (only settings that change how a Client is constructed, e.g. TLS).
     pub fn clear(&self) {
-        let mut map = self.clients.lock().unwrap();
+        let mut map = self.clients.write().unwrap_or_else(|e| e.into_inner());
         let count = map.len();
         map.clear();
         log::info!("[ProxyDM] pool cleared {} cached client(s)", count);
