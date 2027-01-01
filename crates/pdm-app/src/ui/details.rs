@@ -63,7 +63,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         return;
     };
 
-    let Some(item) = app.downloads.iter().find(|d| d.id == download_id).cloned() else {
+    let Some(item_idx) = app.download_index(download_id) else {
         ui.container(
             Style::column()
                 .w_fill()
@@ -78,18 +78,20 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         return;
     };
 
-    if !item.file_name.is_empty() {
-        ui.set_title(&item.file_name);
+    // Borrow the DownloadItem directly from `app.downloads` (zero deep-clone per frame).
+    let item_ref = &app.downloads[item_idx];
+    if !item_ref.file_name.is_empty() {
+        ui.set_title(&item_ref.file_name);
     }
 
-    if is_active_status(&item.status) {
+    if is_active_status(&item_ref.status) {
         ui.request_repaint_after(Duration::from_secs(1));
     }
 
     // Ensure headers are seeded once per download ID & adjust window height on tab switch
     let (mut tab, url_copied, busy, control_busy, control_error) = {
         let d = app.details.as_mut().unwrap();
-        d.ensure_headers_seeded(&item);
+        d.ensure_headers_seeded(item_ref);
         let target_h = match d.tab {
             DetailsTab::Overview => DETAILS_HEIGHT_OVERVIEW,
             DetailsTab::Advanced => DETAILS_HEIGHT_ADVANCED,
@@ -114,13 +116,15 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     };
     let prev_tab = tab;
 
-    let speed_info = app.speed_tracker.speed(item.id);
+    let item = &app.downloads[item_idx];
+    let item_id = item.id;
+    let speed_info = app.speed_tracker.speed(item_id);
     let active = is_active_status(&item.status);
     let failed = is_failed(&item.status);
     let completed = matches!(item.status, DownloadStatus::Completed);
     let paused = matches!(item.status, DownloadStatus::Paused);
     let adjustable = !failed && !completed;
-    let caps = runtime_control_capabilities(&item);
+    let caps = runtime_control_capabilities(item);
     let segments_mode = is_segment_item(&item.content_type, &item.file_name);
     let progress = overall_percent(item.downloaded, item.total_size, &item.status);
 
@@ -150,7 +154,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         None
     };
 
-    let live_count = live_connection_count(&item);
+    let live_count = live_connection_count(item);
     let conn_label = if item.connections == 0 {
         s.properties
             .auto_live
@@ -186,7 +190,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     let remain_text = if active {
         speed_info
             .as_ref()
-            .map(|sp| compute_eta(&item, sp.bps))
+            .map(|sp| compute_eta(item, sp.bps))
             .unwrap_or_else(|| "—".to_string())
     } else {
         "—".to_string()
@@ -244,7 +248,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         .map(|bps| (bps, format_rate_limit(bps, s.rate_limit.unlimited)))
         .collect();
 
-    let bitmap = app.icon_cache.get(item.id).cloned();
+    let bitmap = app.icon_cache.get(item_id);
 
     let mut copy_url_clicked = false;
     let mut save_headers_clicked = false;
@@ -345,7 +349,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                     .button(s.headers.save_and_retry)
                                     .primary()
                                     .small()
-                                    .disabled(busy)
+                                    .disabled(busy || !(paused || failed))
                                     .clicked()
                                 {
                                     save_headers_clicked = true;
@@ -439,7 +443,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                     });
                                 });
 
-                            if let Some(bmp) = &bitmap {
+                            if let Some(bmp) = bitmap {
                                 ui.image(bmp).size(44, 44);
                             } else {
                                 ui.icon(IconName::File).size(38).text_color(theme::MUTED_FG);
@@ -602,6 +606,18 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         });
     });
 
+    // Release immutable borrow on `app.downloads` before dispatching mutable actions
+    let item_url_for_action = if copy_url_clicked || save_headers_clicked {
+        Some(app.downloads[item_idx].url.clone())
+    } else {
+        None
+    };
+    let item_save_path_for_action = if open_file_clicked || open_folder_clicked {
+        Some(app.downloads[item_idx].save_path.clone())
+    } else {
+        None
+    };
+
     // Apply interactions
     if tab != prev_tab {
         if let Some(d) = &mut app.details {
@@ -609,53 +625,63 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         }
     }
     if copy_url_clicked {
-        ui.copy_text(&item.url);
+        if let Some(ref url) = item_url_for_action {
+            ui.copy_text(url);
+        }
         if let Some(d) = &mut app.details {
             d.url_copied_until = Some(Instant::now() + Duration::from_millis(1500));
         }
     }
     if save_headers_clicked {
-        if let Some(d) = &app.details {
+        if let (Some(d), Some(url)) = (&app.details, item_url_for_action) {
             let headers = rows_to_headers(&d.header_rows);
-            app.spawn_refresh_and_resume(item.id, item.url.clone(), headers);
+            app.spawn_refresh_and_resume(item_id, url, headers);
         }
     }
     if let Some(p) = new_proxy {
-        app.spawn_details_control(item.id, DetailsControlKind::Proxy(p));
+        app.spawn_details_control(item_id, DetailsControlKind::Proxy(p));
     }
     if let Some(c) = new_conns {
-        app.spawn_details_control(item.id, DetailsControlKind::Connections(c));
+        app.spawn_details_control(item_id, DetailsControlKind::Connections(c));
     }
     if let Some(r) = new_rate {
-        app.spawn_details_control(item.id, DetailsControlKind::RateLimit(r));
+        app.spawn_details_control(item_id, DetailsControlKind::RateLimit(r));
     }
-    if open_file_clicked && desktop::open_file(&item.save_path).is_ok() {
-        app.close_details_window();
+    if open_file_clicked {
+        if let Some(ref path) = item_save_path_for_action {
+            if desktop::open_file(path).is_ok() {
+                app.close_details_window();
+            }
+        }
     }
-    if open_folder_clicked && desktop::reveal_in_folder(&item.save_path).is_ok() {
-        app.close_details_window();
+    if open_folder_clicked {
+        if let Some(ref path) = item_save_path_for_action {
+            if desktop::reveal_in_folder(path).is_ok() {
+                app.close_details_window();
+            }
+        }
     }
     if retry_clicked {
         if let Some(d) = &mut app.details {
             d.busy = true;
             d.control_error = None;
         }
-        app.spawn_redownload(item.id, true);
+        app.spawn_redownload(item_id, true);
     }
     if close_clicked {
         app.close_details_window();
     }
     if pause_clicked {
-        app.spawn_pause(item.id);
+        app.spawn_pause(item_id);
     }
     if resume_clicked {
-        app.spawn_resume(item.id);
+        app.spawn_resume(item_id);
     }
     if cancel_clicked {
         if let Some(d) = &mut app.details {
             d.busy = true;
         }
-        app.spawn_delete(vec![item.id], false, true);
+        app.spawn_delete(vec![item_id], false, true);
     }
 }
 
@@ -718,29 +744,6 @@ fn meta_field_w(
 
 fn render_connection_segments_bar(ui: &mut Ui<'_>, slices: &[ConnectionSegment]) {
     let slices_owned = slices.to_vec();
-    let tip = if slices_owned.is_empty() {
-        String::new()
-    } else {
-        slices_owned
-            .iter()
-            .take(8)
-            .map(|sl| {
-                if sl.end > sl.start {
-                    format!(
-                        "#{} ({} – {}): {}%",
-                        sl.index,
-                        format_bytes(sl.start),
-                        format_bytes(sl.end),
-                        sl.percent
-                    )
-                } else {
-                    format!("#{}: {}%", sl.index, sl.percent)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-
     let resp = ui.canvas(Sizing::FILL, 8).paint(move |p| {
         let (w, h) = p.size();
         if slices_owned.is_empty() || w <= 0.0 {
@@ -773,7 +776,25 @@ fn render_connection_segments_bar(ui: &mut Ui<'_>, slices: &[ConnectionSegment])
         }
     });
 
-    if !tip.is_empty() {
+    if resp.hovered() && !slices.is_empty() {
+        let tip = slices
+            .iter()
+            .take(8)
+            .map(|sl| {
+                if sl.end > sl.start {
+                    format!(
+                        "#{} ({} – {}): {}%",
+                        sl.index,
+                        format_bytes(sl.start),
+                        format_bytes(sl.end),
+                        sl.percent
+                    )
+                } else {
+                    format!("#{}: {}%", sl.index, sl.percent)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         ui.tooltip(&resp, &tip);
     }
 }

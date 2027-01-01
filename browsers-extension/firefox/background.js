@@ -46,6 +46,8 @@ const pendingRequests = new Map();
 const openWaiters = new Set();
 
 const startedAt = Date.now();
+let browserStartedAt = startedAt;
+let sessionStartLoaded = false;
 const STARTUP_GRACE_MS = 10000;
 const NOT_RUNNING_NOTIFICATION_COOLDOWN_MS = 15000;
 
@@ -54,6 +56,7 @@ const SETTINGS_KEY = "proxydm_settings";
 const BYPASS_NEXT_KEY = "proxydm_bypass_next";
 const SESSION_MEDIA_KEY = "proxydm_session_media";
 const SESSION_TITLES_KEY = "proxydm_session_titles";
+const SESSION_BROWSER_START_KEY = "proxydm_browser_started_at";
 // Media sniffing and the on-page panel are their own switches, deliberately
 // separate from proxydm_enabled (which gates interception): a user may want
 // downloads intercepted without a panel on every page, or the reverse.
@@ -505,19 +508,23 @@ chrome.downloads.onCreated.addListener((item) => {
     return;
   }
 
-  // MV3 Service Worker wake-up path: if the only reason we declined was `offline`
-  // while `ws` has not yet finished reconnecting after SW suspension, pause the
-  // browser download briefly, attempt a fast localhost handshake, and either
-  // take over or seamlessly resume the browser download.
-  if (
-    decision.reason === "offline" &&
+  // MV3 Service Worker wake-up path: if we declined because the SW woke cold
+  // (either `ws` hasn't reconnected yet or `browserStartedAt` hasn't loaded from
+  // `chrome.storage.session`), pause briefly, await `runtimeReady`, re-check
+  // `restored` against the true browser session start time, and take over or resume.
+  const mayNeedColdWakeCheck =
+    (decision.reason === "offline" ||
+      (decision.reason === "restored" &&
+        !sessionStartLoaded &&
+        (!item.state || item.state === "in_progress"))) &&
     runtimeEnabled &&
-    interceptDecision({ ...baseInput, connected: true }).take
-  ) {
+    interceptDecision({ ...baseInput, connected: true, restored: false }).take;
+
+  if (mayNeedColdWakeCheck) {
     void (async () => {
       await pauseBrowserDownload(item.id);
       await runtimeReady;
-      if (!runtimeEnabled) {
+      if (!runtimeEnabled || isRestoredDownloadEvent(item)) {
         resumeBrowserDownload(item.id);
         return;
       }
@@ -1318,8 +1325,15 @@ async function loadRuntime() {
       BYPASS_NEXT_KEY,
       SESSION_MEDIA_KEY,
       SESSION_TITLES_KEY,
+      SESSION_BROWSER_START_KEY,
     ]);
     bypassNext = !!(stored && stored[BYPASS_NEXT_KEY]);
+    const savedStart = stored?.[SESSION_BROWSER_START_KEY];
+    if (Number.isFinite(savedStart) && savedStart > 0) {
+      browserStartedAt = savedStart;
+    } else {
+      chrome.storage.session?.set?.({ [SESSION_BROWSER_START_KEY]: browserStartedAt });
+    }
     const savedTitles = stored?.[SESSION_TITLES_KEY];
     if (savedTitles && typeof savedTitles === "object") {
       for (const [k, v] of Object.entries(savedTitles)) {
@@ -1340,6 +1354,8 @@ async function loadRuntime() {
     }
   } catch {
     /* session storage is optional */
+  } finally {
+    sessionStartLoaded = true;
   }
   updateIcon(runtimeEnabled);
   if (runtimeEnabled) {
@@ -1363,6 +1379,9 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  browserStartedAt = Date.now();
+  sessionStartLoaded = true;
+  chrome.storage.session?.set?.({ [SESSION_BROWSER_START_KEY]: browserStartedAt });
   void loadRuntime();
 });
 
@@ -1392,8 +1411,9 @@ function getDownloadUrl(item) {
 }
 
 function isRestoredDownloadEvent(item) {
+  if (item.state && item.state !== "in_progress") return true;
   const startTime = Date.parse(item.startTime || "");
-  return Number.isFinite(startTime) && startTime + STARTUP_GRACE_MS < startedAt;
+  return Number.isFinite(startTime) && startTime + STARTUP_GRACE_MS < browserStartedAt;
 }
 
 function extractUrl(text) {

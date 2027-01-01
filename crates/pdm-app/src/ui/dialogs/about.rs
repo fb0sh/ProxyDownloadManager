@@ -1,4 +1,4 @@
-use crate::app::{AboutDialogState, PdmApp, VERSION};
+use crate::app::{AboutDialogState, AppUpdateState, PdmApp, VERSION};
 use crate::desktop;
 use crate::model::format::format_bytes;
 use crate::ui::theme;
@@ -7,18 +7,27 @@ use cpui::{IconName, Style, Ui};
 pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> bool {
     let s = app.s();
     let mut trigger_check = false;
-    let mut install_req: Option<(String, String)> = None;
-    let mut download_url: Option<String> = None;
+    let mut start_download = false;
+    let mut do_restart = false;
+    let mut manual_download_url: Option<String> = None;
 
     let mut proxy_names: Vec<String> = app.settings.proxies.keys().cloned().collect();
     proxy_names.sort();
+    let default_proxy = app.settings.default_proxy.as_str();
     let mut proxy_options: Vec<(String, String)> = Vec::with_capacity(proxy_names.len() + 1);
     proxy_options.push((String::new(), s.about.no_proxy.to_string()));
     for name in &proxy_names {
-        proxy_options.push((name.clone(), name.clone()));
+        let label = if !default_proxy.is_empty() && name == default_proxy {
+            s.about.update_proxy_default.replace("{name}", name)
+        } else {
+            name.clone()
+        };
+        proxy_options.push((name.clone(), label));
     }
 
-    let busy = st.checking || st.installing;
+    let checking = matches!(app.app_update, AppUpdateState::Checking { .. });
+    let downloading = matches!(app.app_update, AppUpdateState::Downloading { .. });
+    let busy = checking || downloading;
 
     ui.container(Style::column().w_fill().gap(10))
         .children(|ui| {
@@ -40,7 +49,7 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
                         .small()
                         .disabled(busy)
                         .w_fill();
-                    let btn_label = if st.checking {
+                    let btn_label = if checking {
                         s.about.checking
                     } else {
                         s.about.check_update
@@ -57,8 +66,8 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
                     }
                 });
 
-            if let Some(info) = &st.update_info {
-                if !info.has_update {
+            match &app.app_update {
+                AppUpdateState::UpToDate => {
                     ui.container(
                         Style::row()
                             .w_fill()
@@ -70,15 +79,21 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
                     .children(|ui| {
                         ui.text(s.about.up_to_date).text_color(theme::SUCCESS);
                     });
-                } else {
+                }
+                AppUpdateState::Available { info, .. }
+                | AppUpdateState::Downloading { info, .. }
+                | AppUpdateState::Ready { info, .. }
+                | AppUpdateState::Failed {
+                    info: Some(info), ..
+                } => {
                     ui.container(
                         Style::column()
                             .w_fill()
                             .gap(8)
                             .p(10)
                             .rounded(6)
-                            .bg(theme::WARNING_BG)
-                            .border(1, theme::WARNING.alpha(0.4)),
+                            .bg(theme::GROUP_BG)
+                            .border(1, theme::BORDER),
                     )
                     .children(|ui| {
                         ui.text(format!(
@@ -87,56 +102,51 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
                         ))
                         .font_semibold();
 
-                        if let Some(rec) = info.assets.iter().find(|a| a.recommended) {
-                            let primary_lbl = if st.installing {
-                                s.about.updating.to_string()
-                            } else {
-                                format!("{} ({})", s.about.update_and_restart, rec.name)
-                            };
-                            ui.container(Style::row().w_fill().items_center().gap(6))
-                                .children(|ui| {
-                                    if ui
-                                        .button(primary_lbl)
-                                        .primary()
-                                        .small()
-                                        .disabled(busy)
-                                        .clicked()
-                                    {
-                                        install_req = Some((rec.url.clone(), rec.name.clone()));
-                                    }
-                                    if ui
-                                        .button(s.about.download_update)
-                                        .outline()
-                                        .small()
-                                        .disabled(busy)
-                                        .clicked()
-                                    {
-                                        download_url = Some(rec.url.clone());
-                                    }
-                                });
-                        }
-
-                        if st.installing {
-                            if let Some((done, total)) = st.install_progress {
-                                let frac = if total > 0 {
-                                    (done as f64 / total as f64).clamp(0.0, 1.0)
+                        match &app.app_update {
+                            AppUpdateState::Ready { .. } => {
+                                if ui
+                                    .button(s.about.status_restart)
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::Refresh)
+                                    .clicked()
+                                {
+                                    do_restart = true;
+                                }
+                            }
+                            AppUpdateState::Downloading {
+                                proxy_name,
+                                downloaded,
+                                total,
+                                percent,
+                                ..
+                            } => {
+                                let via = if proxy_name.is_empty() {
+                                    s.new_download.direct
                                 } else {
-                                    0.0
+                                    proxy_name.as_str()
                                 };
                                 ui.container(Style::column().w_fill().gap(4))
                                     .children(|ui| {
-                                        if total > 0 {
-                                            ui.progress(frac).w_fill();
+                                        if *total > 0 {
+                                            ui.progress(*percent as f64 / 100.0).w_fill();
                                         }
-                                        let msg = if total > 0 {
+                                        let msg = if *total > 0 {
                                             format!(
-                                                "{} {} / {}",
+                                                "{} {}%  ·  {} / {}  ·  {}",
                                                 s.about.updating,
-                                                format_bytes(done),
-                                                format_bytes(total)
+                                                percent,
+                                                format_bytes(*downloaded),
+                                                format_bytes(*total),
+                                                via
                                             )
                                         } else {
-                                            format!("{} {}", s.about.updating, format_bytes(done))
+                                            format!(
+                                                "{} {}  ·  {}",
+                                                s.about.updating,
+                                                format_bytes(*downloaded),
+                                                via
+                                            )
                                         };
                                         ui.text(msg)
                                             .text_size(11.5)
@@ -144,6 +154,40 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
                                             .text_color(theme::MUTED_FG);
                                     });
                             }
+                            _ => {
+                                if let Some(rec) = info.assets.iter().find(|a| a.recommended) {
+                                    ui.container(Style::row().w_fill().items_center().gap(6))
+                                        .children(|ui| {
+                                            if ui
+                                                .button(format!(
+                                                    "{} ({})",
+                                                    s.about.update_and_restart, rec.name
+                                                ))
+                                                .primary()
+                                                .small()
+                                                .disabled(busy)
+                                                .clicked()
+                                            {
+                                                start_download = true;
+                                            }
+                                            if ui
+                                                .button(s.about.download_update)
+                                                .outline()
+                                                .small()
+                                                .disabled(busy)
+                                                .clicked()
+                                            {
+                                                manual_download_url = Some(rec.url.clone());
+                                            }
+                                        });
+                                }
+                            }
+                        }
+
+                        if let AppUpdateState::Failed { error, .. } = &app.app_update {
+                            ui.text(format!("{}: {error}", s.about.update_failed))
+                                .text_size(11.5)
+                                .text_color(theme::DANGER);
                         }
 
                         for asset in info.assets.iter().filter(|a| !a.recommended) {
@@ -154,7 +198,7 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
                                 .disabled(busy)
                                 .clicked()
                             {
-                                download_url = Some(asset.url.clone());
+                                manual_download_url = Some(asset.url.clone());
                             }
                         }
                         if !info.release_notes.is_empty() {
@@ -174,29 +218,31 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
                         }
                     });
                 }
-            }
-
-            if let Some(err) = &st.error {
-                ui.text(format!("{}: {err}", s.about.update_check_failed))
-                    .text_size(12)
-                    .text_color(theme::DANGER);
+                AppUpdateState::Failed {
+                    info: None, error, ..
+                } => {
+                    ui.text(format!("{}: {error}", s.about.update_check_failed))
+                        .text_size(12)
+                        .text_color(theme::DANGER);
+                }
+                AppUpdateState::Idle | AppUpdateState::Checking { .. } => {}
             }
         });
 
     if trigger_check {
-        st.checking = true;
-        st.error = None;
-        app.spawn_update_check(st.proxy_name.clone());
+        app.spawn_update_check(st.proxy_name.clone(), false);
     }
 
-    if let Some((url, name)) = install_req {
-        st.installing = true;
-        st.install_progress = Some((0, 0));
-        st.error = None;
-        app.spawn_install_update(url, name, st.proxy_name.clone());
+    if start_download {
+        app.start_update_download(Some(st.proxy_name.clone()));
     }
 
-    if let Some(url) = download_url {
+    if do_restart {
+        app.apply_ready_update_and_restart();
+        return true;
+    }
+
+    if let Some(url) = manual_download_url {
         app.open_new_download_window(Some(url));
         return true;
     }

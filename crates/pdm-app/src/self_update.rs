@@ -25,6 +25,89 @@ impl RelaunchTarget {
     }
 }
 
+/// Verified downloaded update waiting on disk until the user clicks "Restart".
+#[derive(Debug, Clone)]
+pub enum StagedPayload {
+    /// Windows `.exe` or Linux extracted binary ready to swap with `current_exe`.
+    Binary {
+        current_exe: PathBuf,
+        staged_binary: PathBuf,
+        expected_magic: &'static [u8],
+        cleanup_dir: Option<PathBuf>,
+    },
+    /// macOS extracted `.app` bundle ready to swap with `current_app`.
+    MacAppBundle {
+        current_app: PathBuf,
+        staged_app: PathBuf,
+        cleanup_dir: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedUpdate {
+    pub payload: StagedPayload,
+}
+
+impl StagedUpdate {
+    /// Atomically swap the staged update into place (moving the running executable/bundle to `.old`)
+    /// and return the relaunch command for the main thread to spawn after dropping `SingleInstance`.
+    pub fn apply_and_relaunch(&self) -> Result<RelaunchTarget, String> {
+        match &self.payload {
+            StagedPayload::Binary {
+                current_exe,
+                staged_binary,
+                expected_magic,
+                cleanup_dir,
+            } => {
+                replace_binary_in_place(current_exe, staged_binary, Some(expected_magic))?;
+                if let Some(dir) = cleanup_dir {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                Ok(RelaunchTarget {
+                    program: current_exe.clone(),
+                    args: vec![AFTER_UPDATE_ARG.to_string()],
+                })
+            }
+            StagedPayload::MacAppBundle {
+                current_app,
+                staged_app,
+                cleanup_dir,
+            } => {
+                replace_dir_in_place(current_app, staged_app)?;
+                let _ = fs::remove_dir_all(cleanup_dir);
+                Ok(RelaunchTarget {
+                    program: PathBuf::from("/usr/bin/open"),
+                    args: vec![
+                        "-n".to_string(),
+                        current_app.to_string_lossy().to_string(),
+                        "--args".to_string(),
+                        AFTER_UPDATE_ARG.to_string(),
+                    ],
+                })
+            }
+        }
+    }
+
+    /// Clean up temporary staged files if the user exits without applying the update.
+    pub fn cleanup_staging(&self) {
+        match &self.payload {
+            StagedPayload::Binary {
+                staged_binary,
+                cleanup_dir,
+                ..
+            } => {
+                let _ = fs::remove_file(staged_binary);
+                if let Some(dir) = cleanup_dir {
+                    let _ = fs::remove_dir_all(dir);
+                }
+            }
+            StagedPayload::MacAppBundle { cleanup_dir, .. } => {
+                let _ = fs::remove_dir_all(cleanup_dir);
+            }
+        }
+    }
+}
+
 /// Returns `<path>.old` preserving the existing extension (e.g. `app.exe` -> `app.exe.old`).
 pub fn old_backup_path(path: &Path) -> PathBuf {
     let mut os: OsString = path.as_os_str().to_os_string();
@@ -83,8 +166,8 @@ pub fn cleanup_old_backup(current_exe: &Path, wait_retries: bool) {
     }
 }
 
-/// Validate that `path` starts with the expected executable magic bytes for the current OS
-/// (or caller-provided `expected_magic`), protecting against HTML error pages or corrupt files.
+/// Validate that `path` starts with the expected executable magic bytes for the current OS,
+/// protecting against HTML error pages or truncated downloads.
 pub fn verify_magic(path: &Path, expected_magic: &[u8]) -> Result<(), String> {
     let mut file = fs::File::open(path).map_err(|e| format!("Cannot read update file: {e}"))?;
     let mut buf = vec![0u8; expected_magic.len()];
@@ -129,7 +212,6 @@ pub fn replace_binary_in_place(
         .map_err(|e| format!("Failed to move current executable aside: {e}"))?;
 
     if let Err(e) = fs::rename(new_binary, current_exe) {
-        // Rollback immediately so the user's installation is never left broken.
         let _ = fs::rename(&backup, current_exe);
         return Err(format!("Failed to install new executable: {e}"));
     }
@@ -158,16 +240,16 @@ pub fn replace_dir_in_place(current_dir: &Path, new_dir: &Path) -> Result<PathBu
     Ok(current_dir.to_path_buf())
 }
 
-/// Download the recommended release asset and replace the running application in place,
-/// returning the `RelaunchTarget` for the main thread to spawn right after dropping `SingleInstance`.
-pub async fn download_and_install_update(
+/// Download and verify the release asset into a same-volume staging location WITHOUT replacing
+/// the running executable yet (Winc two-phase flow: download -> Ready -> user clicks Restart).
+pub async fn download_and_stage_update(
     settings: &SettingsService,
     network: &NetworkService,
     proxy_name: &str,
     url: &str,
     asset_name: &str,
     on_progress: impl FnMut(u64, u64),
-) -> Result<RelaunchTarget, String> {
+) -> Result<StagedUpdate, String> {
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Cannot determine executable path: {e}"))?;
     let exe_dir = current_exe
@@ -180,33 +262,41 @@ pub async fn download_and_install_update(
     let stage_file = exe_dir.join(format!(".proxydm-update-{pid}.download"));
     let _ = fs::remove_file(&stage_file);
 
-    network
+    if let Err(e) = network
         .download_to_file(url, proxy_url.as_deref(), &stage_file, on_progress)
         .await
-        .map_err(|e| e.to_string())?;
+    {
+        let _ = fs::remove_file(&stage_file);
+        return Err(e.to_string());
+    }
 
-    let install_result = apply_staged_update(&current_exe, exe_dir, &stage_file, asset_name);
-    if install_result.is_err() {
+    let staged = verify_and_prepare_stage(&current_exe, exe_dir, &stage_file, asset_name);
+    if staged.is_err() {
         let _ = fs::remove_file(&stage_file);
     }
-    install_result
+    staged
 }
 
-fn apply_staged_update(
+fn verify_and_prepare_stage(
     current_exe: &Path,
     exe_dir: &Path,
     stage_file: &Path,
     asset_name: &str,
-) -> Result<RelaunchTarget, String> {
+) -> Result<StagedUpdate, String> {
     #[cfg(target_os = "windows")]
     {
+        let _ = exe_dir;
         if !asset_name.ends_with(".exe") {
             return Err(format!("Unsupported Windows update asset: {asset_name}"));
         }
-        replace_binary_in_place(current_exe, stage_file, Some(b"MZ"))?;
-        Ok(RelaunchTarget {
-            program: current_exe.to_path_buf(),
-            args: vec![AFTER_UPDATE_ARG.to_string()],
+        verify_magic(stage_file, b"MZ")?;
+        Ok(StagedUpdate {
+            payload: StagedPayload::Binary {
+                current_exe: current_exe.to_path_buf(),
+                staged_binary: stage_file.to_path_buf(),
+                expected_magic: b"MZ",
+                cleanup_dir: None,
+            },
         })
     }
 
@@ -242,18 +332,12 @@ fn apply_staged_update(
             let _ = fs::remove_dir_all(&unpack_dir);
             "No .app bundle found inside update archive".to_string()
         })?;
-        let res = replace_dir_in_place(&app_bundle, &new_app);
-        let _ = fs::remove_dir_all(&unpack_dir);
-        res?;
-
-        Ok(RelaunchTarget {
-            program: PathBuf::from("/usr/bin/open"),
-            args: vec![
-                "-n".to_string(),
-                app_bundle.to_string_lossy().to_string(),
-                "--args".to_string(),
-                AFTER_UPDATE_ARG.to_string(),
-            ],
+        Ok(StagedUpdate {
+            payload: StagedPayload::MacAppBundle {
+                current_app: app_bundle,
+                staged_app: new_app,
+                cleanup_dir: unpack_dir,
+            },
         })
     }
 
@@ -283,13 +367,14 @@ fn apply_staged_update(
             let _ = fs::remove_dir_all(&unpack_dir);
             "Updated binary not found inside tar.gz archive".to_string()
         })?;
-        let res = replace_binary_in_place(current_exe, &new_bin, Some(b"\x7fELF"));
-        let _ = fs::remove_dir_all(&unpack_dir);
-        res?;
-
-        Ok(RelaunchTarget {
-            program: current_exe.to_path_buf(),
-            args: vec![AFTER_UPDATE_ARG.to_string()],
+        verify_magic(&new_bin, b"\x7fELF")?;
+        Ok(StagedUpdate {
+            payload: StagedPayload::Binary {
+                current_exe: current_exe.to_path_buf(),
+                staged_binary: new_bin,
+                expected_magic: b"\x7fELF",
+                cleanup_dir: Some(unpack_dir),
+            },
         })
     }
 }
@@ -338,17 +423,27 @@ mod tests {
     }
 
     #[test]
-    fn replace_binary_in_place_swaps_and_cleanup_removes_old() {
+    fn staged_update_applies_swaps_and_cleanup_removes_old() {
         let tmp = std::env::temp_dir().join(format!("pdm_self_update_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
         let cur = tmp.join("proxydownloadmanager.exe");
-        let new_bin = tmp.join("proxydownloadmanager.exe.new");
+        let new_bin = tmp.join("proxydownloadmanager.exe.download");
         fs::write(&cur, b"MZ-old-version").unwrap();
         fs::write(&new_bin, b"MZ-new-version").unwrap();
 
-        replace_binary_in_place(&cur, &new_bin, Some(b"MZ")).unwrap();
+        let staged = StagedUpdate {
+            payload: StagedPayload::Binary {
+                current_exe: cur.clone(),
+                staged_binary: new_bin.clone(),
+                expected_magic: b"MZ",
+                cleanup_dir: None,
+            },
+        };
+        let target = staged.apply_and_relaunch().unwrap();
+        assert_eq!(target.program, cur);
+        assert_eq!(target.args, vec![AFTER_UPDATE_ARG.to_string()]);
         assert_eq!(fs::read(&cur).unwrap(), b"MZ-new-version");
         assert_eq!(fs::read(old_backup_path(&cur)).unwrap(), b"MZ-old-version");
         assert!(!new_bin.exists());

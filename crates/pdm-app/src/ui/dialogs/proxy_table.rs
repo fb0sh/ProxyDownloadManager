@@ -150,7 +150,14 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
                     ui.container(Style::column().w_fill().gap(4))
                         .children(|ui| {
                             ui.text(s.settings.name).text_size(11).muted();
-                            ui.text_input(&mut st.proxy_form.name).small().w_fill();
+                            if ui
+                                .text_input(&mut st.proxy_form.name)
+                                .small()
+                                .w_fill()
+                                .changed()
+                            {
+                                st.proxy_form.error = None;
+                            }
                         });
                     ui.container(Style::column().w_fill().gap(4))
                         .children(|ui| {
@@ -170,12 +177,26 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
                     ui.container(Style::column().w_fill().gap(4))
                         .children(|ui| {
                             ui.text("Host").text_size(11).muted();
-                            ui.text_input(&mut st.proxy_form.host).small().w_fill();
+                            if ui
+                                .text_input(&mut st.proxy_form.host)
+                                .small()
+                                .w_fill()
+                                .changed()
+                            {
+                                st.proxy_form.error = None;
+                            }
                         });
                     ui.container(Style::column().w_fill().gap(4))
                         .children(|ui| {
                             ui.text("Port").text_size(11).muted();
-                            ui.text_input(&mut st.proxy_form.port).small().w_fill();
+                            if ui
+                                .text_input(&mut st.proxy_form.port)
+                                .small()
+                                .w_fill()
+                                .changed()
+                            {
+                                st.proxy_form.error = None;
+                            }
                         });
                 });
 
@@ -195,11 +216,16 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
                         });
                 });
 
+                if let Some(err) = &st.proxy_form.error {
+                    ui.text(err).text_size(11.5).text_color(theme::DANGER);
+                }
+
                 ui.container(Style::row().w_fill().justify_end().gap(8))
                     .children(|ui| {
                         if ui.button(s.settings.cancel).outline().small().clicked() {
                             st.show_proxy_form = false;
                             st.editing_proxy = None;
+                            st.proxy_form.error = None;
                         }
                         let save_lbl = if st.editing_proxy.is_some() {
                             s.settings.update_proxy
@@ -233,6 +259,7 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
                 port: p.port.to_string(),
                 username: p.username.clone(),
                 password: p.password.clone(),
+                error: None,
             };
             st.show_proxy_form = true;
         }
@@ -285,30 +312,104 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
     }
 
     if save_proxy_form {
-        let name = st.proxy_form.name.trim().to_string();
-        let host = st.proxy_form.host.trim().to_string();
-        let port = st.proxy_form.port.trim().parse::<u16>().unwrap_or(0);
-        if !name.is_empty() && !host.is_empty() && port > 0 {
-            if let Some(old_name) = st.editing_proxy.take() {
-                if old_name != name {
-                    st.draft.proxies.remove(&old_name);
-                    if st.draft.default_proxy == old_name {
-                        st.draft.default_proxy = name.clone();
+        match validate_proxy_form(
+            &st.proxy_form.name,
+            &st.proxy_form.host,
+            &st.proxy_form.port,
+        ) {
+            Ok((name, host, port)) => {
+                if let Some(old_name) = st.editing_proxy.take() {
+                    if old_name != name {
+                        st.draft.proxies.remove(&old_name);
+                        if st.draft.default_proxy == old_name {
+                            st.draft.default_proxy = name.clone();
+                        }
                     }
                 }
+                st.draft.proxies.insert(
+                    name,
+                    ProxyConfig {
+                        protocol: st.proxy_form.protocol.clone(),
+                        host,
+                        port,
+                        username: st.proxy_form.username.clone(),
+                        password: st.proxy_form.password.clone(),
+                    },
+                );
+                st.show_proxy_form = false;
+                st.proxy_form = ProxyFormState::default();
             }
-            st.draft.proxies.insert(
-                name,
-                ProxyConfig {
-                    protocol: st.proxy_form.protocol.clone(),
-                    host,
-                    port,
-                    username: st.proxy_form.username.clone(),
-                    password: st.proxy_form.password.clone(),
-                },
-            );
-            st.show_proxy_form = false;
-            st.proxy_form = ProxyFormState::default();
+            Err(ProxyFormError::EmptyName) => {
+                st.proxy_form.error = Some(s.settings.proxy_name_required.to_string());
+            }
+            Err(ProxyFormError::EmptyHost) => {
+                st.proxy_form.error = Some(s.settings.proxy_host_required.to_string());
+            }
+            Err(ProxyFormError::InvalidPort) => {
+                st.proxy_form.error = Some(s.settings.proxy_port_invalid.to_string());
+            }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyFormError {
+    EmptyName,
+    EmptyHost,
+    InvalidPort,
+}
+
+pub fn validate_proxy_form(
+    name: &str,
+    host: &str,
+    port: &str,
+) -> Result<(String, String, u16), ProxyFormError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(ProxyFormError::EmptyName);
+    }
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(ProxyFormError::EmptyHost);
+    }
+    let port = port
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or(ProxyFormError::InvalidPort)?;
+    Ok((name.to_string(), host.to_string(), port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_proxy_form_rejects_empty_fields_and_bad_ports() {
+        assert_eq!(
+            validate_proxy_form("  ", "127.0.0.1", "1080"),
+            Err(ProxyFormError::EmptyName)
+        );
+        assert_eq!(
+            validate_proxy_form("Tokyo", " ", "1080"),
+            Err(ProxyFormError::EmptyHost)
+        );
+        assert_eq!(
+            validate_proxy_form("Tokyo", "127.0.0.1", "0"),
+            Err(ProxyFormError::InvalidPort)
+        );
+        assert_eq!(
+            validate_proxy_form("Tokyo", "127.0.0.1", "70000"),
+            Err(ProxyFormError::InvalidPort)
+        );
+        assert_eq!(
+            validate_proxy_form("Tokyo", "127.0.0.1", "abc"),
+            Err(ProxyFormError::InvalidPort)
+        );
+        assert_eq!(
+            validate_proxy_form(" Tokyo ", " 127.0.0.1 ", " 1080 "),
+            Ok(("Tokyo".into(), "127.0.0.1".into(), 1080))
+        );
     }
 }

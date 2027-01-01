@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use objc2::rc::Retained;
+use objc2::rc::{autoreleasepool, Retained};
 use objc2::AnyThread;
 use objc2_app_kit::{
     NSBitmapImageRep, NSCompositingOperation, NSGraphicsContext, NSImage, NSWorkspace,
@@ -16,9 +16,11 @@ pub fn file_png(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     let text = path.to_str()?;
-    let ns = NSString::from_str(text);
-    let image = unsafe { NSWorkspace::sharedWorkspace().iconForFile(&ns) };
-    rasterize(&image)
+    autoreleasepool(|_| {
+        let ns = NSString::from_str(text);
+        let image = unsafe { NSWorkspace::sharedWorkspace().iconForFile(&ns) };
+        rasterize(&image)
+    })
 }
 
 pub fn type_png(ext: &str, _mime: &str) -> Option<Vec<u8>> {
@@ -26,9 +28,11 @@ pub fn type_png(ext: &str, _mime: &str) -> Option<Vec<u8>> {
     if token.is_empty() {
         return None;
     }
-    let ns = NSString::from_str(token);
-    let image = unsafe { NSWorkspace::sharedWorkspace().iconForFileType(&ns) };
-    rasterize(&image)
+    autoreleasepool(|_| {
+        let ns = NSString::from_str(token);
+        let image = unsafe { NSWorkspace::sharedWorkspace().iconForFileType(&ns) };
+        rasterize(&image)
+    })
 }
 
 fn rasterize(image: &NSImage) -> Option<Vec<u8>> {

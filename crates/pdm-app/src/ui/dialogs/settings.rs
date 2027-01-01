@@ -244,10 +244,20 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) -
                                                     .w(150)
                                                     .changed()
                                                 {
-                                                    if let Ok(v) =
-                                                        st.global_rate_input.trim().parse::<u64>()
-                                                    {
-                                                        st.draft.global_rate_limit = v;
+                                                    match parse_global_rate_input(
+                                                        &st.global_rate_input,
+                                                    ) {
+                                                        Ok(v) => {
+                                                            st.draft.global_rate_limit = v;
+                                                            st.error = None;
+                                                        }
+                                                        Err(()) => {
+                                                            st.error = Some(
+                                                                s.settings
+                                                                    .invalid_rate_limit
+                                                                    .to_string(),
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             },
@@ -394,16 +404,32 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) -
     }
 
     if do_save {
-        if let Ok(v) = st.global_rate_input.trim().parse::<u64>() {
-            st.draft.global_rate_limit = v;
-        }
-        match app.save_settings(st.draft.clone()) {
-            Ok(()) => close = true,
-            Err(e) => st.error = Some(e),
+        match parse_global_rate_input(&st.global_rate_input) {
+            Ok(v) => {
+                st.draft.global_rate_limit = v;
+                st.error = None;
+                match app.save_settings(st.draft.clone()) {
+                    Ok(()) => close = true,
+                    Err(e) => st.error = Some(e),
+                }
+            }
+            Err(()) => {
+                st.error = Some(s.settings.invalid_rate_limit.to_string());
+            }
         }
     }
 
     close
+}
+
+/// Parse the Global Rate Limit text field: empty string means `0` (unlimited);
+/// any non-numeric or negative value returns `Err(())`.
+pub fn parse_global_rate_input(raw: &str) -> Result<u64, ()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    trimmed.parse::<u64>().map_err(|_| ())
 }
 
 /// Winc-style grouped settings block: quiet dim heading above a soft rounded card.
@@ -453,4 +479,20 @@ fn winc_setting_row(
             });
         control(ui);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_global_rate_input_handles_empty_zero_valid_and_invalid() {
+        assert_eq!(parse_global_rate_input(""), Ok(0));
+        assert_eq!(parse_global_rate_input("   "), Ok(0));
+        assert_eq!(parse_global_rate_input("0"), Ok(0));
+        assert_eq!(parse_global_rate_input("1048576"), Ok(1_048_576));
+        assert_eq!(parse_global_rate_input(" 512 "), Ok(512));
+        assert_eq!(parse_global_rate_input("-10"), Err(()));
+        assert_eq!(parse_global_rate_input("10MB"), Err(()));
+    }
 }

@@ -138,30 +138,14 @@ fn lookup(name: &str, theme: &str, seen: &mut HashSet<String>) -> Option<PathBuf
     if theme.is_empty() || !seen.insert(theme.to_string()) {
         return None;
     }
-    const SIZES: [&str; 8] = [
-        "128x128", "96x96", "64x64", "48x48", "scalable", "256x256", "32x32", "22x22",
-    ];
-    const CONTEXTS: [&str; 6] = [
-        "mimetypes",
-        "apps",
-        "places",
-        "devices",
-        "categories",
-        "status",
-    ];
-    for base in theme_bases(theme) {
-        for size in SIZES {
-            for ctx in CONTEXTS {
-                let dir = base.join(size).join(ctx);
-                let png = dir.join(format!("{name}.png"));
-                if png.is_file() {
-                    return Some(png);
-                }
-                let svg = dir.join(format!("{name}.svg"));
-                if svg.is_file() {
-                    return Some(svg);
-                }
-            }
+    for dir in theme_search_dirs(theme) {
+        let png = dir.join(format!("{name}.png"));
+        if png.is_file() {
+            return Some(png);
+        }
+        let svg = dir.join(format!("{name}.svg"));
+        if svg.is_file() {
+            return Some(svg);
         }
     }
     for parent in inherits(theme) {
@@ -174,17 +158,70 @@ fn lookup(name: &str, theme: &str, seen: &mut HashSet<String>) -> Option<PathBuf
             return Some(found);
         }
     }
-    for dir in data_dirs() {
-        let png = dir.join("pixmaps").join(format!("{name}.png"));
+    for dir in pixmap_dirs() {
+        let png = dir.join(format!("{name}.png"));
         if png.is_file() {
             return Some(png);
         }
-        let svg = dir.join("pixmaps").join(format!("{name}.svg"));
+        let svg = dir.join(format!("{name}.svg"));
         if svg.is_file() {
             return Some(svg);
         }
     }
     None
+}
+
+/// Pre-filtered list of existing `<base>/<size>/<context>` directories for `theme`,
+/// cached across lookups to avoid hundreds of `stat()` calls on missing theme folders.
+fn theme_search_dirs(theme: &str) -> Vec<PathBuf> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Vec<PathBuf>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(theme) {
+        return hit.clone();
+    }
+    const SIZES: [&str; 8] = [
+        "128x128", "96x96", "64x64", "48x48", "scalable", "256x256", "32x32", "22x22",
+    ];
+    const CONTEXTS: [&str; 6] = [
+        "mimetypes",
+        "apps",
+        "places",
+        "devices",
+        "categories",
+        "status",
+    ];
+    let mut dirs = Vec::new();
+    for base in theme_bases(theme) {
+        if !base.is_dir() {
+            continue;
+        }
+        for size in SIZES {
+            let size_dir = base.join(size);
+            if !size_dir.is_dir() {
+                continue;
+            }
+            for ctx in CONTEXTS {
+                let ctx_dir = size_dir.join(ctx);
+                if ctx_dir.is_dir() {
+                    dirs.push(ctx_dir);
+                }
+            }
+        }
+    }
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(theme.to_string(), dirs.clone());
+    dirs
+}
+
+fn pixmap_dirs() -> &'static [PathBuf] {
+    static DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    DIRS.get_or_init(|| {
+        data_dirs()
+            .iter()
+            .map(|d| d.join("pixmaps"))
+            .filter(|d| d.is_dir())
+            .collect()
+    })
 }
 
 fn load_path(path: &Path) -> Option<Vec<u8>> {
@@ -213,29 +250,36 @@ fn render_svg(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn theme_bases(theme: &str) -> Vec<PathBuf> {
-    let mut bases = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        bases.push(home.join(".icons").join(theme));
-        bases.push(home.join(".local/share/icons").join(theme));
-    }
-    if let Ok(data_home) = std::env::var("XDG_DATA_HOME") {
-        if !data_home.is_empty() {
-            bases.push(PathBuf::from(data_home).join("icons").join(theme));
+    static ROOTS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    let roots = ROOTS.get_or_init(|| {
+        let mut r = Vec::new();
+        if let Some(home) = dirs::home_dir() {
+            r.push(home.join(".icons"));
+            r.push(home.join(".local/share/icons"));
         }
-    }
-    for dir in data_dirs() {
-        bases.push(dir.join("icons").join(theme));
-    }
-    bases
+        if let Ok(data_home) = std::env::var("XDG_DATA_HOME") {
+            if !data_home.is_empty() {
+                r.push(PathBuf::from(data_home).join("icons"));
+            }
+        }
+        for dir in data_dirs() {
+            r.push(dir.join("icons"));
+        }
+        r
+    });
+    roots.iter().map(|r| r.join(theme)).collect()
 }
 
-fn data_dirs() -> Vec<PathBuf> {
-    let raw = std::env::var("XDG_DATA_DIRS")
-        .unwrap_or_else(|_| "/usr/local/share:/usr/share".to_string());
-    raw.split(':')
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .collect()
+fn data_dirs() -> &'static [PathBuf] {
+    static DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    DIRS.get_or_init(|| {
+        let raw = std::env::var("XDG_DATA_DIRS")
+            .unwrap_or_else(|_| "/usr/local/share:/usr/share".to_string());
+        raw.split(':')
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    })
 }
 
 fn inherits(theme: &str) -> Vec<String> {

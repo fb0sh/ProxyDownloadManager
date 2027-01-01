@@ -103,6 +103,7 @@ pub struct StatusStrings {
     pub paused: &'static str,
     pub completed: &'static str,
     pub queued: &'static str,
+    pub ws_offline: &'static str,
 }
 
 pub struct DownloadTableStrings {
@@ -187,6 +188,10 @@ pub struct SettingsStrings {
     pub conflict_ask: &'static str,
     pub conflict_skip: &'static str,
     pub global_rate: &'static str,
+    pub invalid_rate_limit: &'static str,
+    pub proxy_name_required: &'static str,
+    pub proxy_host_required: &'static str,
+    pub proxy_port_invalid: &'static str,
 }
 
 pub struct NewDownloadStrings {
@@ -217,6 +222,7 @@ pub struct NewDownloadStrings {
     pub quality: &'static str,
     pub quality_auto: &'static str,
     pub html_trap_warning: &'static str,
+    pub queued_badge: &'static str,
 }
 
 pub struct LogStrings {
@@ -247,6 +253,18 @@ pub struct AboutStrings {
     pub download_update: &'static str,
     pub update_and_restart: &'static str,
     pub updating: &'static str,
+    pub status_update: &'static str,
+    pub status_restart: &'static str,
+    pub status_retry: &'static str,
+    pub status_update_tip: &'static str,
+    pub status_downloading_tip: &'static str,
+    pub status_ready_tip: &'static str,
+    pub update_direct: &'static str,
+    pub update_proxy_default: &'static str,
+    pub update_view_details: &'static str,
+    pub update_menu_header: &'static str,
+    pub update_retry_header: &'static str,
+    pub update_failed: &'static str,
     pub release_page: &'static str,
     pub no_proxy: &'static str,
     pub update_check_failed: &'static str,

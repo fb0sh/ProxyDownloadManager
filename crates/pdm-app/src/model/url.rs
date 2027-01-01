@@ -81,14 +81,19 @@ const BINARY_EXTS: &[&str] = &[
 ];
 
 pub fn file_type_of(name: &str) -> TypeFilter {
-    let lower = name.to_ascii_lowercase();
-    if ARCHIVE_EXTS.iter().any(|e| lower.ends_with(e)) {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return TypeFilter::Other;
+    };
+    if ARCHIVE_EXTS
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(&e[1..]))
+    {
         TypeFilter::Archive
-    } else if VIDEO_EXTS.iter().any(|e| lower.ends_with(e)) {
+    } else if VIDEO_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(&e[1..])) {
         TypeFilter::Video
-    } else if AUDIO_EXTS.iter().any(|e| lower.ends_with(e)) {
+    } else if AUDIO_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(&e[1..])) {
         TypeFilter::Audio
-    } else if DOC_EXTS.iter().any(|e| lower.ends_with(e)) {
+    } else if DOC_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(&e[1..])) {
         TypeFilter::Document
     } else {
         TypeFilter::Other

@@ -138,6 +138,27 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                     .text_size(12.5)
                     .font_semibold()
                     .text_color(theme::FG);
+                if !app.pending_new_downloads.is_empty() {
+                    let badge = s
+                        .new_download
+                        .queued_badge
+                        .replace("{n}", &app.pending_new_downloads.len().to_string());
+                    ui.container(
+                        Style::row()
+                            .h(20)
+                            .items_center()
+                            .px(7)
+                            .rounded(5)
+                            .bg(theme::PRIMARY.alpha(0.14)),
+                    )
+                    .children(|ui| {
+                        ui.text(badge)
+                            .text_size(11)
+                            .font_medium()
+                            .tabular_nums(true)
+                            .text_color(theme::PRIMARY);
+                    });
+                }
                 ui.spacer();
                 theme::winc_window_controls(ui, false);
             });

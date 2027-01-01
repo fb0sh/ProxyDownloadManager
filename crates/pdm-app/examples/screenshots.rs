@@ -195,6 +195,7 @@ fn main() {
     ));
     app.settings = settings.clone();
     app.lang = Lang::En;
+    app.ws_listening = true;
 
     let total_iso = 4_820_000_000u64;
     let parts_iso = sample_parts(total_iso, &[1.0, 0.94, 0.82, 0.76, 0.61, 0.54, 0.43, 0.28]);

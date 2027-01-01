@@ -16,7 +16,7 @@ use pdm_core::state::db::Db;
 use pdm_core::state::ledger::ProgressLedger;
 use pdm_core::types::{Event, PendingDownloadRequest};
 use pdm_core::worker::WorkerPool;
-use pdm_core::ws::server::{PendingRequestStore, WsServer};
+use pdm_core::ws::server::WsServer;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -49,25 +49,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         held
     };
 
-    pdm_core::logger::init_log();
-    log::info!("ProxyDownloadManager v{} starting (CPUI)", VERSION);
-
-    if let Ok(cur_exe) = std::env::current_exe() {
-        self_update::cleanup_old_backup(&cur_exe, after_update);
-    }
-
-    #[cfg(target_os = "macos")]
-    desktop::hide_from_dock();
-
-    if let Err(e) = desktop::deploy_extensions(VERSION) {
-        log::error!("[ProxyDM] Failed to deploy browser extensions: {e}");
-    }
-
     let settings_svc = Arc::new(SettingsService::new());
     let settings = settings_svc.get();
     let lang = Lang::from_code(&settings.language);
 
+    // Initialize home_dir BEFORE init_log() so global `log::*` writes to the configured
+    // home directory (matching `Logger::new()` and `read_logs()`).
     pdm_core::state::gob::init_home_dir(settings.home_dir.clone());
+    pdm_core::logger::init_log();
+    log::info!("ProxyDownloadManager v{} starting (CPUI)", VERSION);
+
+    #[cfg(target_os = "macos")]
+    desktop::hide_from_dock();
+
+    // Defer non-critical startup I/O off the main thread so the window opens immediately.
+    {
+        let launch_at_startup = settings.launch_at_startup;
+        let silent_startup = settings.silent_startup;
+        std::thread::spawn(move || {
+            if let Ok(cur_exe) = std::env::current_exe() {
+                self_update::cleanup_old_backup(&cur_exe, after_update);
+            }
+            if let Err(e) = desktop::deploy_extensions(VERSION) {
+                log::error!("[ProxyDM] Failed to deploy browser extensions: {e}");
+            }
+            if launch_at_startup {
+                if let Err(e) = desktop::sync_autostart(launch_at_startup, silent_startup) {
+                    log::warn!("[ProxyDM] autostart sync failed: {e}");
+                }
+            }
+        });
+    }
 
     let db = Db::new().expect("Failed to initialize database");
     let next_id_start = db.max_id().unwrap_or(0) + 1;
@@ -101,16 +113,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         bus.clone(),
     ));
 
-    let pending_requests = Arc::new(PendingRequestStore::new());
-
-    // Reconcile autostart entry if enabled
-    if settings.launch_at_startup {
-        if let Err(e) = desktop::sync_autostart(settings.launch_at_startup, settings.silent_startup)
-        {
-            log::warn!("[ProxyDM] autostart sync failed: {e}");
-        }
-    }
-
     // Crash recovery for stale "downloading" rows
     let recovered = ledger.recover_stale_downloads();
     if recovered > 0 {
@@ -139,10 +141,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Browser extension WebSocket request forwarder
     {
         let bus = bus.clone();
-        let pending = pending_requests.clone();
         rt.spawn(async move {
             while let Some(req) = request_rx.recv().await {
-                let req = pending.store(req);
                 log::info!(
                     "[ProxyDM consumer] Received browser request: id={} url={}",
                     req.request_id,
@@ -167,13 +167,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // Winc-style background update checker: 5s after startup, then every 24h
+    {
+        let sender = ui_sender.clone();
+        rt.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            loop {
+                sender.send(UiMsg::AutoCheckUpdate);
+                tokio::time::sleep(std::time::Duration::from_secs(86_400)).await;
+            }
+        });
+    }
+
     // Local WebSocket server for browser extensions (127.0.0.1:18999)
-    std::thread::spawn(move || {
-        let server = WsServer::new(event_tx, request_tx);
-        if let Err(e) = server.start("127.0.0.1:18999") {
-            log::error!("WS server error: {e}");
-        }
-    });
+    {
+        let ws_sender = ui_sender.clone();
+        std::thread::spawn(move || {
+            let server = WsServer::new(event_tx, request_tx);
+            match server.start("127.0.0.1:18999") {
+                Ok(()) => ws_sender.send(UiMsg::WsServerStatus(true)),
+                Err(e) => {
+                    log::error!("WS server error: {e}");
+                    ws_sender.send(UiMsg::WsServerStatus(false));
+                }
+            }
+        });
+    }
 
     let app = PdmApp::new(
         rt_handle,

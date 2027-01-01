@@ -3,6 +3,7 @@ use crate::desktop::{self, APP_ID, SILENT_START_ARG};
 use crate::file_icon::FileIconService;
 use crate::i18n::{strings, Lang, Strings};
 use crate::icon_cache::IconBitmapCache;
+use crate::model::filter::{apply_filter_indices, filter_counts, FilterCounts};
 use crate::model::format::is_active_status;
 use crate::model::headers::{headers_to_rows, new_header_row, rows_to_headers, HeaderRow};
 use crate::model::selection::SelectionState;
@@ -20,7 +21,7 @@ use pdm_core::types::{
     DownloadItem, DownloadStatus, PendingDownloadRequest, Phase, ProbeInfo, ProxyProtocol, Settings,
 };
 use pdm_core::update::UpdateInfo;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -112,6 +113,7 @@ pub struct ProxyFormState {
     pub port: String,
     pub username: String,
     pub password: String,
+    pub error: Option<String>,
 }
 
 impl Default for ProxyFormState {
@@ -123,6 +125,7 @@ impl Default for ProxyFormState {
             port: "1080".to_string(),
             username: String::new(),
             password: String::new(),
+            error: None,
         }
     }
 }
@@ -176,11 +179,195 @@ impl SettingsDialogState {
 #[derive(Debug, Clone, Default)]
 pub struct AboutDialogState {
     pub proxy_name: String,
-    pub checking: bool,
-    pub installing: bool,
-    pub install_progress: Option<(u64, u64)>,
-    pub update_info: Option<UpdateInfo>,
-    pub error: Option<String>,
+}
+
+/// Shared application update lifecycle (drives both Winc-style status bar pill and About dialog).
+#[derive(Debug, Clone, Default)]
+pub enum AppUpdateState {
+    #[default]
+    Idle,
+    Checking {
+        silent: bool,
+    },
+    UpToDate,
+    Available {
+        info: UpdateInfo,
+        proxy_name: String,
+    },
+    Downloading {
+        info: UpdateInfo,
+        proxy_name: String,
+        downloaded: u64,
+        total: u64,
+        percent: u8,
+    },
+    Ready {
+        info: UpdateInfo,
+        proxy_name: String,
+        staged: crate::self_update::StagedUpdate,
+    },
+    Failed {
+        info: Option<UpdateInfo>,
+        proxy_name: String,
+        error: String,
+    },
+}
+
+impl AppUpdateState {
+    /// Returns the proxy name (empty string = Direct) associated with the active update, if any.
+    pub fn active_proxy_name(&self) -> Option<&str> {
+        match self {
+            Self::Available { proxy_name, .. }
+            | Self::Downloading { proxy_name, .. }
+            | Self::Ready { proxy_name, .. }
+            | Self::Failed { proxy_name, .. } => Some(proxy_name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Guard and enter checking state. Returns `true` if a network check should be dispatched.
+    pub fn begin_check(&mut self, silent: bool) -> bool {
+        if matches!(
+            self,
+            Self::Checking { .. } | Self::Downloading { .. } | Self::Ready { .. }
+        ) {
+            return false;
+        }
+        if !silent {
+            *self = Self::Checking { silent: false };
+        } else if matches!(self, Self::Idle | Self::UpToDate) {
+            *self = Self::Checking { silent: true };
+        }
+        true
+    }
+
+    /// Apply a completed update check result.
+    pub fn apply_check_result(
+        &mut self,
+        silent: bool,
+        proxy_name: String,
+        result: Result<UpdateInfo, String>,
+    ) {
+        if matches!(self, Self::Downloading { .. } | Self::Ready { .. }) {
+            return;
+        }
+        match result {
+            Ok(info) => {
+                if info.has_update {
+                    *self = Self::Available { info, proxy_name };
+                } else {
+                    *self = Self::UpToDate;
+                }
+            }
+            Err(error) => {
+                if silent {
+                    if matches!(self, Self::Checking { .. }) {
+                        *self = Self::Idle;
+                    }
+                } else {
+                    *self = Self::Failed {
+                        info: None,
+                        proxy_name,
+                        error,
+                    };
+                }
+            }
+        }
+    }
+
+    /// Transition from `Available` or `Failed { info: Some(_) }` into `Downloading`.
+    /// Passing `Some("")` selects direct download; `Some("ProxyName")` selects that proxy;
+    /// `None` keeps the previous proxy choice.
+    /// Returns `Ok((asset_url, asset_name, effective_proxy))`, `Err(Some(release_url))` when
+    /// no recommended asset exists, or `Err(None)` when the current state cannot start downloading.
+    pub fn begin_download(
+        &mut self,
+        proxy_override: Option<String>,
+    ) -> Result<(String, String, String), Option<String>> {
+        let (info, default_proxy) = match self {
+            Self::Available { info, proxy_name } => (info.clone(), proxy_name.clone()),
+            Self::Failed {
+                info: Some(info),
+                proxy_name,
+                ..
+            } => (info.clone(), proxy_name.clone()),
+            _ => return Err(None),
+        };
+        let Some(rec) = info.assets.iter().find(|a| a.recommended).cloned() else {
+            return Err(Some(info.release_url));
+        };
+        let proxy_name = proxy_override.unwrap_or(default_proxy);
+        *self = Self::Downloading {
+            info,
+            proxy_name: proxy_name.clone(),
+            downloaded: 0,
+            total: 0,
+            percent: 0,
+        };
+        Ok((rec.url, rec.name, proxy_name))
+    }
+
+    /// Apply byte progress while in `Downloading`.
+    pub fn apply_download_progress(&mut self, downloaded: u64, total: u64) {
+        if let Self::Downloading {
+            downloaded: d,
+            total: t,
+            percent,
+            ..
+        } = self
+        {
+            *d = downloaded;
+            *t = total;
+            *percent = if total > 0 {
+                ((downloaded.saturating_mul(100)) / total).min(100) as u8
+            } else {
+                0
+            };
+        }
+    }
+
+    /// Apply the staged download result, transitioning `Downloading` to `Ready` or `Failed`.
+    pub fn apply_stage_result(&mut self, result: Result<crate::self_update::StagedUpdate, String>) {
+        let prev = std::mem::replace(self, Self::Idle);
+        let (info, proxy_name) = match prev {
+            Self::Downloading {
+                info, proxy_name, ..
+            } => (info, proxy_name),
+            other => {
+                *self = other;
+                if let Ok(staged) = result {
+                    staged.cleanup_staging();
+                }
+                return;
+            }
+        };
+        match result {
+            Ok(staged) => {
+                *self = Self::Ready {
+                    info,
+                    proxy_name,
+                    staged,
+                };
+            }
+            Err(error) => {
+                *self = Self::Failed {
+                    info: Some(info),
+                    proxy_name,
+                    error,
+                };
+            }
+        }
+    }
+
+    /// Clean up any staged files on disk if an unapplied update is sitting in `Ready`,
+    /// resetting state to `Idle`. Safe to call on shutdown; no-op after `apply_and_relaunch`.
+    pub fn cleanup_staging_if_ready(&mut self) {
+        if matches!(self, Self::Ready { .. }) {
+            if let Self::Ready { staged, .. } = std::mem::replace(self, Self::Idle) {
+                staged.cleanup_staging();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -219,7 +406,7 @@ pub struct NewDownloadState {
     pub last_probe_key: String,
     pub probe_due_at: Option<Instant>,
     pub fallback_origin_url: String,
-    pub seen_request_ids: HashSet<String>,
+    pub submit_seq: u64,
     pub submitting: bool,
     pub submit_error: Option<String>,
 }
@@ -249,10 +436,16 @@ impl NewDownloadState {
             last_probe_key: String::new(),
             probe_due_at: None,
             fallback_origin_url: String::new(),
-            seen_request_ids: HashSet::new(),
+            submit_seq: 0,
             submitting: false,
             submit_error: None,
         }
+    }
+
+    pub fn cancel_pending_probe(&mut self) {
+        self.probe_seq += 1;
+        self.probing = false;
+        self.probe_due_at = None;
     }
 
     pub fn headers_map(&self) -> HashMap<String, String> {
@@ -284,11 +477,6 @@ impl NewDownloadState {
     }
 
     pub fn apply_request(&mut self, req: PendingDownloadRequest) {
-        if !req.request_id.is_empty() {
-            if !self.seen_request_ids.insert(req.request_id.clone()) {
-                return;
-            }
-        }
         self.fallback_origin_url =
             if !req.final_url.is_empty() && !req.url.is_empty() && req.final_url != req.url {
                 req.url.clone()
@@ -497,6 +685,59 @@ impl DetailsWindowState {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct MainWindowFilterCache {
+    downloads_rev: u64,
+    downloads_len: usize,
+    filter: StatusFilter,
+    type_filter: TypeFilter,
+    query: String,
+    counts: FilterCounts,
+    filtered_indices: Vec<usize>,
+    filtered_ids: Vec<u64>,
+    initialized: bool,
+}
+
+impl MainWindowFilterCache {
+    pub fn refresh(
+        &mut self,
+        downloads: &[DownloadItem],
+        downloads_rev: u64,
+        filter: StatusFilter,
+        type_filter: TypeFilter,
+        query: &str,
+    ) -> (FilterCounts, &[usize], &[u64], bool) {
+        let dirty = !self.initialized
+            || self.downloads_rev != downloads_rev
+            || self.downloads_len != downloads.len()
+            || self.filter != filter
+            || self.type_filter != type_filter
+            || self.query != query;
+        if dirty {
+            self.counts = filter_counts(downloads);
+            self.filtered_indices = apply_filter_indices(downloads, filter, query, type_filter);
+            self.filtered_ids.clear();
+            self.filtered_ids.reserve(self.filtered_indices.len());
+            for &idx in &self.filtered_indices {
+                self.filtered_ids.push(downloads[idx].id);
+            }
+            self.downloads_rev = downloads_rev;
+            self.downloads_len = downloads.len();
+            self.filter = filter;
+            self.type_filter = type_filter;
+            self.query.clear();
+            self.query.push_str(query);
+            self.initialized = true;
+        }
+        (
+            self.counts,
+            &self.filtered_indices,
+            &self.filtered_ids,
+            dirty,
+        )
+    }
+}
+
 pub struct PdmApp {
     pub rt: tokio::runtime::Handle,
     pub dm: Arc<DownloadManager>,
@@ -510,6 +751,9 @@ pub struct PdmApp {
     pub settings: Settings,
     pub lang: Lang,
     pub downloads: Vec<DownloadItem>,
+    id_to_index: HashMap<u64, usize>,
+    downloads_rev: u64,
+    filter_cache: MainWindowFilterCache,
     pub filter: StatusFilter,
     pub type_filter: TypeFilter,
     pub query: String,
@@ -520,7 +764,12 @@ pub struct PdmApp {
     pub active_dialog: Option<ActiveDialog>,
     pub dialog_just_opened: bool,
     pub new_download: NewDownloadState,
+    pub pending_new_downloads: VecDeque<PendingDownloadRequest>,
+    seen_request_ids: HashSet<String>,
+    next_submit_seq: u64,
     pub details: Option<DetailsWindowState>,
+    pub app_update: AppUpdateState,
+    pub ws_listening: bool,
 
     // Window & desktop orchestration
     single_instance: Option<SingleInstance>,
@@ -530,6 +779,8 @@ pub struct PdmApp {
     registered_shortcut: Option<Shortcut>,
     silent_start: bool,
     initial_main_opened: bool,
+    main_opened_once: bool,
+    new_download_window_open: bool,
 
     // Queued window commands applied in `App::update`
     pending_open_main: bool,
@@ -558,11 +809,16 @@ impl PdmApp {
         let settings = settings_svc.get();
         let lang = Lang::from_code(&settings.language);
         let downloads = ledger.list_items().unwrap_or_default();
+        let id_to_index: HashMap<u64, usize> = downloads
+            .iter()
+            .enumerate()
+            .map(|(idx, d)| (d.id, idx))
+            .collect();
         let new_download = NewDownloadState::new(&settings);
         let mut speed_tracker = SpeedTracker::new();
         speed_tracker.update(&downloads);
 
-        Self {
+        let mut app = Self {
             rt,
             dm,
             ledger,
@@ -574,6 +830,9 @@ impl PdmApp {
             settings,
             lang,
             downloads,
+            id_to_index,
+            downloads_rev: 1,
+            filter_cache: MainWindowFilterCache::default(),
             filter: StatusFilter::All,
             type_filter: TypeFilter::All,
             query: String::new(),
@@ -583,7 +842,12 @@ impl PdmApp {
             active_dialog: None,
             dialog_just_opened: false,
             new_download,
+            pending_new_downloads: VecDeque::new(),
+            seen_request_ids: HashSet::new(),
+            next_submit_seq: 1,
             details: None,
+            app_update: AppUpdateState::Idle,
+            ws_listening: false,
             single_instance,
             tray: None,
             tray_initialized: false,
@@ -591,6 +855,8 @@ impl PdmApp {
             registered_shortcut: None,
             silent_start,
             initial_main_opened: false,
+            main_opened_once: false,
+            new_download_window_open: false,
             pending_open_main: false,
             pending_open_new_download: false,
             pending_close_new_download: false,
@@ -598,11 +864,50 @@ impl PdmApp {
             pending_close_details: false,
             pending_quit: false,
             last_speed_tick: Instant::now(),
-        }
+        };
+        app.ensure_icons_requested();
+        app
     }
 
     pub fn s(&self) -> &'static Strings {
         strings(self.lang)
+    }
+
+    pub fn download_index(&self, id: u64) -> Option<usize> {
+        if let Some(&idx) = self.id_to_index.get(&id) {
+            if self.downloads.get(idx).is_some_and(|d| d.id == id) {
+                return Some(idx);
+            }
+        }
+        self.downloads.iter().position(|d| d.id == id)
+    }
+
+    pub fn download_by_id(&self, id: u64) -> Option<&DownloadItem> {
+        self.download_index(id)
+            .and_then(|idx| self.downloads.get(idx))
+    }
+
+    pub fn refresh_main_filter_cache(&mut self) -> (FilterCounts, Vec<usize>, Vec<u64>) {
+        let (counts, indices, ids, dirty) = self.filter_cache.refresh(
+            &self.downloads,
+            self.downloads_rev,
+            self.filter,
+            self.type_filter,
+            &self.query,
+        );
+        if dirty {
+            self.selection.retain_visible(ids);
+        }
+        (counts, indices.to_vec(), ids.to_vec())
+    }
+
+    fn rebuild_download_index(&mut self) {
+        self.id_to_index.clear();
+        self.id_to_index.reserve(self.downloads.len());
+        for (idx, item) in self.downloads.iter().enumerate() {
+            self.id_to_index.insert(item.id, idx);
+        }
+        self.downloads_rev = self.downloads_rev.wrapping_add(1);
     }
 
     pub fn has_active_downloads(&self) -> bool {
@@ -610,27 +915,72 @@ impl PdmApp {
     }
 
     pub fn request_quit(&mut self) {
+        self.app_update.cleanup_staging_if_ready();
         self.pending_quit = true;
         self.sender.wake();
     }
 
     pub fn open_new_download_window(&mut self, initial_url: Option<String>) {
-        self.new_download = NewDownloadState::new(&self.settings);
+        let is_busy_open = (self.new_download_window_open || self.pending_open_new_download)
+            && (!self.new_download.url.is_empty() || self.new_download.submitting);
+        if is_busy_open {
+            if let Some(u) = initial_url.filter(|u| !u.is_empty()) {
+                self.pending_new_downloads
+                    .push_back(PendingDownloadRequest {
+                        url: u,
+                        ..Default::default()
+                    });
+            }
+            self.pending_open_new_download = true;
+            self.sender.wake();
+            return;
+        }
+        self.next_submit_seq = self.next_submit_seq.wrapping_add(1);
+        let mut st = NewDownloadState::new(&self.settings);
+        st.submit_seq = self.next_submit_seq;
         if let Some(u) = initial_url {
             if !u.is_empty() {
-                self.new_download.apply_url(u);
+                st.apply_url(u);
             }
         }
+        self.new_download = st;
         self.pending_open_new_download = true;
         self.sender.wake();
     }
 
     pub fn open_new_download_request(&mut self, req: PendingDownloadRequest) {
-        self.new_download = NewDownloadState::new(&self.settings);
-        self.new_download.apply_request(req);
-        self.pending_open_new_download = true;
-        desktop::activate_app();
-        self.sender.wake();
+        let window_busy = (self.new_download_window_open || self.pending_open_new_download)
+            && (!self.new_download.url.is_empty()
+                || self.new_download.submitting
+                || !self.pending_new_downloads.is_empty());
+        if enqueue_or_apply_new_download_request(
+            &mut self.new_download,
+            &mut self.pending_new_downloads,
+            &mut self.seen_request_ids,
+            &mut self.next_submit_seq,
+            &self.settings,
+            window_busy,
+            req,
+        ) {
+            self.pending_open_new_download = true;
+            desktop::activate_app();
+            self.sender.wake();
+        }
+    }
+
+    fn advance_or_close_new_download(&mut self) {
+        if advance_queued_new_download(
+            &mut self.new_download,
+            &mut self.pending_new_downloads,
+            &mut self.next_submit_seq,
+            &self.settings,
+        ) {
+            self.pending_open_new_download = true;
+            desktop::activate_app();
+            self.sender.wake();
+        } else {
+            self.close_new_download_window();
+        }
     }
 
     pub fn open_details_window(&mut self, id: u64) {
@@ -648,6 +998,7 @@ impl PdmApp {
     }
 
     pub fn close_new_download_window(&mut self) {
+        self.new_download.cancel_pending_probe();
         self.pending_close_new_download = true;
         self.sender.wake();
     }
@@ -690,6 +1041,7 @@ impl PdmApp {
         }
         self.new_download.submitting = true;
         self.new_download.submit_error = None;
+        let submit_seq = self.new_download.submit_seq;
         let filename = self.new_download.filename.clone();
         let save_path = self.new_download.save_path.clone();
         let proxy_name = self.new_download.proxy_name.clone();
@@ -711,7 +1063,10 @@ impl PdmApp {
                 )
                 .await
                 .map_err(|e| e.to_string());
-            sender.send(UiMsg::DownloadStartedFromDialog { result: res });
+            sender.send(UiMsg::DownloadStartedFromDialog {
+                submit_seq,
+                result: res,
+            });
         });
     }
 
@@ -859,7 +1214,10 @@ impl PdmApp {
         });
     }
 
-    pub fn spawn_update_check(&self, proxy_name: String) {
+    pub fn spawn_update_check(&mut self, proxy_name: String, silent: bool) {
+        if !self.app_update.begin_check(silent) {
+            return;
+        }
         let settings = self.settings_svc.clone();
         let network = self.network_svc.clone();
         let sender = self.sender.clone();
@@ -867,29 +1225,82 @@ impl PdmApp {
             let res = pdm_core::update::check_update(&settings, &network, &proxy_name, VERSION)
                 .await
                 .map_err(|e| e.to_string());
-            sender.send(UiMsg::UpdateCheckResult(res));
+            sender.send(UiMsg::UpdateCheckResult {
+                silent,
+                proxy_name,
+                result: res,
+            });
         });
     }
 
-    pub fn spawn_install_update(&self, url: String, asset_name: String, proxy_name: String) {
+    pub fn start_update_download(&mut self, proxy_override: Option<String>) {
+        let (asset_url, asset_name, proxy_name) =
+            match self.app_update.begin_download(proxy_override) {
+                Ok(parts) => parts,
+                Err(Some(release_url)) => {
+                    let _ = desktop::open_url(&release_url);
+                    return;
+                }
+                Err(None) => return,
+            };
+
         let settings = self.settings_svc.clone();
         let network = self.network_svc.clone();
         let sender = self.sender.clone();
         self.rt.spawn(async move {
             let progress_sender = sender.clone();
-            let res = crate::self_update::download_and_install_update(
+            let res = crate::self_update::download_and_stage_update(
                 &settings,
                 &network,
                 &proxy_name,
-                &url,
+                &asset_url,
                 &asset_name,
                 move |downloaded, total| {
-                    progress_sender.send(UiMsg::UpdateInstallProgress { downloaded, total });
+                    progress_sender.send(UiMsg::UpdateDownloadProgress { downloaded, total });
                 },
             )
             .await;
-            sender.send(UiMsg::UpdateInstallResult(res));
+            sender.send(UiMsg::UpdateStageResult(res));
         });
+    }
+
+    pub fn apply_ready_update_and_restart(&mut self) {
+        let state = std::mem::replace(&mut self.app_update, AppUpdateState::Idle);
+        let AppUpdateState::Ready {
+            info,
+            proxy_name,
+            staged,
+        } = state
+        else {
+            self.app_update = state;
+            return;
+        };
+        match staged.apply_and_relaunch() {
+            Ok(relaunch) => {
+                // Flush pending progress & logs and release single-instance lock
+                // BEFORE spawning the updated process so it opens a clean DB.
+                let _ = self.ledger.flush();
+                log::logger().flush();
+                self.single_instance = None;
+                if let Err(e) = relaunch.spawn() {
+                    self.app_update = AppUpdateState::Failed {
+                        info: Some(info),
+                        proxy_name,
+                        error: e,
+                    };
+                } else {
+                    self.pending_quit = true;
+                    self.sender.wake();
+                }
+            }
+            Err(e) => {
+                self.app_update = AppUpdateState::Failed {
+                    info: Some(info),
+                    proxy_name,
+                    error: e,
+                };
+            }
+        }
     }
 
     pub fn spawn_read_logs(&self, max_lines: usize) {
@@ -954,25 +1365,64 @@ impl PdmApp {
     }
 
     pub fn ensure_icons_requested(&mut self) {
+        let mut batch = Vec::new();
         for item in &self.downloads {
             if self.icon_cache.needs_fetch(item.id) {
                 self.icon_cache.mark_in_flight(item.id);
-                let req = IconBitmapCache::make_request(item);
-                let svc = self.file_icons.clone();
-                let sender = self.sender.clone();
-                self.rt.spawn_blocking(move || {
-                    let (id, key, png_bytes) = IconBitmapCache::load_png_blocking(&svc, &req);
-                    sender.send(UiMsg::IconLoaded { id, key, png_bytes });
-                });
+                batch.push(IconBitmapCache::make_request(item));
             }
         }
+        if batch.is_empty() {
+            return;
+        }
+        let svc = self.file_icons.clone();
+        let sender = self.sender.clone();
+        self.rt.spawn_blocking(move || {
+            let results: Vec<(u64, String, Arc<Vec<u8>>)> = batch
+                .iter()
+                .map(|req| IconBitmapCache::load_png_blocking(&svc, req))
+                .collect();
+            if !results.is_empty() {
+                sender.send(UiMsg::IconsLoaded(results));
+            }
+        });
     }
 
     fn reload_downloads_from_ledger(&mut self) {
         if let Ok(items) = self.ledger.list_items() {
             self.downloads = items;
+            self.rebuild_download_index();
             self.speed_tracker.update(&self.downloads);
             self.ensure_icons_requested();
+        }
+    }
+
+    fn upsert_download_from_ledger(&mut self, id: u64) {
+        match self.ledger.get_item(id) {
+            Ok(Some(fresh)) => {
+                if let Some(idx) = self.download_index(id) {
+                    self.downloads[idx] = fresh;
+                    self.speed_tracker.update_one(&self.downloads[idx]);
+                    self.downloads_rev = self.downloads_rev.wrapping_add(1);
+                } else {
+                    self.speed_tracker.update_one(&fresh);
+                    self.downloads.push(fresh);
+                    self.rebuild_download_index();
+                }
+                self.ensure_icons_requested();
+            }
+            Ok(None) => self.remove_download_local(id),
+            Err(_) => self.reload_downloads_from_ledger(),
+        }
+    }
+
+    fn remove_download_local(&mut self, id: u64) {
+        self.selection.remove_ids(&[id]);
+        self.icon_cache.invalidate(id);
+        self.speed_tracker.remove(id);
+        if let Some(idx) = self.download_index(id) {
+            self.downloads.remove(idx);
+            self.rebuild_download_index();
         }
     }
 
@@ -1042,48 +1492,46 @@ impl PdmApp {
             CoreEvent::BrowserDownloadUrl(req) => {
                 self.open_new_download_request(req);
             }
-            CoreEvent::DownloadCreated(_)
-            | CoreEvent::DownloadPaused(_)
-            | CoreEvent::DownloadResumed(_)
-            | CoreEvent::DownloadCancelled(_) => {
-                self.reload_downloads_from_ledger();
+            CoreEvent::DownloadCreated(id)
+            | CoreEvent::DownloadPaused(id)
+            | CoreEvent::DownloadResumed(id)
+            | CoreEvent::DownloadCancelled(id) => {
+                self.upsert_download_from_ledger(id);
             }
             CoreEvent::DownloadDeleted(id) => {
-                self.selection.remove_ids(&[id]);
-                self.icon_cache.invalidate(id);
-                self.reload_downloads_from_ledger();
+                self.remove_download_local(id);
             }
             CoreEvent::DownloadStarted(id) => {
-                self.reload_downloads_from_ledger();
+                self.upsert_download_from_ledger(id);
                 desktop::send_notification(s.notification.started, &format!("Download #{id}"));
             }
             CoreEvent::DownloadCompleted { id, file_name } => {
                 self.icon_cache.invalidate(id);
-                self.reload_downloads_from_ledger();
+                self.upsert_download_from_ledger(id);
                 desktop::send_notification(s.notification.completed, &file_name);
             }
-            CoreEvent::DownloadError { message, .. } => {
-                self.reload_downloads_from_ledger();
+            CoreEvent::DownloadError { id, message, .. } => {
+                self.upsert_download_from_ledger(id);
                 let preview: String = message.chars().take(100).collect();
                 desktop::send_notification(s.download_error.failed, &preview);
             }
             CoreEvent::DownloadProgress { id, .. }
             | CoreEvent::SegmentProgress { id, .. }
             | CoreEvent::PhaseChanged { id, .. } => {
-                let mut need_reload = false;
-                if let Some(item) = self.downloads.iter_mut().find(|d| d.id == id) {
-                    if !apply_live_progress_to_item(item, &event) {
+                if let Some(idx) = self.download_index(id) {
+                    let prev_status = self.downloads[idx].status.clone();
+                    let in_place_ok = apply_live_progress_to_item(&mut self.downloads[idx], &event);
+                    if !in_place_ok {
                         if let Ok(Some(fresh)) = self.ledger.get_item(id) {
-                            *item = fresh;
+                            self.downloads[idx] = fresh;
                         }
                     }
+                    if self.downloads[idx].status != prev_status {
+                        self.downloads_rev = self.downloads_rev.wrapping_add(1);
+                    }
+                    self.speed_tracker.update_one(&self.downloads[idx]);
                 } else {
-                    need_reload = true;
-                }
-                if need_reload {
-                    self.reload_downloads_from_ledger();
-                } else {
-                    self.speed_tracker.update(&self.downloads);
+                    self.upsert_download_from_ledger(id);
                 }
             }
         }
@@ -1095,11 +1543,15 @@ impl PdmApp {
                 UiMsg::Core(ev) => self.handle_core_event(ev),
                 UiMsg::DownloadsRefreshed(items) => {
                     self.downloads = items;
+                    self.rebuild_download_index();
                     self.speed_tracker.update(&self.downloads);
                     self.ensure_icons_requested();
                 }
-                UiMsg::IconLoaded { id, key, png_bytes } => {
-                    self.icon_cache.insert_png(id, key, &png_bytes);
+                UiMsg::IconsLoaded(batch) => {
+                    self.icon_cache.insert_batch(batch);
+                }
+                UiMsg::WsServerStatus(listening) => {
+                    self.ws_listening = listening;
                 }
                 UiMsg::ProbeResult {
                     seq,
@@ -1110,17 +1562,20 @@ impl PdmApp {
                         self.spawn_probe();
                     }
                 }
-                UiMsg::DownloadStartedFromDialog { result } => {
-                    self.new_download.submitting = false;
-                    match result {
-                        Ok(id) => {
-                            self.reload_downloads_from_ledger();
+                UiMsg::DownloadStartedFromDialog { submit_seq, result } => {
+                    let outcome = apply_submit_result(&mut self.new_download, submit_seq, result);
+                    match outcome {
+                        SubmitOutcome::Started {
+                            id,
+                            matched_current,
+                        } => {
+                            self.upsert_download_from_ledger(id);
                             self.open_details_window(id);
-                            self.close_new_download_window();
+                            if matched_current {
+                                self.advance_or_close_new_download();
+                            }
                         }
-                        Err(err) => {
-                            self.new_download.submit_error = Some(err);
-                        }
+                        SubmitOutcome::Failed | SubmitOutcome::Stale => {}
                     }
                 }
                 UiMsg::FolderPicked { target, path } => {
@@ -1160,48 +1615,29 @@ impl PdmApp {
                         );
                     }
                 }
-                UiMsg::UpdateCheckResult(res) => {
-                    if let Some(ActiveDialog::About(st)) = &mut self.active_dialog {
-                        st.checking = false;
-                        match res {
-                            Ok(info) => {
-                                st.update_info = Some(info);
-                                st.error = None;
-                            }
-                            Err(e) => {
-                                st.error = Some(e);
-                            }
-                        }
+                UiMsg::AutoCheckUpdate => {
+                    if matches!(
+                        self.app_update,
+                        AppUpdateState::Idle | AppUpdateState::UpToDate
+                    ) {
+                        let proxy = self.settings.default_proxy.clone();
+                        self.spawn_update_check(proxy, true);
                     }
                 }
-                UiMsg::UpdateInstallProgress { downloaded, total } => {
-                    if let Some(ActiveDialog::About(st)) = &mut self.active_dialog {
-                        st.install_progress = Some((downloaded, total));
-                    }
+                UiMsg::UpdateCheckResult {
+                    silent,
+                    proxy_name,
+                    result,
+                } => {
+                    self.app_update
+                        .apply_check_result(silent, proxy_name, result);
                 }
-                UiMsg::UpdateInstallResult(res) => match res {
-                    Ok(relaunch) => {
-                        // Release the OS single-instance lock BEFORE spawning the updated binary
-                        // so the new process acquires it immediately instead of forwarding back.
-                        self.single_instance = None;
-                        if let Err(e) = relaunch.spawn() {
-                            if let Some(ActiveDialog::About(st)) = &mut self.active_dialog {
-                                st.installing = false;
-                                st.install_progress = None;
-                                st.error = Some(e);
-                            }
-                        } else {
-                            self.request_quit();
-                        }
-                    }
-                    Err(e) => {
-                        if let Some(ActiveDialog::About(st)) = &mut self.active_dialog {
-                            st.installing = false;
-                            st.install_progress = None;
-                            st.error = Some(e);
-                        }
-                    }
-                },
+                UiMsg::UpdateDownloadProgress { downloaded, total } => {
+                    self.app_update.apply_download_progress(downloaded, total);
+                }
+                UiMsg::UpdateStageResult(res) => {
+                    self.app_update.apply_stage_result(res);
+                }
                 UiMsg::LogsLoaded(res) => {
                     if let Some(ActiveDialog::Log(st)) = &mut self.active_dialog {
                         st.loading = false;
@@ -1209,7 +1645,7 @@ impl PdmApp {
                     }
                 }
                 UiMsg::DetailsControlResult { id, result, .. } => {
-                    self.reload_downloads_from_ledger();
+                    self.upsert_download_from_ledger(id);
                     if let Some(d) = &mut self.details {
                         if d.download_id == id {
                             d.control_busy = None;
@@ -1225,7 +1661,10 @@ impl PdmApp {
                     switch_to_id,
                     error,
                 } => {
-                    self.reload_downloads_from_ledger();
+                    self.upsert_download_from_ledger(id);
+                    if let Some(new_id) = switch_to_id {
+                        self.upsert_download_from_ledger(new_id);
+                    }
                     if apply_details_action_result(
                         &mut self.details,
                         id,
@@ -1240,6 +1679,86 @@ impl PdmApp {
                     Some(r) => self.open_new_download_request(r),
                     None => self.open_new_download_window(None),
                 },
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubmitOutcome {
+    Started { id: u64, matched_current: bool },
+    Failed,
+    Stale,
+}
+
+/// Enqueue `req` when the New Download window is already busy/open, or load it directly
+/// into `current` otherwise. Deduplicates by `request_id` across the session.
+/// Returns `true` if the window should be opened/focused.
+fn enqueue_or_apply_new_download_request(
+    current: &mut NewDownloadState,
+    queue: &mut VecDeque<PendingDownloadRequest>,
+    seen_request_ids: &mut HashSet<String>,
+    next_submit_seq: &mut u64,
+    settings: &Settings,
+    window_busy: bool,
+    req: PendingDownloadRequest,
+) -> bool {
+    if !req.request_id.is_empty() && !seen_request_ids.insert(req.request_id.clone()) {
+        return false;
+    }
+    if window_busy {
+        queue.push_back(req);
+    } else {
+        *next_submit_seq = next_submit_seq.wrapping_add(1);
+        let mut st = NewDownloadState::new(settings);
+        st.submit_seq = *next_submit_seq;
+        st.apply_request(req);
+        *current = st;
+    }
+    true
+}
+
+/// Pop the next queued browser request into `current` with a fresh `submit_seq`.
+/// Returns `true` if a queued request was loaded, `false` if the queue was empty.
+fn advance_queued_new_download(
+    current: &mut NewDownloadState,
+    queue: &mut VecDeque<PendingDownloadRequest>,
+    next_submit_seq: &mut u64,
+    settings: &Settings,
+) -> bool {
+    let Some(next) = queue.pop_front() else {
+        return false;
+    };
+    *next_submit_seq = next_submit_seq.wrapping_add(1);
+    let mut st = NewDownloadState::new(settings);
+    st.submit_seq = *next_submit_seq;
+    st.apply_request(next);
+    *current = st;
+    true
+}
+
+/// Correlate an async `start_download` completion against `current.submit_seq` so a late
+/// response from an earlier form never clobbers or closes a newer request.
+fn apply_submit_result(
+    current: &mut NewDownloadState,
+    submit_seq: u64,
+    result: Result<u64, String>,
+) -> SubmitOutcome {
+    let matched_current = submit_seq == current.submit_seq;
+    if matched_current {
+        current.submitting = false;
+    }
+    match result {
+        Ok(id) => SubmitOutcome::Started {
+            id,
+            matched_current,
+        },
+        Err(err) => {
+            if matched_current {
+                current.submit_error = Some(err);
+                SubmitOutcome::Failed
+            } else {
+                SubmitOutcome::Stale
             }
         }
     }
@@ -1398,13 +1917,34 @@ impl App for PdmApp {
             }
         }
 
+        // Detect user closing the New Download window (e.g. via OS × button):
+        // cancel any pending debounced probe and advance to the next queued request if any.
+        let new_dl_win = window_new_download();
+        let new_dl_is_open = app.windows().contains(&new_dl_win);
+        if self.new_download_window_open && !new_dl_is_open && !self.pending_open_new_download {
+            self.new_download.cancel_pending_probe();
+            self.new_download_window_open = false;
+            if advance_queued_new_download(
+                &mut self.new_download,
+                &mut self.pending_new_downloads,
+                &mut self.next_submit_seq,
+                &self.settings,
+            ) {
+                self.pending_open_new_download = true;
+            }
+        } else {
+            self.new_download_window_open = new_dl_is_open;
+        }
+
         // Drain async/core channel
         self.drain_messages();
 
-        // Fire debounced probe if due
-        if let Some(due) = self.new_download.probe_due_at {
-            if Instant::now() >= due {
-                self.spawn_probe();
+        // Fire debounced probe only while the New Download window is open
+        if self.new_download_window_open {
+            if let Some(due) = self.new_download.probe_due_at {
+                if Instant::now() >= due {
+                    self.spawn_probe();
+                }
             }
         }
 
@@ -1416,6 +1956,7 @@ impl App for PdmApp {
 
         // Apply queued window/app operations
         if std::mem::take(&mut self.pending_quit) {
+            self.app_update.cleanup_staging_if_ready();
             let _ = self.ledger.flush();
             log::logger().flush();
             app.quit();
@@ -1427,7 +1968,11 @@ impl App for PdmApp {
                 app.focus_window_with_token(Window::MAIN, focus_token.as_deref());
             } else {
                 app.open_window(Window::MAIN, main_window_options(self.lang));
-                self.reload_downloads_from_ledger();
+                if self.main_opened_once {
+                    self.reload_downloads_from_ledger();
+                } else {
+                    self.main_opened_once = true;
+                }
             }
         }
 
@@ -1438,9 +1983,12 @@ impl App for PdmApp {
             } else {
                 app.open_window(w, new_download_window_options(self.s().new_download.title));
             }
+            self.new_download_window_open = true;
         }
 
         if std::mem::take(&mut self.pending_close_new_download) {
+            self.new_download.cancel_pending_probe();
+            self.new_download_window_open = false;
             app.close_window(window_new_download());
         }
 
@@ -1453,9 +2001,7 @@ impl App for PdmApp {
                 // so last_applied_height matches the real OS window size.
                 self.details = Some(DetailsWindowState::new(id));
                 let title = self
-                    .downloads
-                    .iter()
-                    .find(|d| d.id == id)
+                    .download_by_id(id)
                     .map(|d| d.file_name.as_str())
                     .filter(|n| !n.is_empty())
                     .unwrap_or(self.s().properties.title);
@@ -1470,6 +2016,7 @@ impl App for PdmApp {
 
         // If no tray is available and every window closed, quit cleanly.
         if self.tray.is_none() && self.initial_main_opened && app.windows().is_empty() {
+            self.app_update.cleanup_staging_if_ready();
             let _ = self.ledger.flush();
             log::logger().flush();
             app.quit();
@@ -1485,6 +2032,12 @@ impl App for PdmApp {
         } else if win == window_details() {
             crate::ui::details::render(self, ui);
         }
+    }
+}
+
+impl Drop for PdmApp {
+    fn drop(&mut self) {
+        self.app_update.cleanup_staging_if_ready();
     }
 }
 
@@ -1635,5 +2188,324 @@ mod tests {
 
         let should_close_20 = apply_details_action_result(&mut details, 20, true, None, None);
         assert!(should_close_20);
+    }
+
+    fn sample_update_info(has_update: bool, with_recommended: bool) -> UpdateInfo {
+        let assets = if with_recommended {
+            vec![pdm_core::update::AssetInfo {
+                name: "proxydownloadmanager-linux-amd64.tar.gz".into(),
+                url: "https://github.com/example/releases/download/v0.25.0/pdm.tar.gz".into(),
+                recommended: true,
+            }]
+        } else {
+            vec![pdm_core::update::AssetInfo {
+                name: "source.zip".into(),
+                url: "https://github.com/example/releases/download/v0.25.0/source.zip".into(),
+                recommended: false,
+            }]
+        };
+        UpdateInfo {
+            has_update,
+            current_version: "0.24.4".into(),
+            latest_version: "0.25.0".into(),
+            release_notes: "Highlights".into(),
+            release_url: "https://github.com/example/releases/tag/v0.25.0".into(),
+            assets,
+        }
+    }
+
+    fn dummy_staged_update() -> crate::self_update::StagedUpdate {
+        crate::self_update::StagedUpdate {
+            payload: crate::self_update::StagedPayload::Binary {
+                current_exe: std::path::PathBuf::from("/nonexistent/cur"),
+                staged_binary: std::path::PathBuf::from("/nonexistent/new"),
+                expected_magic: b"\x7fELF",
+                cleanup_dir: None,
+            },
+        }
+    }
+
+    #[test]
+    fn update_choose_direct_vs_proxy_from_available() {
+        let mut st = AppUpdateState::Idle;
+        assert!(st.begin_check(true));
+        st.apply_check_result(
+            true,
+            "Tokyo-SOCKS5".into(),
+            Ok(sample_update_info(true, true)),
+        );
+        assert!(matches!(
+            &st,
+            AppUpdateState::Available { proxy_name, .. } if proxy_name == "Tokyo-SOCKS5"
+        ));
+
+        // User picks Direct download from dropdown (explicit empty proxy_name)
+        let (url, name, via) = st.begin_download(Some(String::new())).unwrap();
+        assert!(url.ends_with("pdm.tar.gz"));
+        assert_eq!(name, "proxydownloadmanager-linux-amd64.tar.gz");
+        assert_eq!(via, "");
+        assert!(matches!(
+            &st,
+            AppUpdateState::Downloading { proxy_name, percent: 0, .. } if proxy_name.is_empty()
+        ));
+
+        // Progress updates and reaches 50%, then 100%
+        st.apply_download_progress(3_750_000, 7_500_000);
+        assert!(matches!(
+            &st,
+            AppUpdateState::Downloading { percent: 50, .. }
+        ));
+        st.apply_download_progress(8_000_000, 7_500_000);
+        assert!(matches!(
+            &st,
+            AppUpdateState::Downloading { percent: 100, .. }
+        ));
+    }
+
+    #[test]
+    fn update_retry_switches_from_direct_to_proxy_and_stages_ready() {
+        let mut st = AppUpdateState::Available {
+            info: sample_update_info(true, true),
+            proxy_name: String::new(),
+        };
+        // Start via Direct
+        let (_, _, via1) = st.begin_download(Some(String::new())).unwrap();
+        assert_eq!(via1, "");
+
+        // Direct download fails (e.g. GitHub blocked)
+        st.apply_stage_result(Err("connection reset".into()));
+        assert!(matches!(
+            &st,
+            AppUpdateState::Failed {
+                info: Some(_),
+                proxy_name,
+                error,
+            } if proxy_name.is_empty() && error == "connection reset"
+        ));
+
+        // User clicks [Retry] pill and switches to Tokyo-SOCKS5
+        let (_, _, via2) = st.begin_download(Some("Tokyo-SOCKS5".into())).unwrap();
+        assert_eq!(via2, "Tokyo-SOCKS5");
+        assert!(matches!(
+            &st,
+            AppUpdateState::Downloading { proxy_name, .. } if proxy_name == "Tokyo-SOCKS5"
+        ));
+
+        // Download succeeds -> Ready (preserves proxy_name)
+        st.apply_stage_result(Ok(dummy_staged_update()));
+        assert!(matches!(
+            &st,
+            AppUpdateState::Ready { proxy_name, .. } if proxy_name == "Tokyo-SOCKS5"
+        ));
+        assert_eq!(st.active_proxy_name(), Some("Tokyo-SOCKS5"));
+        // Cannot start another check or download once Ready
+        assert!(!st.begin_check(false));
+        assert_eq!(st.begin_download(Some(String::new())), Err(None));
+    }
+
+    #[test]
+    fn update_silent_vs_manual_check_error_handling() {
+        // Silent check error from Idle quietly returns to Idle (no red error pill)
+        let mut st = AppUpdateState::Idle;
+        assert!(st.begin_check(true));
+        assert!(matches!(st, AppUpdateState::Checking { silent: true }));
+        st.apply_check_result(true, String::new(), Err("network offline".into()));
+        assert!(matches!(st, AppUpdateState::Idle));
+
+        // Manual check error surfaces Failed { info: None } for About dialog
+        assert!(st.begin_check(false));
+        assert!(matches!(st, AppUpdateState::Checking { silent: false }));
+        st.apply_check_result(false, "US-HTTP".into(), Err("403 rate limited".into()));
+        assert!(matches!(
+            &st,
+            AppUpdateState::Failed {
+                info: None,
+                proxy_name,
+                error,
+            } if proxy_name == "US-HTTP" && error == "403 rate limited"
+        ));
+
+        // Silent check failure while already Available must NOT clobber Available
+        let mut avail = AppUpdateState::Available {
+            info: sample_update_info(true, true),
+            proxy_name: "Tokyo-SOCKS5".into(),
+        };
+        assert!(avail.begin_check(true));
+        avail.apply_check_result(true, "Tokyo-SOCKS5".into(), Err("timeout".into()));
+        assert!(matches!(avail, AppUpdateState::Available { .. }));
+    }
+
+    #[test]
+    fn update_download_without_recommended_asset_returns_release_url() {
+        let mut st = AppUpdateState::Available {
+            info: sample_update_info(true, false),
+            proxy_name: String::new(),
+        };
+        assert_eq!(
+            st.begin_download(Some("Tokyo-SOCKS5".into())),
+            Err(Some(
+                "https://github.com/example/releases/tag/v0.25.0".into()
+            ))
+        );
+        // State stays Available
+        assert!(matches!(st, AppUpdateState::Available { .. }));
+    }
+
+    #[test]
+    fn update_cleanup_staging_if_ready_removes_staged_file_on_quit() {
+        let tmp =
+            std::env::temp_dir().join(format!("pdm_update_cleanup_quit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let staged_file = tmp.join(".proxydm-update-staged.download");
+        std::fs::write(&staged_file, b"payload").unwrap();
+        assert!(staged_file.exists());
+
+        let mut st = AppUpdateState::Ready {
+            info: sample_update_info(true, true),
+            proxy_name: String::new(),
+            staged: crate::self_update::StagedUpdate {
+                payload: crate::self_update::StagedPayload::Binary {
+                    current_exe: tmp.join("app"),
+                    staged_binary: staged_file.clone(),
+                    expected_magic: b"\x7fELF",
+                    cleanup_dir: None,
+                },
+            },
+        };
+        st.cleanup_staging_if_ready();
+        assert!(matches!(st, AppUpdateState::Idle));
+        assert!(!staged_file.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dual_browser_requests_queue_in_fifo_order_and_deduplicate_request_ids() {
+        let settings = Settings::default();
+        let mut current = NewDownloadState::new(&settings);
+        let mut queue = VecDeque::new();
+        let mut seen = HashSet::new();
+        let mut next_seq = 0u64;
+
+        let req1 = PendingDownloadRequest {
+            request_id: "req-1".into(),
+            url: "https://cdn.example/video.mp4".into(),
+            filename: "video.mp4".into(),
+            ..Default::default()
+        };
+        let req2 = PendingDownloadRequest {
+            request_id: "req-2".into(),
+            url: "https://cdn.example/audio.m4a".into(),
+            filename: "audio.m4a".into(),
+            ..Default::default()
+        };
+
+        // Request #1 arrives while window is closed -> loads immediately
+        assert!(enqueue_or_apply_new_download_request(
+            &mut current,
+            &mut queue,
+            &mut seen,
+            &mut next_seq,
+            &settings,
+            false,
+            req1.clone(),
+        ));
+        assert_eq!(current.url, "https://cdn.example/video.mp4");
+        assert_eq!(current.submit_seq, 1);
+        assert!(queue.is_empty());
+
+        // Request #2 arrives while window is open -> enqueued without clobbering #1
+        assert!(enqueue_or_apply_new_download_request(
+            &mut current,
+            &mut queue,
+            &mut seen,
+            &mut next_seq,
+            &settings,
+            true,
+            req2,
+        ));
+        assert_eq!(current.url, "https://cdn.example/video.mp4");
+        assert_eq!(queue.len(), 1);
+
+        // Duplicate request_id #1 is ignored even after #2 arrives
+        assert!(!enqueue_or_apply_new_download_request(
+            &mut current,
+            &mut queue,
+            &mut seen,
+            &mut next_seq,
+            &settings,
+            true,
+            req1,
+        ));
+        assert_eq!(queue.len(), 1);
+
+        // Submitting #1 advances smoothly to #2 with a fresh submit_seq
+        assert!(advance_queued_new_download(
+            &mut current,
+            &mut queue,
+            &mut next_seq,
+            &settings,
+        ));
+        assert_eq!(current.url, "https://cdn.example/audio.m4a");
+        assert_eq!(current.submit_seq, 2);
+        assert!(queue.is_empty());
+
+        // No more queued requests
+        assert!(!advance_queued_new_download(
+            &mut current,
+            &mut queue,
+            &mut next_seq,
+            &settings,
+        ));
+    }
+
+    #[test]
+    fn stale_submit_result_does_not_close_or_clobber_newer_new_download_form() {
+        let settings = Settings::default();
+        let mut current = NewDownloadState::new(&settings);
+        current.submit_seq = 2;
+        current.url = "https://cdn.example/second.zip".into();
+        current.submitting = false;
+
+        // Late Ok(id=42) from seq 1 must report matched_current=false
+        assert_eq!(
+            apply_submit_result(&mut current, 1, Ok(42)),
+            SubmitOutcome::Started {
+                id: 42,
+                matched_current: false,
+            }
+        );
+        assert!(current.submit_error.is_none());
+
+        // Late Err from seq 1 must NOT overwrite seq 2's submit_error
+        assert_eq!(
+            apply_submit_result(&mut current, 1, Err("old timeout".into())),
+            SubmitOutcome::Stale
+        );
+        assert!(current.submit_error.is_none());
+
+        // Matching seq 2 Ok clears submitting and signals matched_current=true
+        current.submitting = true;
+        assert_eq!(
+            apply_submit_result(&mut current, 2, Ok(43)),
+            SubmitOutcome::Started {
+                id: 43,
+                matched_current: true,
+            }
+        );
+        assert!(!current.submitting);
+    }
+
+    #[test]
+    fn cancel_pending_probe_stops_debounced_probe_on_close() {
+        let mut st = NewDownloadState::new(&Settings::default());
+        st.apply_url("https://example.com/archive.tar.gz".into());
+        assert!(st.probe_due_at.is_some());
+        let old_seq = st.probe_seq;
+        st.cancel_pending_probe();
+        assert!(st.probe_due_at.is_none());
+        assert!(!st.probing);
+        assert_ne!(st.probe_seq, old_seq);
     }
 }

@@ -1,9 +1,8 @@
 use crate::app::{
-    AboutDialogState, ActiveDialog, ExtensionDialogState, LogDialogState, PdmApp,
+    AboutDialogState, ActiveDialog, AppUpdateState, ExtensionDialogState, LogDialogState, PdmApp,
     SettingsDialogState, VERSION,
 };
 use crate::desktop;
-use crate::model::filter::{apply_filter, filter_counts};
 use crate::model::format::{
     failure_text, format_bytes, format_rate_limit, format_size_cell, is_active_status, is_failed,
     status_label,
@@ -12,8 +11,10 @@ use crate::model::progress::overall_percent;
 use crate::model::speed::compute_eta;
 use crate::model::url::{StatusFilter, TypeFilter};
 use crate::ui::theme;
-use cpui::{IconName, Style, Ui};
-use pdm_core::types::{DownloadItem, DownloadStatus};
+use cpui::{Align, IconName, LineCap, Path, Side, StrokeStyle, Style, Ui};
+use pdm_core::types::{DownloadItem, DownloadStatus, ProxyConfig};
+use std::collections::HashMap;
+use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Duration;
 
 const COL_CHECK_W: f32 = 30.0;
@@ -47,38 +48,32 @@ enum RowAction {
 }
 
 pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
-    app.ensure_icons_requested();
     if app.has_active_downloads() {
         ui.request_repaint_after(Duration::from_secs(1));
     }
 
     let s = app.s();
-    let counts = filter_counts(&app.downloads);
-    let filtered_ids: Vec<u64> =
-        apply_filter(&app.downloads, app.filter, &app.query, app.type_filter)
-            .into_iter()
-            .map(|d| d.id)
-            .collect();
-    // Prune any selection that is no longer visible under the active filter/search/type
-    app.selection.retain_visible(&filtered_ids);
+    let (counts, filtered_indices, filtered_ids) = app.refresh_main_filter_cache();
 
-    let has_downloading_selected = app
-        .downloads
-        .iter()
-        .any(|d| app.selection.contains(d.id) && is_active_status(&d.status));
-    let has_paused_selected = app
-        .downloads
-        .iter()
-        .any(|d| app.selection.contains(d.id) && matches!(d.status, DownloadStatus::Paused));
+    let mut has_downloading_selected = false;
+    let mut has_paused_selected = false;
+    let mut total_bps: u64 = 0;
+    for d in &app.downloads {
+        let active = is_active_status(&d.status);
+        if active {
+            if let Some(sp) = app.speed_tracker.speed(d.id) {
+                total_bps = total_bps.saturating_add(sp.bps);
+            }
+        }
+        if app.selection.contains(d.id) {
+            if active {
+                has_downloading_selected = true;
+            } else if matches!(d.status, DownloadStatus::Paused) {
+                has_paused_selected = true;
+            }
+        }
+    }
     let has_deletable = !app.selection.is_empty();
-
-    let total_bps: u64 = app
-        .downloads
-        .iter()
-        .filter(|d| is_active_status(&d.status))
-        .filter_map(|d| app.speed_tracker.speed(d.id))
-        .map(|sp| sp.bps)
-        .sum();
 
     let mut open_new = false;
     let mut resume_selected = false;
@@ -90,6 +85,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     let mut open_about = false;
     let mut quit_clicked = false;
     let mut new_global_rate: Option<u64> = None;
+    let mut update_pill_action: Option<UpdatePillAction> = None;
 
     let bar = ui.title_bar_insets();
     let left_inset = (bar.left - theme::ISLAND_MARGIN).max(12.0);
@@ -285,14 +281,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
             });
 
             // ── 3. Download Table (Winc clean list with rounded inset rows) ─
-            let filtered_ids: Vec<u64> =
-                apply_filter(&app.downloads, app.filter, &app.query, app.type_filter)
-                    .into_iter()
-                    .map(|d| d.id)
-                    .collect();
-            app.selection.retain_visible(&filtered_ids);
-
-            if filtered_ids.is_empty() {
+            if filtered_indices.is_empty() {
                 let msg = if app.downloads.is_empty() {
                     s.download_table.empty
                 } else {
@@ -362,10 +351,11 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                 ui.scroll().w_fill().h_fill().children(|ui| {
                     ui.container(Style::column().w_fill().py(4).px(6).gap(1))
                         .children(|ui| {
-                            for &id in &filtered_ids {
-                                let Some(item) = app.downloads.iter().find(|d| d.id == id) else {
+                            for &idx in &filtered_indices {
+                                let Some(item) = app.downloads.get(idx) else {
                                     continue;
                                 };
+                                let id = item.id;
                                 let selected = app.selection.contains(id);
                                 let speed_info = app.speed_tracker.speed(id);
                                 let bitmap = app.icon_cache.get(id);
@@ -439,14 +429,27 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
             .tabular_nums(true)
             .text_color(theme::MUTED_FG);
 
-            ui.container(Style::row().items_center().gap(5))
-                .children(|ui| {
-                    ui.container(Style::row().w(6).h(6).rounded(3).bg(theme::SUCCESS));
+            let (_, ws_resp) = ui
+                .container(Style::row().items_center().gap(5))
+                .children_with_response(|ui| {
+                    let dot_color = if app.ws_listening {
+                        theme::SUCCESS
+                    } else {
+                        theme::DANGER
+                    };
+                    ui.container(Style::row().w(6).h(6).rounded(3).bg(dot_color));
                     ui.text("127.0.0.1:18999")
                         .text_size(11)
                         .tabular_nums(true)
-                        .text_color(theme::DIM_FG);
+                        .text_color(if app.ws_listening {
+                            theme::DIM_FG
+                        } else {
+                            theme::DANGER
+                        });
                 });
+            if !app.ws_listening {
+                ui.tooltip(&ws_resp, s.status.ws_offline);
+            }
 
             ui.spacer();
 
@@ -490,6 +493,18 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                 .tabular_nums(true)
                 .text_color(speed_color);
 
+            // Winc-style status bar update pill:
+            // [↓ 更新] -> click picker (Direct / Proxies / View details) -> [◯ 42%] -> [↻ 重启更新]
+            if let Some(act) = render_status_update_pill(
+                ui,
+                &app.app_update,
+                &app.settings.proxies,
+                &app.settings.default_proxy,
+                s,
+            ) {
+                update_pill_action = Some(act);
+            }
+
             ui.text(format!("v{VERSION}"))
                 .text_size(10.5)
                 .tabular_nums(true)
@@ -501,7 +516,16 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         });
     });
 
-    // Apply toolbar actions after layout borrow completes
+    // Apply toolbar & status bar actions after layout borrow completes
+    if let Some(act) = update_pill_action {
+        match act {
+            UpdatePillAction::StartDownload { proxy_name } => {
+                app.start_update_download(Some(proxy_name));
+            }
+            UpdatePillAction::Restart => app.apply_ready_update_and_restart(),
+            UpdatePillAction::OpenAbout => open_about = true,
+        }
+    }
     if let Some(bps) = new_global_rate {
         app.set_global_rate_limit(bps);
     }
@@ -555,7 +579,20 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         }));
     }
     if open_about {
-        app.open_dialog(ActiveDialog::About(AboutDialogState::default()));
+        let is_valid = |p: &str| p.is_empty() || app.settings.proxies.contains_key(p);
+        let proxy_name = app
+            .app_update
+            .active_proxy_name()
+            .filter(|p| is_valid(p))
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if is_valid(&app.settings.default_proxy) {
+                    app.settings.default_proxy.clone()
+                } else {
+                    String::new()
+                }
+            });
+        app.open_dialog(ActiveDialog::About(AboutDialogState { proxy_name }));
     }
     if quit_clicked {
         app.request_quit();
@@ -829,4 +866,254 @@ fn type_filter_label(kind: TypeFilter, s: &crate::i18n::Strings) -> &'static str
         TypeFilter::Document => s.sidebar.type_document,
         TypeFilter::Other => s.sidebar.type_other,
     }
+}
+
+#[derive(Debug, Clone)]
+enum UpdatePillAction {
+    StartDownload { proxy_name: String },
+    Restart,
+    OpenAbout,
+}
+
+/// Winc-style status bar update pill (bottom-right on `#E9EBEF`):
+/// - `Available`: soft blue pill `[ ↓ 更新 ]`, click opens Direct / Proxy picker dropdown
+/// - `Downloading`: soft blue pill `[ ◯ 42% ]` with circular progress ring & route tooltip
+/// - `Ready`: solid blue pill `[ ↻ 重启更新 ]`, click swaps & relaunches
+/// - `Failed` (with release info): soft red pill `[ ↻ 重试 ]`, click opens same Direct / Proxy picker
+fn render_status_update_pill(
+    ui: &mut Ui<'_>,
+    state: &AppUpdateState,
+    proxies: &HashMap<String, ProxyConfig>,
+    default_proxy: &str,
+    s: &crate::i18n::Strings,
+) -> Option<UpdatePillAction> {
+    match state {
+        AppUpdateState::Available { info, .. } => {
+            let tip = s
+                .about
+                .status_update_tip
+                .replace("{v}", &info.latest_version);
+            let (_, resp) = ui
+                .container(
+                    Style::row()
+                        .h(20)
+                        .items_center()
+                        .gap(4)
+                        .px(7)
+                        .rounded(5)
+                        .bg(theme::PRIMARY.alpha(0.14)),
+                )
+                .hover(|st| st.bg(theme::PRIMARY.alpha(0.22)))
+                .children_with_response(|ui| {
+                    ui.icon(IconName::DownloadLine)
+                        .size(11)
+                        .text_color(theme::PRIMARY);
+                    ui.text(s.about.status_update)
+                        .text_size(11)
+                        .font_medium()
+                        .text_color(theme::PRIMARY);
+                });
+            let header = s
+                .about
+                .update_menu_header
+                .replace("{v}", &info.latest_version);
+            let (menu_open, action) =
+                render_update_picker_menu(ui, &resp, &header, proxies, default_proxy, s);
+            if !menu_open {
+                ui.tooltip(&resp, &tip);
+            }
+            action
+        }
+        AppUpdateState::Downloading {
+            info,
+            proxy_name,
+            downloaded,
+            total,
+            percent,
+        } => {
+            let pct = *percent;
+            let via = if proxy_name.is_empty() {
+                s.new_download.direct
+            } else {
+                proxy_name.as_str()
+            };
+            let tip = s
+                .about
+                .status_downloading_tip
+                .replace("{v}", &info.latest_version)
+                .replace("{via}", via)
+                .replace("{done}", &format_bytes(*downloaded))
+                .replace(
+                    "{total}",
+                    &if *total > 0 {
+                        format_bytes(*total)
+                    } else {
+                        "—".to_string()
+                    },
+                );
+            let (_, resp) = ui
+                .container(
+                    Style::row()
+                        .h(20)
+                        .min_w(54)
+                        .items_center()
+                        .gap(5)
+                        .px(7)
+                        .rounded(5)
+                        .bg(theme::PRIMARY.alpha(0.14)),
+                )
+                .children_with_response(|ui| {
+                    draw_progress_ring(ui, pct);
+                    ui.text(format!("{pct}%"))
+                        .text_size(11)
+                        .font_medium()
+                        .tabular_nums(true)
+                        .text_color(theme::PRIMARY);
+                });
+            ui.tooltip(&resp, &tip);
+            None
+        }
+        AppUpdateState::Ready { info, .. } => {
+            let tip = s
+                .about
+                .status_ready_tip
+                .replace("{v}", &info.latest_version);
+            let (_, resp) = ui
+                .container(
+                    Style::row()
+                        .h(20)
+                        .items_center()
+                        .gap(4)
+                        .px(8)
+                        .rounded(5)
+                        .bg(theme::PRIMARY),
+                )
+                .hover(|st| st.bg(theme::PRIMARY.mix(theme::FG, 0.12)))
+                .children_with_response(|ui| {
+                    ui.icon(IconName::Refresh)
+                        .size(11)
+                        .text_color(theme::PRIMARY_FG);
+                    ui.text(s.about.status_restart)
+                        .text_size(11)
+                        .font_medium()
+                        .text_color(theme::PRIMARY_FG);
+                });
+            ui.tooltip(&resp, &tip);
+            resp.clicked().then_some(UpdatePillAction::Restart)
+        }
+        AppUpdateState::Failed {
+            info: Some(info),
+            error,
+            ..
+        } => {
+            let (_, resp) = ui
+                .container(
+                    Style::row()
+                        .h(20)
+                        .items_center()
+                        .gap(4)
+                        .px(7)
+                        .rounded(5)
+                        .bg(theme::DANGER.alpha(0.18)),
+                )
+                .hover(|st| st.bg(theme::DANGER.alpha(0.27)))
+                .children_with_response(|ui| {
+                    ui.icon(IconName::Refresh)
+                        .size(11)
+                        .text_color(theme::DANGER);
+                    ui.text(s.about.status_retry)
+                        .text_size(11)
+                        .font_medium()
+                        .text_color(theme::DANGER);
+                });
+            let header = s
+                .about
+                .update_retry_header
+                .replace("{v}", &info.latest_version);
+            let (menu_open, action) =
+                render_update_picker_menu(ui, &resp, &header, proxies, default_proxy, s);
+            if !menu_open {
+                ui.tooltip(&resp, error);
+            }
+            action
+        }
+        _ => None,
+    }
+}
+
+/// Shared Direct / Proxy dropdown picker attached to the status bar update/retry pill.
+/// Returns `(menu_is_open, chosen_action)`.
+fn render_update_picker_menu(
+    ui: &mut Ui<'_>,
+    trigger: &cpui::Response,
+    header: &str,
+    proxies: &HashMap<String, ProxyConfig>,
+    default_proxy: &str,
+    s: &crate::i18n::Strings,
+) -> (bool, Option<UpdatePillAction>) {
+    let mut action: Option<UpdatePillAction> = None;
+    let open = ui
+        .dropdown_menu(trigger)
+        .side(Side::Top)
+        .align(Align::End)
+        .children(|ui| {
+            ui.menu_label(header);
+            if ui
+                .menu_item(s.about.update_direct)
+                .icon(IconName::DownloadLine)
+                .clicked()
+            {
+                action = Some(UpdatePillAction::StartDownload {
+                    proxy_name: String::new(),
+                });
+            }
+
+            let mut proxy_names: Vec<&str> = proxies.keys().map(String::as_str).collect();
+            proxy_names.sort_unstable();
+            for name in proxy_names {
+                let label = if !default_proxy.is_empty() && name == default_proxy {
+                    s.about.update_proxy_default.replace("{name}", name)
+                } else {
+                    name.to_string()
+                };
+                if ui.menu_item(label).icon(IconName::Globe).clicked() {
+                    action = Some(UpdatePillAction::StartDownload {
+                        proxy_name: name.to_string(),
+                    });
+                }
+            }
+
+            ui.menu_separator();
+            if ui
+                .menu_item(s.about.update_view_details)
+                .icon(IconName::Info)
+                .clicked()
+            {
+                action = Some(UpdatePillAction::OpenAbout);
+            }
+        })
+        .is_some();
+    (open, action)
+}
+
+/// 12×12 Winc-style circular progress ring drawn on a CPUI canvas.
+fn draw_progress_ring(ui: &mut Ui<'_>, percent: u8) {
+    let frac = (percent as f32 / 100.0).clamp(0.0, 1.0);
+    ui.canvas(12, 12).paint(move |p| {
+        let center = (6.0, 6.0);
+        let radius = 4.4;
+        // Track ring
+        p.circle(center, radius, 1.5, theme::PRIMARY.alpha(0.25));
+        // Clockwise progress arc starting from 12 o'clock
+        if frac > 0.005 {
+            let sweep = (TAU * frac).min(TAU - 0.001);
+            let mut path = Path::new();
+            path.arc(center, radius, -FRAC_PI_2, -FRAC_PI_2 + sweep);
+            p.stroke_path(
+                &path,
+                StrokeStyle::new(1.6).cap(LineCap::Round),
+                theme::PRIMARY,
+            );
+        }
+    });
 }

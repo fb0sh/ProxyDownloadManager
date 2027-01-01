@@ -1,4 +1,4 @@
-use crate::self_update::RelaunchTarget;
+use crate::self_update::StagedUpdate;
 use cpui::Waker;
 use pdm_core::event_bus::CoreEvent;
 use pdm_core::types::{DownloadItem, PendingDownloadRequest, ProbeInfo};
@@ -24,19 +24,17 @@ pub enum DetailsControlKind {
 pub enum UiMsg {
     Core(CoreEvent),
     DownloadsRefreshed(Vec<DownloadItem>),
-    IconLoaded {
-        id: u64,
-        key: String,
-        png_bytes: Arc<Vec<u8>>,
-    },
+    IconsLoaded(Vec<(u64, String, Arc<Vec<u8>>)>),
     ProbeResult {
         seq: u64,
         probe_key: String,
         result: Result<ProbeInfo, String>,
     },
     DownloadStartedFromDialog {
+        submit_seq: u64,
         result: Result<u64, String>,
     },
+    WsServerStatus(bool),
     FolderPicked {
         target: FolderPickerTarget,
         path: Option<String>,
@@ -47,12 +45,17 @@ pub enum UiMsg {
         latency_ms: u64,
         error: Option<String>,
     },
-    UpdateCheckResult(Result<UpdateInfo, String>),
-    UpdateInstallProgress {
+    AutoCheckUpdate,
+    UpdateCheckResult {
+        silent: bool,
+        proxy_name: String,
+        result: Result<UpdateInfo, String>,
+    },
+    UpdateDownloadProgress {
         downloaded: u64,
         total: u64,
     },
-    UpdateInstallResult(Result<RelaunchTarget, String>),
+    UpdateStageResult(Result<StagedUpdate, String>),
     LogsLoaded(Result<Vec<String>, String>),
     DetailsControlResult {
         id: u64,

@@ -51,42 +51,59 @@ impl SpeedTracker {
         self.update_at(items, now_ms);
     }
 
-    pub fn update_at(&mut self, items: &[DownloadItem], now_ms: u128) {
-        let mut live_ids = HashSet::new();
-        for item in items {
-            if !is_active_status(&item.status) {
-                self.samples.remove(&item.id);
-                self.prev_bps.remove(&item.id);
-                continue;
+    /// O(1) incremental update for a single download progress/phase tick (avoids scanning all N items).
+    pub fn update_one(&mut self, item: &DownloadItem) {
+        let now_ms = self.epoch.elapsed().as_millis();
+        self.update_one_at(item, now_ms);
+    }
+
+    pub fn update_one_at(&mut self, item: &DownloadItem, now_ms: u128) {
+        if !is_active_status(&item.status) {
+            self.samples.remove(&item.id);
+            self.prev_bps.remove(&item.id);
+            return;
+        }
+        let q = self.samples.entry(item.id).or_default();
+        let should_push = match q.back() {
+            None => true,
+            Some(last) => {
+                item.downloaded != last.downloaded
+                    || now_ms.saturating_sub(last.time_ms) >= SAMPLE_MIN_INTERVAL_MS
             }
-            live_ids.insert(item.id);
-            let q = self.samples.entry(item.id).or_default();
-            let should_push = match q.back() {
-                None => true,
-                Some(last) => {
-                    item.downloaded != last.downloaded
-                        || now_ms.saturating_sub(last.time_ms) >= SAMPLE_MIN_INTERVAL_MS
-                }
-            };
-            if should_push {
-                q.push_back(Sample {
-                    downloaded: item.downloaded,
-                    time_ms: now_ms,
-                });
-                while q.len() > WINDOW_SIZE {
-                    q.pop_front();
-                }
+        };
+        if should_push {
+            q.push_back(Sample {
+                downloaded: item.downloaded,
+                time_ms: now_ms,
+            });
+            while q.len() > WINDOW_SIZE {
+                q.pop_front();
             }
-            let prev = self.prev_bps.get(&item.id).copied();
-            if let Some(bps) = compute_bps(q, prev) {
-                if bps > 0 {
-                    self.prev_bps.insert(item.id, bps);
-                } else {
-                    self.prev_bps.remove(&item.id);
-                }
+        }
+        let prev = self.prev_bps.get(&item.id).copied();
+        if let Some(bps) = compute_bps(q, prev) {
+            if bps > 0 {
+                self.prev_bps.insert(item.id, bps);
             } else {
                 self.prev_bps.remove(&item.id);
             }
+        } else {
+            self.prev_bps.remove(&item.id);
+        }
+    }
+
+    pub fn remove(&mut self, id: u64) {
+        self.samples.remove(&id);
+        self.prev_bps.remove(&id);
+    }
+
+    pub fn update_at(&mut self, items: &[DownloadItem], now_ms: u128) {
+        let mut live_ids = HashSet::new();
+        for item in items {
+            if is_active_status(&item.status) {
+                live_ids.insert(item.id);
+            }
+            self.update_one_at(item, now_ms);
         }
         self.samples.retain(|id, _| live_ids.contains(id));
         self.prev_bps.retain(|id, _| live_ids.contains(id));
@@ -256,5 +273,45 @@ mod tests {
             "stalled download speed should decay to None, got {:?}",
             tracker.speed(1)
         );
+    }
+
+    #[test]
+    fn update_one_tracks_item_without_touching_peers() {
+        let mut tracker = SpeedTracker::new();
+        let mut item1 = DownloadItem {
+            id: 1,
+            total_size: 10 * 1024 * 1024,
+            downloaded: 0,
+            status: DownloadStatus::Downloading,
+            ..Default::default()
+        };
+        let mut item2 = DownloadItem {
+            id: 2,
+            total_size: 10 * 1024 * 1024,
+            downloaded: 0,
+            status: DownloadStatus::Downloading,
+            ..Default::default()
+        };
+        tracker.update_one_at(&item1, 0);
+        tracker.update_one_at(&item2, 0);
+
+        item1.downloaded = 2 * 1024 * 1024;
+        tracker.update_one_at(&item1, 1000);
+        assert_eq!(tracker.speed(1).unwrap().bps, 2 * 1024 * 1024);
+        assert!(tracker.speed(2).is_none());
+
+        item2.downloaded = 512 * 1024;
+        tracker.update_one_at(&item2, 1000);
+        assert_eq!(tracker.speed(1).unwrap().bps, 2 * 1024 * 1024);
+        assert_eq!(tracker.speed(2).unwrap().bps, 512 * 1024);
+
+        // Pausing item1 removes only item1; item2 remains intact
+        item1.status = DownloadStatus::Paused;
+        tracker.update_one_at(&item1, 1500);
+        assert!(tracker.speed(1).is_none());
+        assert_eq!(tracker.speed(2).unwrap().bps, 512 * 1024);
+
+        tracker.remove(2);
+        assert!(tracker.speed(2).is_none());
     }
 }

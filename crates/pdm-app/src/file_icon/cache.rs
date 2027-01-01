@@ -3,7 +3,7 @@
 
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -161,9 +161,6 @@ impl IconStore {
             let _ = fs::remove_file(&path);
             return None;
         }
-        if let Ok(file) = File::options().write(true).open(&path) {
-            let _ = file.set_modified(SystemTime::now());
-        }
         Some(Arc::new(bytes))
     }
 
@@ -248,7 +245,7 @@ fn set_age(path: &Path, secs_ago: u64) {
     let when = SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(secs_ago))
         .unwrap_or(UNIX_EPOCH);
-    if let Ok(file) = File::options().write(true).open(path) {
+    if let Ok(file) = fs::File::options().write(true).open(path) {
         let _ = file.set_modified(when);
     }
 }

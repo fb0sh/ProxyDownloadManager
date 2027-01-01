@@ -1,6 +1,7 @@
 use auto_launch::AutoLaunchBuilder;
 use cpui::{Bitmap, Shortcut};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub const APP_ID: &str = "com.fb0sh.proxydownloadmanager";
 pub const APP_NAME: &str = "proxydownloadmanager";
@@ -20,7 +21,9 @@ const MACOS_TRAY_ICON_RGBA: &[u8] = include_bytes!("../icons/tray-icon.rgba");
 const APP_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
 
 pub fn app_window_icon() -> Option<Bitmap> {
-    Bitmap::from_png(APP_ICON_PNG).ok()
+    static ICON: OnceLock<Option<Bitmap>> = OnceLock::new();
+    ICON.get_or_init(|| Bitmap::from_png(APP_ICON_PNG).ok())
+        .clone()
 }
 
 pub fn tray_icon_bitmap() -> Option<Bitmap> {
