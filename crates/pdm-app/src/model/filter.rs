@@ -5,6 +5,7 @@ use pdm_core::types::{DownloadItem, DownloadStatus};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FilterCounts {
     pub all: usize,
+    pub active: usize,
     pub downloading: usize,
     pub completed: usize,
     pub incomplete: usize,
@@ -31,10 +32,23 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
 }
 
 #[inline]
+fn contains_ci(haystack: &str, needle_lower: &str, ascii_only: bool) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if ascii_only {
+        contains_ascii_ci(haystack, needle_lower.as_bytes())
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+#[inline]
 fn matches_item(
     d: &DownloadItem,
     status_filter: StatusFilter,
-    needle_lower: &[u8],
+    needle_lower: &str,
+    ascii_only: bool,
     type_filter: TypeFilter,
 ) -> bool {
     let status_ok = match status_filter {
@@ -50,8 +64,8 @@ fn matches_item(
         return false;
     }
     needle_lower.is_empty()
-        || contains_ascii_ci(&d.file_name, needle_lower)
-        || contains_ascii_ci(&d.url, needle_lower)
+        || contains_ci(&d.file_name, needle_lower, ascii_only)
+        || contains_ci(&d.url, needle_lower, ascii_only)
 }
 
 pub fn filter_counts(items: &[DownloadItem]) -> FilterCounts {
@@ -60,7 +74,10 @@ pub fn filter_counts(items: &[DownloadItem]) -> FilterCounts {
         ..Default::default()
     };
     for item in items {
-        if is_downloading_tab_status(&item.status) {
+        if is_active_status(&item.status) {
+            c.active += 1;
+            c.downloading += 1;
+        } else if matches!(item.status, DownloadStatus::Queued) {
             c.downloading += 1;
         }
         if matches!(item.status, DownloadStatus::Completed) {
@@ -72,18 +89,27 @@ pub fn filter_counts(items: &[DownloadItem]) -> FilterCounts {
     c
 }
 
-/// Returns indices into `items` matching the active filters with zero per-item heap allocations.
+/// Returns indices into `items` matching the active filters with zero per-item heap allocations
+/// for ASCII/CJK queries.
 pub fn apply_filter_indices(
     items: &[DownloadItem],
     status_filter: StatusFilter,
     query: &str,
     type_filter: TypeFilter,
 ) -> Vec<usize> {
-    let q = query.trim().to_ascii_lowercase();
-    let needle = q.as_bytes();
+    let trimmed = query.trim();
+    let ascii_only = trimmed.is_ascii()
+        || !trimmed
+            .chars()
+            .any(|c| !c.is_ascii() && (c.is_uppercase() || c.is_lowercase()));
+    let q = if ascii_only {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_lowercase()
+    };
     let mut indices = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
-        if matches_item(item, status_filter, needle, type_filter) {
+        if matches_item(item, status_filter, &q, ascii_only, type_filter) {
             indices.push(idx);
         }
     }
@@ -128,6 +154,7 @@ mod tests {
             filter_counts(&items),
             FilterCounts {
                 all: 4,
+                active: 1,
                 downloading: 2,
                 completed: 1,
                 incomplete: 3,
@@ -167,6 +194,24 @@ mod tests {
                 TypeFilter::Archive
             ),
             vec![3]
+        );
+
+        let unicode_items = vec![
+            mk(
+                10,
+                "Übung-中文.pdf",
+                "https://e/1",
+                DownloadStatus::Completed,
+            ),
+            mk(11, "plain.txt", "https://e/2", DownloadStatus::Completed),
+        ];
+        assert_eq!(
+            apply_filter_indices(&unicode_items, StatusFilter::All, "übung", TypeFilter::All),
+            vec![0]
+        );
+        assert_eq!(
+            apply_filter_indices(&unicode_items, StatusFilter::All, "中文", TypeFilter::All),
+            vec![0]
         );
     }
 }

@@ -42,6 +42,13 @@ pub fn rows_to_headers(rows: &[HeaderRow]) -> HashMap<String, String> {
     out
 }
 
+/// Count valid non-empty header rows without allocating a `HashMap`.
+pub fn count_valid_headers(rows: &[HeaderRow]) -> usize {
+    rows.iter()
+        .filter(|r| !r.name.trim().is_empty() && !r.value.trim().is_empty())
+        .count()
+}
+
 pub fn import_pasted_headers(existing: &[HeaderRow], pasted: &str) -> Vec<HeaderRow> {
     let parsed = parse_header_lines(pasted);
     let replaced: HashSet<String> = parsed.keys().map(|k| k.to_ascii_lowercase()).collect();
@@ -79,5 +86,6 @@ mod tests {
         assert_eq!(map.get("Cookie").map(String::as_str), Some("a=b"));
         assert_eq!(map.get("X-Keep").map(String::as_str), Some("1"));
         assert_eq!(map.len(), 3);
+        assert_eq!(count_valid_headers(&merged), 3);
     }
 }

@@ -1,11 +1,32 @@
 use crate::app::PdmApp;
 use crate::bridge::FolderPickerTarget;
 use crate::model::format::format_bytes;
-use crate::model::url::is_html_trap;
+use crate::model::headers::count_valid_headers;
+use crate::model::url::{is_html_trap, is_http_url};
 use crate::ui::{headers_editor, theme};
-use cpui::{IconName, Style, Ui};
+use cpui::{IconName, Key, Style, Ui};
 use pdm_core::types::HlsVariantInfo;
 use std::time::{Duration, Instant};
+
+const CONN_PRESETS: &[u32] = &[0, 1, 4, 8, 16, 32, 64];
+
+fn connection_options(current: u32, auto_label: &str) -> Vec<(u32, String)> {
+    let mut vals = CONN_PRESETS.to_vec();
+    if !vals.contains(&current) {
+        vals.push(current);
+        vals.sort_unstable();
+    }
+    vals.into_iter()
+        .map(|n| {
+            let lbl = if n == 0 {
+                auto_label.to_string()
+            } else {
+                n.to_string()
+            };
+            (n, lbl)
+        })
+        .collect()
+}
 
 fn format_variant_label(v: &HlsVariantInfo) -> String {
     let mut parts = Vec::new();
@@ -42,11 +63,10 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         }
     }
 
-    let mut proxy_names: Vec<String> = app.settings.proxies.keys().cloned().collect();
-    proxy_names.sort();
+    let proxy_names = app.sorted_proxy_names();
     let mut proxy_options: Vec<(String, String)> = Vec::with_capacity(proxy_names.len() + 1);
     proxy_options.push((String::new(), s.new_download.direct.to_string()));
-    for name in &proxy_names {
+    for name in proxy_names {
         proxy_options.push((name.clone(), name.clone()));
     }
 
@@ -57,31 +77,24 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     } else {
         s.new_download.auto.to_string()
     };
-    let conn_options: Vec<(u32, String)> = vec![
-        (0, auto_label),
-        (1, "1".into()),
-        (4, "4".into()),
-        (8, "8".into()),
-        (16, "16".into()),
-        (32, "32".into()),
-        (64, "64".into()),
-    ];
+    let current_conns = app.new_download.connections;
+    let custom_conn_options = if CONN_PRESETS.contains(&current_conns) {
+        Vec::new()
+    } else {
+        connection_options(current_conns, &auto_label)
+    };
 
-    let sorted_variants: Vec<HlsVariantInfo> = match &app.new_download.probe {
+    let variant_options: Vec<(String, String)> = match &app.new_download.probe {
         Some(p) if p.is_hls && p.hls_variants.len() > 1 => {
-            let mut v = p.hls_variants.clone();
-            v.sort_by(|a, b| b.bandwidth.cmp(&a.bandwidth));
-            v
+            let mut opts = Vec::with_capacity(p.hls_variants.len() + 1);
+            opts.push((String::new(), s.new_download.quality_auto.to_string()));
+            for v in &p.hls_variants {
+                opts.push((v.uri.clone(), format_variant_label(v)));
+            }
+            opts
         }
         _ => Vec::new(),
     };
-    let mut variant_options: Vec<(String, String)> = Vec::with_capacity(sorted_variants.len() + 1);
-    if !sorted_variants.is_empty() {
-        variant_options.push((String::new(), s.new_download.quality_auto.to_string()));
-        for v in &sorted_variants {
-            variant_options.push((v.uri.clone(), format_variant_label(v)));
-        }
-    }
 
     let html_trap = app.new_download.probe.as_ref().is_some_and(|p| {
         is_html_trap(
@@ -90,7 +103,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
             &p.content_type,
         )
     });
-    let header_count = app.new_download.headers_map().len();
+    let header_count = count_valid_headers(&app.new_download.header_rows);
 
     let mut url_submitted = false;
     let mut trigger_browse = false;
@@ -173,14 +186,13 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                     .text_size(11)
                                     .font_medium()
                                     .text_color(theme::MUTED_FG);
-                                let prev_url = app.new_download.url.clone();
                                 let resp = ui
                                     .text_input(&mut app.new_download.url)
                                     .small()
                                     .placeholder("https://example.com/file.zip")
                                     .w_fill()
                                     .response();
-                                if app.new_download.url != prev_url {
+                                if resp.changed() {
                                     let new_u = app.new_download.url.clone();
                                     app.new_download.apply_url(new_u);
                                 }
@@ -243,12 +255,30 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                         .text_size(11)
                                         .font_medium()
                                         .text_color(theme::MUTED_FG);
-                                    if ui
-                                        .select(&mut app.new_download.connections, &conn_options)
+                                    let conn_changed = if custom_conn_options.is_empty() {
+                                        let preset_opts = [
+                                            (0u32, auto_label.as_str()),
+                                            (1, "1"),
+                                            (4, "4"),
+                                            (8, "8"),
+                                            (16, "16"),
+                                            (32, "32"),
+                                            (64, "64"),
+                                        ];
+                                        ui.select(&mut app.new_download.connections, &preset_opts)
+                                            .small()
+                                            .w_fill()
+                                            .changed()
+                                    } else {
+                                        ui.select(
+                                            &mut app.new_download.connections,
+                                            &custom_conn_options,
+                                        )
                                         .small()
                                         .w_fill()
                                         .changed()
-                                    {
+                                    };
+                                    if conn_changed {
                                         app.new_download.connection_touched = true;
                                     }
                                 });
@@ -301,11 +331,16 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                         } else {
                                             s.headers.show
                                         };
+                                        let chevron = if app.new_download.show_headers {
+                                            IconName::ChevronUp
+                                        } else {
+                                            IconName::ChevronDown
+                                        };
                                         if ui
                                             .button(toggle_lbl)
                                             .outline()
                                             .small()
-                                            .icon_end(IconName::ChevronDown)
+                                            .icon_end(chevron)
                                             .clicked()
                                         {
                                             app.new_download.show_headers =
@@ -318,7 +353,9 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                                     .replace("{n}", &header_count.to_string()),
                                             )
                                             .text_size(11)
-                                            .text_color(theme::DIM_FG);
+                                            .text_color(theme::DIM_FG)
+                                            .truncate()
+                                            .w_fill();
                                         }
                                     });
 
@@ -356,17 +393,19 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                 .border(1, theme::BORDER),
                         )
                         .children(|ui| {
-                            if !app.new_download.url.starts_with("http")
+                            if !is_http_url(&app.new_download.url)
                                 && app.new_download.probe_error.is_none()
                             {
                                 ui.container(Style::row().w_fill().px(12).py(10))
                                     .children(|ui| {
                                         ui.text(s.new_download.probe_idle).text_size(12).muted();
                                     });
-                            } else if app.new_download.probing {
+                            } else if app.new_download.probing
+                                || app.new_download.probe_due_at.is_some()
+                            {
                                 ui.container(Style::row().w_fill().px(12).py(10))
                                     .children(|ui| {
-                                        ui.text(s.new_download.probing).text_size(12);
+                                        ui.text(s.new_download.probing).text_size(12).muted();
                                     });
                             } else if let Some(info) = &app.new_download.probe {
                                 let size_str = if info.file_size > 0 {
@@ -411,6 +450,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                             .w_fill()
                                             .px(12)
                                             .py(8)
+                                            .rounded_b(7)
                                             .bg(theme::DANGER_BG)
                                             .border_t(1, theme::BORDER),
                                     )
@@ -443,7 +483,8 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
             });
 
             // Footer Actions (Winc quiet strip)
-            let can_submit = !app.new_download.url.is_empty() && !app.new_download.submitting;
+            let can_submit =
+                !app.new_download.url.trim().is_empty() && !app.new_download.submitting;
             ui.container(
                 Style::row()
                     .w_fill()
@@ -487,7 +528,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         app.new_download.schedule_probe_if_needed();
     }
 
-    if url_submitted && app.new_download.url.starts_with("http") {
+    if url_submitted && is_http_url(&app.new_download.url) {
         let probed_current = app.new_download.last_probe_key
             == app.new_download.current_probe_key()
             && app.new_download.probe.is_some()
@@ -510,6 +551,20 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
 
     if let Some(paused) = submit_paused {
         app.spawn_start_download(paused);
+    } else if ui.key_pressed(Key::Escape) {
+        app.advance_or_close_new_download();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_options_preserves_custom_value_sorted() {
+        let opts = connection_options(12, "Auto");
+        assert!(opts.contains(&(12, "12".into())));
+        assert!(opts.windows(2).all(|w| w[0].0 < w[1].0));
     }
 }
 
@@ -540,8 +595,13 @@ fn probe_kv_row(
             .tabular_nums(true)
             .truncate()
             .w_fill();
-        if let Some(c) = color {
-            txt.text_color(c);
+        let resp = if let Some(c) = color {
+            txt.text_color(c).response()
+        } else {
+            txt.response()
+        };
+        if value != "—" && value.len() > 24 {
+            ui.tooltip(&resp, value);
         }
     });
 }

@@ -8,7 +8,7 @@ use crate::model::format::is_active_status;
 use crate::model::headers::{headers_to_rows, new_header_row, rows_to_headers, HeaderRow};
 use crate::model::selection::SelectionState;
 use crate::model::speed::SpeedTracker;
-use crate::model::url::{extract_filename, StatusFilter, TypeFilter};
+use crate::model::url::{extract_filename, is_http_url, StatusFilter, TypeFilter};
 use crate::ui::theme;
 use cpui::{App, AppControl, Appearance, Options, Shortcut, Ui, Window};
 use cpui_desktop::{GlobalShortcuts, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
@@ -60,7 +60,7 @@ pub fn main_window_options(lang: Lang) -> Options {
         Options::new(format!("ProxyDownloadManager {VERSION}"))
             .app_id(APP_ID)
             .size(MAIN_WIDTH, MAIN_HEIGHT)
-            .min_size(780.0, 440.0)
+            .min_size(860.0, 440.0)
             .appearance(Appearance::Light)
             .theme(theme::light_theme())
             .fonts(theme::font_set_for_lang(lang.code())),
@@ -88,7 +88,7 @@ pub fn details_window_options(title: &str, height: f32) -> Options {
     let mut opts = apply_winc_chrome(
         Options::new(title)
             .size(DETAILS_WIDTH, height)
-            .min_size(480.0, DETAILS_HEIGHT_OVERVIEW),
+            .min_size(580.0, DETAILS_HEIGHT_OVERVIEW),
     );
     if let Some(icon) = desktop::app_window_icon() {
         opts = opts.icon(icon);
@@ -379,6 +379,7 @@ pub struct ExtensionDialogState {
 #[derive(Debug, Clone, Default)]
 pub struct LogDialogState {
     pub logs: Vec<String>,
+    pub joined_body: String,
     pub loading: bool,
 }
 
@@ -413,13 +414,20 @@ pub struct NewDownloadState {
 
 impl NewDownloadState {
     pub fn new(settings: &Settings) -> Self {
+        let proxy_name = if !settings.default_proxy.is_empty()
+            && settings.proxies.contains_key(&settings.default_proxy)
+        {
+            settings.default_proxy.clone()
+        } else {
+            String::new()
+        };
         Self {
             url: String::new(),
             filename: String::new(),
             auto_filled: false,
             save_path: settings.download_dir.clone(),
             save_path_touched: false,
-            proxy_name: settings.default_proxy.clone(),
+            proxy_name,
             proxy_touched: false,
             connections: settings.max_connections,
             connection_touched: false,
@@ -460,18 +468,22 @@ impl NewDownloadState {
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join("&");
-        format!("{}\n{}\n{}", self.url, self.proxy_name, h_str)
+        format!("{}\n{}\n{}", self.url.trim(), self.proxy_name, h_str)
     }
 
     pub fn apply_url(&mut self, raw_url: String) {
         self.fallback_origin_url.clear();
         self.selected_variant_uri.clear();
         self.submit_error = None;
-        self.url = raw_url.clone();
-        let fn_guess = extract_filename(&raw_url);
+        self.url = raw_url;
+        let fn_guess = extract_filename(&self.url);
         if !fn_guess.is_empty() {
-            self.filename = fn_guess;
-            self.auto_filled = true;
+            if self.filename.is_empty() || self.auto_filled {
+                self.filename = fn_guess;
+                self.auto_filled = true;
+            }
+        } else if self.auto_filled {
+            self.filename.clear();
         }
         self.schedule_probe_if_needed();
     }
@@ -510,13 +522,13 @@ impl NewDownloadState {
             self.connections = req.connections;
         }
         let mut next_headers = req.headers;
-        if !req.cookies.is_empty() && !next_headers.contains_key("Cookie") {
+        if !req.cookies.is_empty() && !has_header_ci(&next_headers, "Cookie") {
             next_headers.insert("Cookie".to_string(), req.cookies);
         }
-        if !req.referrer.is_empty() && !next_headers.contains_key("Referer") {
+        if !req.referrer.is_empty() && !has_header_ci(&next_headers, "Referer") {
             next_headers.insert("Referer".to_string(), req.referrer);
         }
-        if !req.user_agent.is_empty() && !next_headers.contains_key("User-Agent") {
+        if !req.user_agent.is_empty() && !has_header_ci(&next_headers, "User-Agent") {
             next_headers.insert("User-Agent".to_string(), req.user_agent);
         }
         self.header_rows = headers_to_rows(&next_headers);
@@ -524,7 +536,7 @@ impl NewDownloadState {
     }
 
     pub fn schedule_probe_if_needed(&mut self) {
-        if !self.url.starts_with("http") {
+        if !is_http_url(&self.url) {
             self.probe_seq += 1;
             self.probe = None;
             self.probe_error = None;
@@ -554,7 +566,7 @@ impl NewDownloadState {
         (
             self.probe_seq,
             self.current_probe_key(),
-            self.url.clone(),
+            self.url.trim().to_string(),
             self.headers_map(),
             self.proxy_name.clone(),
         )
@@ -573,7 +585,11 @@ impl NewDownloadState {
         }
         self.probing = false;
         match result {
-            Ok(info) => {
+            Ok(mut info) => {
+                if info.hls_variants.len() > 1 {
+                    info.hls_variants
+                        .sort_by(|a, b| b.bandwidth.cmp(&a.bandwidth));
+                }
                 self.suggested_connections = info.suggested_connections;
                 if self.filename.is_empty() || self.auto_filled {
                     if !info.file_name.is_empty() {
@@ -613,6 +629,10 @@ impl NewDownloadState {
             }
         }
     }
+}
+
+fn has_header_ci(headers: &HashMap<String, String>, name: &str) -> bool {
+    headers.keys().any(|k| k.eq_ignore_ascii_case(name))
 }
 
 fn is_ephemeral_auth_error(msg: &str) -> bool {
@@ -674,6 +694,9 @@ impl DetailsWindowState {
             self.control_busy = None;
             self.busy = false;
             self.headers_seeded_for = None;
+            self.url_copied_until = None;
+            self.headers_paste_open = false;
+            self.headers_paste_buf.clear();
         }
     }
 
@@ -736,6 +759,14 @@ impl MainWindowFilterCache {
             dirty,
         )
     }
+
+    pub fn indices(&self) -> &[usize] {
+        &self.filtered_indices
+    }
+
+    pub fn ids(&self) -> &[u64] {
+        &self.filtered_ids
+    }
 }
 
 pub struct PdmApp {
@@ -749,6 +780,7 @@ pub struct PdmApp {
     rx: mpsc::UnboundedReceiver<UiMsg>,
 
     pub settings: Settings,
+    sorted_proxy_names: Vec<String>,
     pub lang: Lang,
     pub downloads: Vec<DownloadItem>,
     id_to_index: HashMap<u64, usize>,
@@ -766,6 +798,7 @@ pub struct PdmApp {
     pub new_download: NewDownloadState,
     pub pending_new_downloads: VecDeque<PendingDownloadRequest>,
     seen_request_ids: HashSet<String>,
+    seen_request_order: VecDeque<String>,
     next_submit_seq: u64,
     pub details: Option<DetailsWindowState>,
     pub app_update: AppUpdateState,
@@ -780,7 +813,9 @@ pub struct PdmApp {
     silent_start: bool,
     initial_main_opened: bool,
     main_opened_once: bool,
+    main_window_open: bool,
     new_download_window_open: bool,
+    details_window_open: bool,
 
     // Queued window commands applied in `App::update`
     pending_open_main: bool,
@@ -807,6 +842,8 @@ impl PdmApp {
         silent_start: bool,
     ) -> Self {
         let settings = settings_svc.get();
+        let mut sorted_proxy_names: Vec<String> = settings.proxies.keys().cloned().collect();
+        sorted_proxy_names.sort_unstable();
         let lang = Lang::from_code(&settings.language);
         let downloads = ledger.list_items().unwrap_or_default();
         let id_to_index: HashMap<u64, usize> = downloads
@@ -828,6 +865,7 @@ impl PdmApp {
             sender,
             rx,
             settings,
+            sorted_proxy_names,
             lang,
             downloads,
             id_to_index,
@@ -844,6 +882,7 @@ impl PdmApp {
             new_download,
             pending_new_downloads: VecDeque::new(),
             seen_request_ids: HashSet::new(),
+            seen_request_order: VecDeque::new(),
             next_submit_seq: 1,
             details: None,
             app_update: AppUpdateState::Idle,
@@ -856,7 +895,9 @@ impl PdmApp {
             silent_start,
             initial_main_opened: false,
             main_opened_once: false,
+            main_window_open: false,
             new_download_window_open: false,
+            details_window_open: false,
             pending_open_main: false,
             pending_open_new_download: false,
             pending_close_new_download: false,
@@ -887,8 +928,8 @@ impl PdmApp {
             .and_then(|idx| self.downloads.get(idx))
     }
 
-    pub fn refresh_main_filter_cache(&mut self) -> (FilterCounts, Vec<usize>, Vec<u64>) {
-        let (counts, indices, ids, dirty) = self.filter_cache.refresh(
+    pub fn refresh_main_filter_cache(&mut self) -> FilterCounts {
+        let (counts, _indices, ids, dirty) = self.filter_cache.refresh(
             &self.downloads,
             self.downloads_rev,
             self.filter,
@@ -898,7 +939,44 @@ impl PdmApp {
         if dirty {
             self.selection.retain_visible(ids);
         }
-        (counts, indices.to_vec(), ids.to_vec())
+        counts
+    }
+
+    pub fn filtered_indices(&self) -> &[usize] {
+        self.filter_cache.indices()
+    }
+
+    pub fn filtered_ids(&self) -> &[u64] {
+        self.filter_cache.ids()
+    }
+
+    pub fn toggle_select_all_visible(&mut self) {
+        self.selection.toggle_select_all(self.filter_cache.ids());
+    }
+
+    pub fn select_all_visible(&mut self) {
+        self.selection.select_all(self.filter_cache.ids());
+    }
+
+    pub fn click_visible_row(&mut self, id: u64, shift: bool, command: bool) {
+        self.selection
+            .click_row(id, self.filter_cache.ids(), shift, command);
+    }
+
+    /// Returns cached sorted proxy names, refreshing in place only if `settings.proxies` changed.
+    pub fn sorted_proxy_names(&mut self) -> &[String] {
+        let stale = self.sorted_proxy_names.len() != self.settings.proxies.len()
+            || self
+                .sorted_proxy_names
+                .iter()
+                .any(|k| !self.settings.proxies.contains_key(k));
+        if stale {
+            self.sorted_proxy_names.clear();
+            self.sorted_proxy_names
+                .extend(self.settings.proxies.keys().cloned());
+            self.sorted_proxy_names.sort_unstable();
+        }
+        &self.sorted_proxy_names
     }
 
     fn rebuild_download_index(&mut self) {
@@ -914,6 +992,22 @@ impl PdmApp {
         self.downloads.iter().any(|d| is_active_status(&d.status))
     }
 
+    pub fn is_quitting(&self) -> bool {
+        self.pending_quit
+    }
+
+    /// Run periodic 1s speed decay so stalled downloads decay to `—` even when
+    /// no progress events arrive (and CPUI's `request_repaint_after` invokes `ui()`
+    /// without invoking `App::update`).
+    pub fn maybe_tick_speed_decay(&mut self) {
+        if self.last_speed_tick.elapsed() >= Duration::from_secs(1) {
+            self.last_speed_tick = Instant::now();
+            if self.speed_tracker.has_tracked() {
+                self.speed_tracker.tick_decay();
+            }
+        }
+    }
+
     pub fn request_quit(&mut self) {
         self.app_update.cleanup_staging_if_ready();
         self.pending_quit = true;
@@ -922,7 +1016,7 @@ impl PdmApp {
 
     pub fn open_new_download_window(&mut self, initial_url: Option<String>) {
         let is_busy_open = (self.new_download_window_open || self.pending_open_new_download)
-            && (!self.new_download.url.is_empty() || self.new_download.submitting);
+            && (!self.new_download.url.trim().is_empty() || self.new_download.submitting);
         if is_busy_open {
             if let Some(u) = initial_url.filter(|u| !u.is_empty()) {
                 self.pending_new_downloads
@@ -957,6 +1051,7 @@ impl PdmApp {
             &mut self.new_download,
             &mut self.pending_new_downloads,
             &mut self.seen_request_ids,
+            &mut self.seen_request_order,
             &mut self.next_submit_seq,
             &self.settings,
             window_busy,
@@ -968,7 +1063,7 @@ impl PdmApp {
         }
     }
 
-    fn advance_or_close_new_download(&mut self) {
+    pub fn advance_or_close_new_download(&mut self) {
         if advance_queued_new_download(
             &mut self.new_download,
             &mut self.pending_new_downloads,
@@ -1031,14 +1126,15 @@ impl PdmApp {
     }
 
     pub fn spawn_start_download(&mut self, start_paused: bool) {
-        let target_url = if !self.new_download.selected_variant_uri.is_empty() {
-            self.new_download.selected_variant_uri.clone()
+        let raw_target = if !self.new_download.selected_variant_uri.is_empty() {
+            self.new_download.selected_variant_uri.trim()
         } else {
-            self.new_download.url.clone()
+            self.new_download.url.trim()
         };
-        if target_url.is_empty() || self.new_download.submitting {
+        if raw_target.is_empty() || self.new_download.submitting {
             return;
         }
+        let target_url = raw_target.to_string();
         self.new_download.submitting = true;
         self.new_download.submit_error = None;
         let submit_seq = self.new_download.submit_seq;
@@ -1123,15 +1219,27 @@ impl PdmApp {
         let sender = self.sender.clone();
         self.rt.spawn(async move {
             for id in ids {
-                if let Err(e) = dm.delete_download(id, delete_file).await {
-                    log::error!("[ProxyDM] delete failed id={id}: {e}");
-                } else if close_details {
-                    sender.send(UiMsg::DetailsActionResult {
-                        id,
-                        close_window: true,
-                        switch_to_id: None,
-                        error: None,
-                    });
+                match dm.delete_download(id, delete_file).await {
+                    Ok(()) if close_details => {
+                        sender.send(UiMsg::DetailsActionResult {
+                            id,
+                            close_window: true,
+                            switch_to_id: None,
+                            error: None,
+                        });
+                    }
+                    Ok(()) => {}
+                    Err(e) => {
+                        log::error!("[ProxyDM] delete failed id={id}: {e}");
+                        if close_details {
+                            sender.send(UiMsg::DetailsActionResult {
+                                id,
+                                close_window: false,
+                                switch_to_id: None,
+                                error: Some(e.to_string()),
+                            });
+                        }
+                    }
                 }
             }
         });
@@ -1159,12 +1267,50 @@ impl PdmApp {
     }
 
     pub fn save_settings(&mut self, new_settings: Settings) -> Result<(), String> {
+        let prev_lang = self.lang;
         let res = self
             .settings_svc
             .save(&new_settings)
             .map_err(|e| e.to_string())?;
         self.settings = self.settings_svc.get();
+        self.sorted_proxy_names.clear();
+        self.sorted_proxy_names
+            .extend(self.settings.proxies.keys().cloned());
+        self.sorted_proxy_names.sort_unstable();
         self.lang = Lang::from_code(&self.settings.language);
+        if self.lang != prev_lang {
+            self.refresh_tray_menu();
+        }
+        // Sync untouched fields in NewDownloadState and clear any deleted proxy selection
+        if !self.new_download.save_path_touched {
+            self.new_download.save_path = self.settings.download_dir.clone();
+        }
+        if !self.new_download.connection_touched {
+            self.new_download.connections = self.settings.max_connections;
+        }
+        let prev_new_dl_proxy = self.new_download.proxy_name.clone();
+        if !self.new_download.proxy_touched {
+            self.new_download.proxy_name = if !self.settings.default_proxy.is_empty()
+                && self
+                    .settings
+                    .proxies
+                    .contains_key(&self.settings.default_proxy)
+            {
+                self.settings.default_proxy.clone()
+            } else {
+                String::new()
+            };
+        } else if !self.new_download.proxy_name.is_empty()
+            && !self
+                .settings
+                .proxies
+                .contains_key(&self.new_download.proxy_name)
+        {
+            self.new_download.proxy_name.clear();
+        }
+        if self.new_download_window_open && self.new_download.proxy_name != prev_new_dl_proxy {
+            self.new_download.schedule_probe_if_needed();
+        }
         self.dm
             .set_global_rate_limit(self.settings.global_rate_limit);
         let max_active = self.settings.max_active_downloads;
@@ -1294,6 +1440,7 @@ impl PdmApp {
                 }
             }
             Err(e) => {
+                staged.cleanup_staging();
                 self.app_update = AppUpdateState::Failed {
                     info: Some(info),
                     proxy_name,
@@ -1388,6 +1535,23 @@ impl PdmApp {
         });
     }
 
+    fn ensure_icon_requested_for(&mut self, idx: usize) {
+        let Some(item) = self.downloads.get(idx) else {
+            return;
+        };
+        if !self.icon_cache.needs_fetch(item.id) {
+            return;
+        }
+        self.icon_cache.mark_in_flight(item.id);
+        let req = IconBitmapCache::make_request(item);
+        let svc = self.file_icons.clone();
+        let sender = self.sender.clone();
+        self.rt.spawn_blocking(move || {
+            let entry = IconBitmapCache::load_png_blocking(&svc, &req);
+            sender.send(UiMsg::IconsLoaded(vec![entry]));
+        });
+    }
+
     fn reload_downloads_from_ledger(&mut self) {
         if let Ok(items) = self.ledger.list_items() {
             self.downloads = items;
@@ -1401,15 +1565,19 @@ impl PdmApp {
         match self.ledger.get_item(id) {
             Ok(Some(fresh)) => {
                 if let Some(idx) = self.download_index(id) {
+                    if self.downloads[idx].file_name != fresh.file_name {
+                        self.icon_cache.invalidate(id);
+                    }
                     self.downloads[idx] = fresh;
                     self.speed_tracker.update_one(&self.downloads[idx]);
                     self.downloads_rev = self.downloads_rev.wrapping_add(1);
+                    self.ensure_icon_requested_for(idx);
                 } else {
                     self.speed_tracker.update_one(&fresh);
                     self.downloads.push(fresh);
                     self.rebuild_download_index();
+                    self.ensure_icon_requested_for(self.downloads.len() - 1);
                 }
-                self.ensure_icons_requested();
             }
             Ok(None) => self.remove_download_local(id),
             Err(_) => self.reload_downloads_from_ledger(),
@@ -1420,6 +1588,9 @@ impl PdmApp {
         self.selection.remove_ids(&[id]);
         self.icon_cache.invalidate(id);
         self.speed_tracker.remove(id);
+        if self.details.as_ref().is_some_and(|d| d.download_id == id) {
+            self.close_details_window();
+        }
         if let Some(idx) = self.download_index(id) {
             self.downloads.remove(idx);
             self.rebuild_download_index();
@@ -1447,6 +1618,18 @@ impl PdmApp {
         }
     }
 
+    fn refresh_tray_menu(&self) {
+        if let Some(tray) = &self.tray {
+            let s = self.s();
+            tray.set_menu(
+                &TrayMenu::new()
+                    .item(TrayItem::new("show", s.toolbar.tray_show))
+                    .separator()
+                    .item(TrayItem::new("quit", s.toolbar.quit)),
+            );
+        }
+    }
+
     fn init_desktop_integrations(&mut self, app: &mut AppControl<'_>) {
         if self.tray_initialized {
             return;
@@ -1457,13 +1640,8 @@ impl PdmApp {
                 Ok(tray) => {
                     tray.wake_with(app.waker());
                     tray.set_tooltip("ProxyDM");
-                    tray.set_menu(
-                        &TrayMenu::new()
-                            .item(TrayItem::new("show", "Show ProxyDM"))
-                            .separator()
-                            .item(TrayItem::new("quit", "Quit")),
-                    );
                     self.tray = Some(tray);
+                    self.refresh_tray_menu();
                 }
                 Err(e) => {
                     log::warn!("[ProxyDM] Tray unavailable: {e}");
@@ -1503,7 +1681,17 @@ impl PdmApp {
             }
             CoreEvent::DownloadStarted(id) => {
                 self.upsert_download_from_ledger(id);
-                desktop::send_notification(s.notification.started, &format!("Download #{id}"));
+                let label = self
+                    .download_by_id(id)
+                    .map(|d| d.file_name.as_str())
+                    .filter(|n| !n.is_empty());
+                match label {
+                    Some(name) => desktop::send_notification(s.notification.started, name),
+                    None => desktop::send_notification(
+                        s.notification.started,
+                        &format!("Download #{id}"),
+                    ),
+                }
             }
             CoreEvent::DownloadCompleted { id, file_name } => {
                 self.icon_cache.invalidate(id);
@@ -1526,7 +1714,7 @@ impl PdmApp {
                             self.downloads[idx] = fresh;
                         }
                     }
-                    if self.downloads[idx].status != prev_status {
+                    if !in_place_ok || self.downloads[idx].status != prev_status {
                         self.downloads_rev = self.downloads_rev.wrapping_add(1);
                     }
                     self.speed_tracker.update_one(&self.downloads[idx]);
@@ -1605,14 +1793,18 @@ impl PdmApp {
                     error,
                 } => {
                     if let Some(ActiveDialog::Settings(st)) = &mut self.active_dialog {
-                        st.test_results.insert(
-                            name,
-                            ProxyTestStatus::Done {
-                                ok,
-                                latency_ms,
-                                error,
-                            },
-                        );
+                        if st.draft.proxies.contains_key(&name)
+                            && matches!(st.test_results.get(&name), Some(ProxyTestStatus::Testing))
+                        {
+                            st.test_results.insert(
+                                name,
+                                ProxyTestStatus::Done {
+                                    ok,
+                                    latency_ms,
+                                    error,
+                                },
+                            );
+                        }
                     }
                 }
                 UiMsg::AutoCheckUpdate => {
@@ -1642,6 +1834,7 @@ impl PdmApp {
                     if let Some(ActiveDialog::Log(st)) = &mut self.active_dialog {
                         st.loading = false;
                         st.logs = res.unwrap_or_else(|e| vec![format!("[ERROR] {e}")]);
+                        st.joined_body = st.logs.join("\n");
                     }
                 }
                 UiMsg::DetailsControlResult { id, result, .. } => {
@@ -1691,20 +1884,33 @@ enum SubmitOutcome {
     Stale,
 }
 
+const MAX_SEEN_REQUEST_IDS: usize = 512;
+
 /// Enqueue `req` when the New Download window is already busy/open, or load it directly
-/// into `current` otherwise. Deduplicates by `request_id` across the session.
+/// into `current` otherwise. Deduplicates by `request_id` across a bounded window of recent
+/// requests so long-running sessions cannot leak unbounded memory.
 /// Returns `true` if the window should be opened/focused.
+#[allow(clippy::too_many_arguments)]
 fn enqueue_or_apply_new_download_request(
     current: &mut NewDownloadState,
     queue: &mut VecDeque<PendingDownloadRequest>,
     seen_request_ids: &mut HashSet<String>,
+    seen_request_order: &mut VecDeque<String>,
     next_submit_seq: &mut u64,
     settings: &Settings,
     window_busy: bool,
     req: PendingDownloadRequest,
 ) -> bool {
-    if !req.request_id.is_empty() && !seen_request_ids.insert(req.request_id.clone()) {
-        return false;
+    if !req.request_id.is_empty() {
+        if !seen_request_ids.insert(req.request_id.clone()) {
+            return false;
+        }
+        seen_request_order.push_back(req.request_id.clone());
+        while seen_request_order.len() > MAX_SEEN_REQUEST_IDS {
+            if let Some(evicted) = seen_request_order.pop_front() {
+                seen_request_ids.remove(&evicted);
+            }
+        }
     }
     if window_busy {
         queue.push_back(req);
@@ -1713,6 +1919,7 @@ fn enqueue_or_apply_new_download_request(
         let mut st = NewDownloadState::new(settings);
         st.submit_seq = *next_submit_seq;
         st.apply_request(req);
+        sanitize_new_download_proxy(&mut st, settings);
         *current = st;
     }
     true
@@ -1733,8 +1940,25 @@ fn advance_queued_new_download(
     let mut st = NewDownloadState::new(settings);
     st.submit_seq = *next_submit_seq;
     st.apply_request(next);
+    sanitize_new_download_proxy(&mut st, settings);
     *current = st;
     true
+}
+
+/// Ensure a browser request's `proxy_name` refers to a currently configured proxy;
+/// if it references a deleted/unknown proxy, fall back to a valid default proxy or direct.
+fn sanitize_new_download_proxy(st: &mut NewDownloadState, settings: &Settings) {
+    if !st.proxy_name.is_empty() && !settings.proxies.contains_key(&st.proxy_name) {
+        st.proxy_name = if !settings.default_proxy.is_empty()
+            && settings.proxies.contains_key(&settings.default_proxy)
+        {
+            settings.default_proxy.clone()
+        } else {
+            String::new()
+        };
+        st.proxy_touched = false;
+        st.schedule_probe_if_needed();
+    }
 }
 
 /// Correlate an async `start_download` completion against `current.submit_seq` so a late
@@ -1917,6 +2141,14 @@ impl App for PdmApp {
             }
         }
 
+        // Detect user closing the Main window while a modal dialog was open so reopening
+        // never leaves an invisible `active_dialog` blocking main-window keyboard shortcuts.
+        let main_is_open = app.windows().contains(&Window::MAIN);
+        if self.main_window_open && !main_is_open && !self.pending_open_main {
+            self.close_dialog();
+        }
+        self.main_window_open = main_is_open;
+
         // Detect user closing the New Download window (e.g. via OS × button):
         // cancel any pending debounced probe and advance to the next queued request if any.
         let new_dl_win = window_new_download();
@@ -1936,6 +2168,16 @@ impl App for PdmApp {
             self.new_download_window_open = new_dl_is_open;
         }
 
+        // Detect user closing the Details window via OS × button and clear stale state.
+        let det_win = window_details();
+        let det_is_open = app.windows().contains(&det_win);
+        if self.details_window_open && !det_is_open && self.pending_open_details.is_none() {
+            self.details = None;
+            self.details_window_open = false;
+        } else {
+            self.details_window_open = det_is_open;
+        }
+
         // Drain async/core channel
         self.drain_messages();
 
@@ -1949,10 +2191,7 @@ impl App for PdmApp {
         }
 
         // Periodic 1s speed decay tick when downloads are active
-        if self.has_active_downloads() && self.last_speed_tick.elapsed() >= Duration::from_secs(1) {
-            self.last_speed_tick = Instant::now();
-            self.speed_tracker.tick_decay();
-        }
+        self.maybe_tick_speed_decay();
 
         // Apply queued window/app operations
         if std::mem::take(&mut self.pending_quit) {
@@ -1964,9 +2203,11 @@ impl App for PdmApp {
         }
 
         if std::mem::take(&mut self.pending_open_main) {
+            desktop::activate_app();
             if app.windows().contains(&Window::MAIN) {
                 app.focus_window_with_token(Window::MAIN, focus_token.as_deref());
             } else {
+                self.close_dialog();
                 app.open_window(Window::MAIN, main_window_options(self.lang));
                 if self.main_opened_once {
                     self.reload_downloads_from_ledger();
@@ -1974,6 +2215,7 @@ impl App for PdmApp {
                     self.main_opened_once = true;
                 }
             }
+            self.main_window_open = true;
         }
 
         if std::mem::take(&mut self.pending_open_new_download) {
@@ -1997,7 +2239,7 @@ impl App for PdmApp {
             if app.windows().contains(&w) {
                 app.focus_window(w);
             } else {
-                // Always start a newly opened details window cleanly on Overview at 320px
+                // Always start a newly opened details window cleanly on Overview
                 // so last_applied_height matches the real OS window size.
                 self.details = Some(DetailsWindowState::new(id));
                 let title = self
@@ -2007,10 +2249,12 @@ impl App for PdmApp {
                     .unwrap_or(self.s().properties.title);
                 app.open_window(w, details_window_options(title, DETAILS_HEIGHT_OVERVIEW));
             }
+            self.details_window_open = true;
         }
 
         if std::mem::take(&mut self.pending_close_details) {
             self.details = None;
+            self.details_window_open = false;
             app.close_window(window_details());
         }
 
@@ -2386,6 +2630,7 @@ mod tests {
         let mut current = NewDownloadState::new(&settings);
         let mut queue = VecDeque::new();
         let mut seen = HashSet::new();
+        let mut seen_order = VecDeque::new();
         let mut next_seq = 0u64;
 
         let req1 = PendingDownloadRequest {
@@ -2406,6 +2651,7 @@ mod tests {
             &mut current,
             &mut queue,
             &mut seen,
+            &mut seen_order,
             &mut next_seq,
             &settings,
             false,
@@ -2420,6 +2666,7 @@ mod tests {
             &mut current,
             &mut queue,
             &mut seen,
+            &mut seen_order,
             &mut next_seq,
             &settings,
             true,
@@ -2433,6 +2680,7 @@ mod tests {
             &mut current,
             &mut queue,
             &mut seen,
+            &mut seen_order,
             &mut next_seq,
             &settings,
             true,
@@ -2507,5 +2755,179 @@ mod tests {
         assert!(st.probe_due_at.is_none());
         assert!(!st.probing);
         assert_ne!(st.probe_seq, old_seq);
+    }
+
+    #[test]
+    fn apply_request_deduplicates_headers_case_insensitively() {
+        let mut st = NewDownloadState::new(&Settings::default());
+        let mut hdrs = HashMap::new();
+        hdrs.insert("cookie".into(), "session=1".into());
+        hdrs.insert("referer".into(), "https://orig.example/".into());
+        hdrs.insert("user-agent".into(), "CustomUA/1.0".into());
+        st.apply_request(PendingDownloadRequest {
+            url: "https://cdn.example/file.zip".into(),
+            cookies: "session=dup".into(),
+            referrer: "https://dup.example/".into(),
+            user_agent: "DupUA/2.0".into(),
+            headers: hdrs,
+            ..Default::default()
+        });
+        let map = st.headers_map();
+        assert_eq!(map.len(), 3, "lowercase headers must not be duplicated");
+        assert_eq!(map.get("cookie").map(String::as_str), Some("session=1"));
+        assert_eq!(
+            map.get("referer").map(String::as_str),
+            Some("https://orig.example/")
+        );
+        assert_eq!(
+            map.get("user-agent").map(String::as_str),
+            Some("CustomUA/1.0")
+        );
+    }
+
+    #[test]
+    fn apply_url_clears_stale_auto_filled_filename_and_handles_whitespace() {
+        let mut st = NewDownloadState::new(&Settings::default());
+        st.apply_url("  https://example.com/first.zip\n".into());
+        assert_eq!(st.filename, "first.zip");
+        assert!(st.auto_filled);
+        assert!(st.probe_due_at.is_some());
+        let (_, _, probe_url, _, _) = st.begin_probe();
+        assert_eq!(probe_url, "https://example.com/first.zip");
+
+        // Changing to an extension-less URL clears stale auto-filled filename
+        st.apply_url("https://example.com/download?id=99".into());
+        assert_eq!(st.filename, "");
+
+        // Manual filename is preserved when changing URL
+        st.filename = "custom.bin".into();
+        st.auto_filled = false;
+        st.apply_url("https://example.com/other.tar.gz".into());
+        assert_eq!(st.filename, "custom.bin");
+    }
+
+    #[test]
+    fn new_download_state_ignores_dangling_default_proxy() {
+        let settings = Settings {
+            default_proxy: "DeletedProxy".into(),
+            ..Settings::default()
+        };
+        let st = NewDownloadState::new(&settings);
+        assert!(st.proxy_name.is_empty());
+    }
+
+    #[test]
+    fn details_switch_to_resets_transient_copy_and_paste_state() {
+        let mut det = DetailsWindowState::new(1);
+        det.url_copied_until = Some(Instant::now() + Duration::from_secs(1));
+        det.headers_paste_open = true;
+        det.headers_paste_buf = "Cookie: a=1".into();
+        det.switch_to(2);
+        assert_eq!(det.download_id, 2);
+        assert!(det.url_copied_until.is_none());
+        assert!(!det.headers_paste_open);
+        assert!(det.headers_paste_buf.is_empty());
+    }
+
+    #[test]
+    fn seen_request_ids_evicts_oldest_past_cap() {
+        let settings = Settings::default();
+        let mut current = NewDownloadState::new(&settings);
+        let mut queue = VecDeque::new();
+        let mut seen = HashSet::new();
+        let mut seen_order = VecDeque::new();
+        let mut next_seq = 0u64;
+
+        for i in 0..(MAX_SEEN_REQUEST_IDS + 5) {
+            let req = PendingDownloadRequest {
+                request_id: format!("req-{i}"),
+                url: format!("https://example.com/{i}.bin"),
+                ..Default::default()
+            };
+            assert!(enqueue_or_apply_new_download_request(
+                &mut current,
+                &mut queue,
+                &mut seen,
+                &mut seen_order,
+                &mut next_seq,
+                &settings,
+                false,
+                req,
+            ));
+        }
+        assert_eq!(seen.len(), MAX_SEEN_REQUEST_IDS);
+        assert_eq!(seen_order.len(), MAX_SEEN_REQUEST_IDS);
+        assert!(!seen.contains("req-0"));
+        assert!(seen.contains(&format!("req-{}", MAX_SEEN_REQUEST_IDS + 4)));
+    }
+
+    #[test]
+    fn browser_request_with_deleted_proxy_falls_back_to_valid_default() {
+        let mut settings = Settings {
+            default_proxy: "ValidProxy".into(),
+            ..Settings::default()
+        };
+        settings.proxies.insert(
+            "ValidProxy".into(),
+            pdm_core::types::ProxyConfig {
+                protocol: ProxyProtocol::Socks5,
+                host: "127.0.0.1".into(),
+                port: 1080,
+                username: String::new(),
+                password: String::new(),
+            },
+        );
+        let mut current = NewDownloadState::new(&settings);
+        let mut queue = VecDeque::new();
+        let mut seen = HashSet::new();
+        let mut seen_order = VecDeque::new();
+        let mut next_seq = 0u64;
+
+        let req = PendingDownloadRequest {
+            request_id: "req-dangling".into(),
+            url: "https://example.com/a.zip".into(),
+            proxy_name: "DeletedProxy".into(),
+            ..Default::default()
+        };
+        assert!(enqueue_or_apply_new_download_request(
+            &mut current,
+            &mut queue,
+            &mut seen,
+            &mut seen_order,
+            &mut next_seq,
+            &settings,
+            false,
+            req,
+        ));
+        assert_eq!(current.proxy_name, "ValidProxy");
+        assert!(!current.proxy_touched);
+    }
+
+    #[test]
+    fn probe_sorts_hls_variants_descending_and_supports_uppercase_http() {
+        let mut st = NewDownloadState::new(&Settings::default());
+        st.apply_url("HTTPS://example.com/master.m3u8".into());
+        assert!(st.probe_due_at.is_some());
+        let (seq, key, _, _, _) = st.begin_probe();
+        let mut info = sample_probe("master.m3u8");
+        info.is_hls = true;
+        info.hls_variants = vec![
+            pdm_core::types::HlsVariantInfo {
+                uri: "low.m3u8".into(),
+                bandwidth: 1_000_000,
+                resolution: "640x360".into(),
+                codecs: String::new(),
+            },
+            pdm_core::types::HlsVariantInfo {
+                uri: "high.m3u8".into(),
+                bandwidth: 8_000_000,
+                resolution: "1920x1080".into(),
+                codecs: String::new(),
+            },
+        ];
+        st.on_probe_result(seq, key, Ok(info));
+        let variants = &st.probe.as_ref().unwrap().hls_variants;
+        assert_eq!(variants[0].uri, "high.m3u8");
+        assert_eq!(variants[1].uri, "low.m3u8");
     }
 }

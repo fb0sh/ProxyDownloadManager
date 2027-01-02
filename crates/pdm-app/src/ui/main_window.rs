@@ -4,14 +4,14 @@ use crate::app::{
 };
 use crate::desktop;
 use crate::model::format::{
-    failure_text, format_bytes, format_rate_limit, format_size_cell, is_active_status, is_failed,
-    status_label,
+    failure_text_ref, format_bytes, format_rate_limit, is_active_status, is_failed, status_label,
+    BytesDisplay, RateLimitDisplay, SizeCellDisplay,
 };
 use crate::model::progress::overall_percent;
-use crate::model::speed::compute_eta;
+use crate::model::speed::eta_display;
 use crate::model::url::{StatusFilter, TypeFilter};
 use crate::ui::theme;
-use cpui::{Align, IconName, LineCap, Path, Side, StrokeStyle, Style, Ui};
+use cpui::{Align, IconName, Key, LineCap, Path, Shortcut, Side, StrokeStyle, Style, Ui};
 use pdm_core::types::{DownloadItem, DownloadStatus, ProxyConfig};
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -23,6 +23,26 @@ const COL_STATUS_W: f32 = 176.0;
 const COL_SPEED_W: f32 = 96.0;
 const COL_REMAIN_W: f32 = 96.0;
 const COL_PROXY_W: f32 = 104.0;
+const ROW_SLOT_H: f32 = 37.0;
+
+const GLOBAL_RATE_PRESETS: &[u64] = &[
+    0,
+    256 * 1024,
+    1024 * 1024,
+    5 * 1024 * 1024,
+    10 * 1024 * 1024,
+];
+
+fn global_rate_options(current: u64, unlimited: &str) -> Vec<(u64, String)> {
+    let mut vals = GLOBAL_RATE_PRESETS.to_vec();
+    if !vals.contains(&current) {
+        vals.push(current);
+        vals.sort_unstable();
+    }
+    vals.into_iter()
+        .map(|bps| (bps, format_rate_limit(bps, unlimited)))
+        .collect()
+}
 
 #[derive(Debug)]
 enum RowAction {
@@ -48,28 +68,27 @@ enum RowAction {
 }
 
 pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
-    if app.has_active_downloads() {
+    let s = app.s();
+    let counts = app.refresh_main_filter_cache();
+    if counts.active > 0 {
+        app.maybe_tick_speed_decay();
         ui.request_repaint_after(Duration::from_secs(1));
     }
 
-    let s = app.s();
-    let (counts, filtered_indices, filtered_ids) = app.refresh_main_filter_cache();
-
+    let total_bps = app.speed_tracker.total_bps();
     let mut has_downloading_selected = false;
     let mut has_paused_selected = false;
-    let mut total_bps: u64 = 0;
-    for d in &app.downloads {
-        let active = is_active_status(&d.status);
-        if active {
-            if let Some(sp) = app.speed_tracker.speed(d.id) {
-                total_bps = total_bps.saturating_add(sp.bps);
-            }
-        }
-        if app.selection.contains(d.id) {
-            if active {
-                has_downloading_selected = true;
-            } else if matches!(d.status, DownloadStatus::Paused) {
-                has_paused_selected = true;
+    if !app.selection.is_empty() {
+        for &id in &app.selection.selected {
+            if let Some(d) = app.download_by_id(id) {
+                if is_active_status(&d.status) {
+                    has_downloading_selected = true;
+                } else if matches!(d.status, DownloadStatus::Paused) {
+                    has_paused_selected = true;
+                }
+                if has_downloading_selected && has_paused_selected {
+                    break;
+                }
             }
         }
     }
@@ -79,6 +98,9 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     let mut resume_selected = false;
     let mut pause_selected = false;
     let mut delete_selected = false;
+    let mut toggle_select_all = false;
+    let mut select_all_visible = false;
+    let mut clear_selection = false;
     let mut open_log = false;
     let mut open_settings = false;
     let mut open_extension = false;
@@ -86,6 +108,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     let mut quit_clicked = false;
     let mut new_global_rate: Option<u64> = None;
     let mut update_pill_action: Option<UpdatePillAction> = None;
+    let mut search_resp: Option<cpui::Response> = None;
 
     let bar = ui.title_bar_insets();
     let left_inset = (bar.left - theme::ISLAND_MARGIN).max(12.0);
@@ -234,33 +257,42 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
 
                 ui.container(Style::row().w(1).h(16).mx(4).bg(theme::BORDER));
 
-                // Global rate limit selector
+                // Global rate limit selector (zero-alloc on preset values; includes custom Settings values)
                 ui.container(Style::row().items_center().gap(5))
                     .children(|ui| {
                         ui.icon(IconName::Timer)
                             .size(13)
                             .text_color(theme::MUTED_FG);
                         let mut rate = app.settings.global_rate_limit;
-                        let rate_options: [(u64, &str); 5] = [
-                            (0, s.rate_limit.unlimited),
-                            (256 * 1024, "256 KB/s"),
-                            (1024 * 1024, "1 MB/s"),
-                            (5 * 1024 * 1024, "5 MB/s"),
-                            (10 * 1024 * 1024, "10 MB/s"),
-                        ];
-                        if ui.select(&mut rate, &rate_options).small().w(108).changed() {
+                        let changed = if GLOBAL_RATE_PRESETS.contains(&rate) {
+                            let preset_opts = [
+                                (0u64, s.rate_limit.unlimited),
+                                (256 * 1024, "256 KB/s"),
+                                (1024 * 1024, "1 MB/s"),
+                                (5 * 1024 * 1024, "5 MB/s"),
+                                (10 * 1024 * 1024, "10 MB/s"),
+                            ];
+                            ui.select(&mut rate, &preset_opts).small().w(108).changed()
+                        } else {
+                            let rate_options = global_rate_options(rate, s.rate_limit.unlimited);
+                            ui.select(&mut rate, &rate_options).small().w(108).changed()
+                        };
+                        if changed {
                             new_global_rate = Some(rate);
                         }
                     });
 
                 ui.spacer();
 
-                ui.text_input(&mut app.query)
-                    .small()
-                    .icon(IconName::Search)
-                    .placeholder(s.sidebar.search)
-                    .w(196)
-                    .clearable();
+                search_resp = Some(
+                    ui.text_input(&mut app.query)
+                        .small()
+                        .icon(IconName::Search)
+                        .placeholder(s.sidebar.search)
+                        .w(196)
+                        .clearable()
+                        .response(),
+                );
 
                 let type_label = type_filter_label(app.type_filter, s);
                 let trigger = ui
@@ -280,8 +312,9 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                 });
             });
 
-            // ── 3. Download Table (Winc clean list with rounded inset rows) ─
-            if filtered_indices.is_empty() {
+            // ── 3. Download Table (Winc clean list with virtualized rounded inset rows) ─
+            let filtered_len = app.filtered_indices().len();
+            if filtered_len == 0 {
                 let msg = if app.downloads.is_empty() {
                     s.download_table.empty
                 } else {
@@ -302,8 +335,8 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                 let mut row_action: Option<RowAction> = None;
 
                 // Subtle Table Column Header
-                let mut all_checked = app.selection.all_selected(&filtered_ids);
-                let indeterminate = !all_checked && app.selection.any_selected(&filtered_ids);
+                let mut all_checked = app.selection.all_selected(app.filtered_ids());
+                let indeterminate = !all_checked && app.selection.any_selected(app.filtered_ids());
                 ui.container(
                     Style::row()
                         .w_fill()
@@ -320,7 +353,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                 .indeterminate(indeterminate)
                                 .changed()
                             {
-                                app.selection.toggle_select_all(&filtered_ids);
+                                toggle_select_all = true;
                             }
                         });
                     ui.container(Style::row().w_fill().px(6)).children(|ui| {
@@ -345,41 +378,47 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                     }
                 });
 
-                // Scrollable Table Rows (Winc rounded inset pill rows)
+                // Virtualized Table Rows: only visible rows are built, laid out, and painted
+                // (O(visible) instead of O(N) on large download lists).
                 let shift_held = ui.input().shift;
                 let cmd_held = ui.input().command;
-                ui.scroll().w_fill().h_fill().children(|ui| {
-                    ui.container(Style::column().w_fill().py(4).px(6).gap(1))
-                        .children(|ui| {
-                            for &idx in &filtered_indices {
-                                let Some(item) = app.downloads.get(idx) else {
-                                    continue;
-                                };
-                                let id = item.id;
-                                let selected = app.selection.contains(id);
-                                let speed_info = app.speed_tracker.speed(id);
-                                let bitmap = app.icon_cache.get(id);
-                                if let Some(act) = render_download_row(
-                                    ui,
-                                    item,
-                                    selected,
-                                    speed_info.as_ref(),
-                                    bitmap,
-                                    shift_held,
-                                    cmd_held,
-                                    s,
-                                ) {
-                                    row_action = Some(act);
-                                }
-                            }
-                        });
-                });
+                let app_ro: &PdmApp = &*app;
+                let indices = app_ro.filtered_indices();
+                let ids = app_ro.filtered_ids();
+                ui.list(indices.len())
+                    .row_height(ROW_SLOT_H)
+                    .style(Style::column().w_fill().h_fill().py(4))
+                    .row_key(|row| ids[row])
+                    .show(|ui, row| {
+                        let Some(&idx) = indices.get(row) else {
+                            return;
+                        };
+                        let Some(item) = app_ro.downloads.get(idx) else {
+                            return;
+                        };
+                        let id = item.id;
+                        let selected = app_ro.selection.contains(id);
+                        let speed_info = app_ro.speed_tracker.speed(id);
+                        let bitmap = app_ro.icon_cache.get(id);
+                        if let Some(act) = render_download_row(
+                            ui,
+                            item,
+                            selected,
+                            speed_info.as_ref(),
+                            bitmap,
+                            shift_held,
+                            cmd_held,
+                            s,
+                        ) {
+                            row_action = Some(act);
+                        }
+                    });
 
                 if let Some(act) = row_action {
                     match act {
                         RowAction::ToggleCheck(id) => app.selection.toggle(id),
                         RowAction::Click { id, shift, command } => {
-                            app.selection.click_row(id, &filtered_ids, shift, command);
+                            app.click_visible_row(id, shift, command);
                         }
                         RowAction::DoubleClick {
                             id,
@@ -421,7 +460,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                 .gap(14),
         )
         .children(|ui| {
-            ui.text(format!(
+            ui.text(format_args!(
                 "{} {}  ·  {} {}",
                 counts.all, s.sidebar.all, counts.downloading, s.sidebar.downloading
             ))
@@ -458,40 +497,55 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
             } else {
                 app.settings.default_proxy.as_str()
             };
-            ui.container(Style::row().items_center().gap(4))
-                .children(|ui| {
+            let (_, proxy_resp) = ui
+                .container(
+                    Style::row()
+                        .items_center()
+                        .gap(4)
+                        .max_w(140)
+                        .overflow_hidden(),
+                )
+                .children_with_response(|ui| {
                     ui.icon(IconName::Globe).size(11).text_color(theme::DIM_FG);
-                    ui.text(default_proxy)
+                    let txt = ui
+                        .text(default_proxy)
                         .text_size(11)
-                        .text_color(theme::MUTED_FG);
+                        .text_color(theme::MUTED_FG)
+                        .truncate();
+                    if default_proxy.len() > 16 {
+                        txt.w(120);
+                    }
                 });
+            if default_proxy.len() > 16 {
+                ui.tooltip(&proxy_resp, default_proxy);
+            }
 
-            let rate_lbl =
-                format_rate_limit(app.settings.global_rate_limit, s.rate_limit.unlimited);
             ui.container(Style::row().items_center().gap(4))
                 .children(|ui| {
                     ui.icon(IconName::Timer).size(11).text_color(theme::DIM_FG);
-                    ui.text(rate_lbl)
-                        .text_size(11)
-                        .tabular_nums(true)
-                        .text_color(theme::MUTED_FG);
+                    ui.text(RateLimitDisplay(
+                        app.settings.global_rate_limit,
+                        s.rate_limit.unlimited,
+                    ))
+                    .text_size(11)
+                    .tabular_nums(true)
+                    .text_color(theme::MUTED_FG);
                 });
 
-            let speed_lbl = if total_bps > 0 {
-                format!("↓ {}{}", format_bytes(total_bps), s.download_row.speed)
-            } else {
-                format!("↓ 0 B{}", s.download_row.speed)
-            };
             let speed_color = if total_bps > 0 {
                 theme::PRIMARY
             } else {
                 theme::DIM_FG
             };
-            ui.text(speed_lbl)
-                .text_size(11)
-                .font_medium()
-                .tabular_nums(true)
-                .text_color(speed_color);
+            ui.text(format_args!(
+                "↓ {}{}",
+                BytesDisplay(total_bps),
+                s.download_row.speed
+            ))
+            .text_size(11)
+            .font_medium()
+            .tabular_nums(true)
+            .text_color(speed_color);
 
             // Winc-style status bar update pill:
             // [↓ 更新] -> click picker (Direct / Proxies / View details) -> [◯ 42%] -> [↻ 重启更新]
@@ -505,7 +559,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                 update_pill_action = Some(act);
             }
 
-            ui.text(format!("v{VERSION}"))
+            ui.text(format_args!("v{VERSION}"))
                 .text_size(10.5)
                 .tabular_nums(true)
                 .text_color(theme::DIM_FG);
@@ -515,6 +569,37 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
             }
         });
     });
+
+    // Main-window keyboard shortcuts (only when no modal dialog is open and unclaimed by inputs)
+    if app.active_dialog.is_none() {
+        if ui.shortcut_pressed(Shortcut::command('n')) {
+            open_new = true;
+        }
+        if ui.shortcut_pressed(Shortcut::command('f')) {
+            if let Some(ref resp) = search_resp {
+                ui.focus(resp);
+            }
+        }
+        if ui.key_pressed(Key::SelectAll) {
+            select_all_visible = true;
+        }
+        if (ui.key_pressed(Key::Delete) || ui.key_pressed(Key::Backspace)) && has_deletable {
+            delete_selected = true;
+        }
+        if ui.key_pressed(Key::Escape) && has_deletable {
+            clear_selection = true;
+        }
+    }
+
+    if toggle_select_all {
+        app.toggle_select_all_visible();
+    }
+    if select_all_visible {
+        app.select_all_visible();
+    }
+    if clear_selection {
+        app.selection.clear();
+    }
 
     // Apply toolbar & status bar actions after layout borrow completes
     if let Some(act) = update_pill_action {
@@ -534,10 +619,14 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     }
     if resume_selected {
         let ids: Vec<u64> = app
-            .downloads
+            .selection
+            .selected
             .iter()
-            .filter(|d| app.selection.contains(d.id) && matches!(d.status, DownloadStatus::Paused))
-            .map(|d| d.id)
+            .copied()
+            .filter(|&id| {
+                app.download_by_id(id)
+                    .is_some_and(|d| matches!(d.status, DownloadStatus::Paused))
+            })
             .collect();
         for id in ids {
             app.spawn_resume(id);
@@ -545,10 +634,14 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     }
     if pause_selected {
         let ids: Vec<u64> = app
-            .downloads
+            .selection
+            .selected
             .iter()
-            .filter(|d| app.selection.contains(d.id) && is_active_status(&d.status))
-            .map(|d| d.id)
+            .copied()
+            .filter(|&id| {
+                app.download_by_id(id)
+                    .is_some_and(|d| is_active_status(&d.status))
+            })
             .collect();
         for id in ids {
             app.spawn_pause(id);
@@ -563,6 +656,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     if open_log {
         app.open_dialog(ActiveDialog::Log(LogDialogState {
             logs: Vec::new(),
+            joined_body: String::new(),
             loading: true,
         }));
         app.spawn_read_logs(50);
@@ -617,180 +711,200 @@ fn render_download_row(
     let completed = matches!(item.status, DownloadStatus::Completed);
     let paused = matches!(item.status, DownloadStatus::Paused);
 
-    ui.key(item.id, |ui| {
-        let mut style = Style::row()
-            .w_fill()
-            .h(36)
-            .items_center()
-            .px(6)
-            .rounded(theme::RADIUS_ROW);
-        if selected {
-            style = style.bg(theme::ROW_SELECTED);
-        }
+    let mut result: Option<RowAction> = None;
+    ui.container(Style::column().w_fill().h(ROW_SLOT_H).px(6).pb(1))
+        .children(|ui| {
+            let mut style = Style::row()
+                .w_fill()
+                .h(36)
+                .items_center()
+                .px(6)
+                .rounded(theme::RADIUS_ROW);
+            if selected {
+                style = style.bg(theme::ROW_SELECTED);
+            }
 
-        let mut check_toggled = false;
-        let (_, row_resp) = ui
-            .container(style)
-            .hover(|s| if selected { s } else { s.bg(theme::ROW_HOVER) })
-            .children_with_response(|ui| {
-                // Checkbox column
-                ui.container(Style::row().w(COL_CHECK_W).items_center())
+            let mut check_toggled = false;
+            let (_, row_resp) = ui
+                .container(style)
+                .hover(|s| if selected { s } else { s.bg(theme::ROW_HOVER) })
+                .children_with_response(|ui| {
+                    // Checkbox column
+                    ui.container(Style::row().w(COL_CHECK_W).items_center())
+                        .children(|ui| {
+                            let mut chk = selected;
+                            if ui.checkbox(&mut chk, "").changed() {
+                                check_toggled = true;
+                            }
+                        });
+
+                    // FileName + native OS file icon
+                    ui.container(
+                        Style::row()
+                            .w_fill()
+                            .items_center()
+                            .gap(8)
+                            .px(6)
+                            .overflow_hidden(),
+                    )
                     .children(|ui| {
-                        let mut chk = selected;
-                        if ui.checkbox(&mut chk, "").changed() {
-                            check_toggled = true;
+                        if let Some(bmp) = bitmap {
+                            ui.image(bmp).size(17, 17);
+                        } else {
+                            ui.icon(IconName::File).size(15).text_color(theme::MUTED_FG);
+                        }
+                        let name_resp = ui
+                            .text(&item.file_name)
+                            .font_medium()
+                            .truncate()
+                            .w_fill()
+                            .response();
+                        if item.file_name.len() > 36 {
+                            ui.tooltip(&name_resp, &item.file_name);
                         }
                     });
 
-                // FileName + native OS file icon
-                ui.container(
-                    Style::row()
-                        .w_fill()
-                        .items_center()
-                        .gap(8)
-                        .px(6)
-                        .overflow_hidden(),
-                )
-                .children(|ui| {
-                    if let Some(bmp) = bitmap {
-                        ui.image(bmp).size(17, 17);
+                    // Size (zero-alloc Display formatting)
+                    ui.container(Style::row().w(COL_SIZE_W).px(6).overflow_hidden())
+                        .children(|ui| {
+                            ui.text(SizeCellDisplay(item, s))
+                                .text_size(12)
+                                .tabular_nums(true)
+                                .text_color(theme::MUTED_FG)
+                                .truncate()
+                                .w_fill();
+                        });
+
+                    // Status
+                    ui.container(
+                        Style::row()
+                            .w(COL_STATUS_W)
+                            .items_center()
+                            .gap(8)
+                            .px(6)
+                            .overflow_hidden(),
+                    )
+                    .children(|ui| {
+                        render_status_cell(ui, item, s);
+                    });
+
+                    // Speed (zero-alloc Display formatting)
+                    ui.container(Style::row().w(COL_SPEED_W).px(6).overflow_hidden())
+                        .children(|ui| {
+                            if live {
+                                if let Some(sp) = speed {
+                                    ui.text(sp.fmt_display(s.download_row.speed))
+                                        .text_size(12)
+                                        .tabular_nums(true)
+                                        .text_color(theme::FG)
+                                        .truncate()
+                                        .w_fill();
+                                } else {
+                                    ui.text("—")
+                                        .text_size(12)
+                                        .tabular_nums(true)
+                                        .text_color(theme::DIM_FG);
+                                }
+                            } else {
+                                ui.text("—")
+                                    .text_size(12)
+                                    .tabular_nums(true)
+                                    .text_color(theme::DIM_FG);
+                            }
+                        });
+
+                    // Remain (ETA, zero-alloc Display formatting)
+                    ui.container(Style::row().w(COL_REMAIN_W).px(6).overflow_hidden())
+                        .children(|ui| {
+                            if live {
+                                ui.text(eta_display(item, speed.map(|sp| sp.bps).unwrap_or(0)))
+                                    .text_size(12)
+                                    .tabular_nums(true)
+                                    .text_color(theme::MUTED_FG)
+                                    .truncate()
+                                    .w_fill();
+                            } else {
+                                ui.text("—")
+                                    .text_size(12)
+                                    .tabular_nums(true)
+                                    .text_color(theme::DIM_FG);
+                            }
+                        });
+
+                    // Proxy
+                    let proxy_text = if item.proxy_name.is_empty() {
+                        "—"
                     } else {
-                        ui.icon(IconName::File).size(15).text_color(theme::MUTED_FG);
-                    }
-                    ui.text(&item.file_name).font_medium().truncate().w_fill();
+                        item.proxy_name.as_str()
+                    };
+                    ui.container(Style::row().w(COL_PROXY_W).px(6).overflow_hidden())
+                        .children(|ui| {
+                            let resp = ui
+                                .text(proxy_text)
+                                .text_size(12)
+                                .text_color(if item.proxy_name.is_empty() {
+                                    theme::DIM_FG
+                                } else {
+                                    theme::MUTED_FG
+                                })
+                                .truncate()
+                                .w_fill()
+                                .response();
+                            if item.proxy_name.len() > 12 {
+                                ui.tooltip(&resp, item.proxy_name.as_str());
+                            }
+                        });
                 });
 
-                // Size
-                let size_text = format_size_cell(item, s);
-                ui.container(Style::row().w(COL_SIZE_W).px(6).overflow_hidden())
-                    .children(|ui| {
-                        ui.text(size_text)
-                            .text_size(12)
-                            .tabular_nums(true)
-                            .text_color(theme::MUTED_FG)
-                            .truncate();
-                    });
-
-                // Status
-                ui.container(
-                    Style::row()
-                        .w(COL_STATUS_W)
-                        .items_center()
-                        .gap(8)
-                        .px(6)
-                        .overflow_hidden(),
-                )
-                .children(|ui| {
-                    render_status_cell(ui, item, s);
-                });
-
-                // Speed
-                let speed_text = if live {
-                    speed
-                        .map(|sp| sp.display(s.download_row.speed))
-                        .unwrap_or_else(|| "—".to_string())
-                } else {
-                    "—".to_string()
-                };
-                ui.container(Style::row().w(COL_SPEED_W).px(6).overflow_hidden())
-                    .children(|ui| {
-                        ui.text(speed_text)
-                            .text_size(12)
-                            .tabular_nums(true)
-                            .text_color(if live && speed.is_some() {
-                                theme::FG
-                            } else {
-                                theme::DIM_FG
-                            })
-                            .truncate();
-                    });
-
-                // Remain (ETA)
-                let remain_text = if live {
-                    compute_eta(item, speed.map(|sp| sp.bps).unwrap_or(0))
-                } else {
-                    "—".to_string()
-                };
-                ui.container(Style::row().w(COL_REMAIN_W).px(6).overflow_hidden())
-                    .children(|ui| {
-                        ui.text(remain_text)
-                            .text_size(12)
-                            .tabular_nums(true)
-                            .text_color(if live { theme::MUTED_FG } else { theme::DIM_FG })
-                            .truncate();
-                    });
-
-                // Proxy
-                let proxy_text = if item.proxy_name.is_empty() {
-                    "—"
-                } else {
-                    item.proxy_name.as_str()
-                };
-                ui.container(Style::row().w(COL_PROXY_W).px(6).overflow_hidden())
-                    .children(|ui| {
-                        ui.text(proxy_text)
-                            .text_size(12)
-                            .text_color(if item.proxy_name.is_empty() {
-                                theme::DIM_FG
-                            } else {
-                                theme::MUTED_FG
-                            })
-                            .truncate();
-                    });
+            // Right-click context menu
+            let mut menu_action: Option<RowAction> = None;
+            ui.context_menu(&row_resp).children(|ui| {
+                if paused && ui.menu_item(s.download_row.resume).clicked() {
+                    menu_action = Some(RowAction::Resume(item.id));
+                }
+                if live && ui.menu_item(s.download_row.pause).clicked() {
+                    menu_action = Some(RowAction::Pause(item.id));
+                }
+                if completed && ui.menu_item(s.download_row.open).clicked() {
+                    menu_action = Some(RowAction::OpenFile(item.save_path.clone()));
+                }
+                if ui.menu_item(s.download_row.open_folder).clicked() {
+                    menu_action = Some(RowAction::OpenFolder(item.save_path.clone()));
+                }
+                if ui.menu_item(s.toolbar.redownload).clicked() {
+                    menu_action = Some(RowAction::Redownload(item.id));
+                }
+                if ui.menu_item(s.download_row.copy_url).clicked() {
+                    menu_action = Some(RowAction::CopyUrl(item.url.clone()));
+                }
+                if ui.menu_item(s.download_row.details).clicked() {
+                    menu_action = Some(RowAction::Details(item.id));
+                }
+                ui.menu_separator();
+                if ui.menu_item(s.toolbar.delete).danger().clicked() {
+                    menu_action = Some(RowAction::Delete(item.id));
+                }
             });
 
-        // Right-click context menu
-        let mut menu_action: Option<RowAction> = None;
-        ui.context_menu(&row_resp).children(|ui| {
-            if paused && ui.menu_item(s.download_row.resume).clicked() {
-                menu_action = Some(RowAction::Resume(item.id));
-            }
-            if live && ui.menu_item(s.download_row.pause).clicked() {
-                menu_action = Some(RowAction::Pause(item.id));
-            }
-            if completed && ui.menu_item(s.download_row.open).clicked() {
-                menu_action = Some(RowAction::OpenFile(item.save_path.clone()));
-            }
-            if ui.menu_item(s.download_row.open_folder).clicked() {
-                menu_action = Some(RowAction::OpenFolder(item.save_path.clone()));
-            }
-            if ui.menu_item(s.toolbar.redownload).clicked() {
-                menu_action = Some(RowAction::Redownload(item.id));
-            }
-            if ui.menu_item(s.download_row.copy_url).clicked() {
-                menu_action = Some(RowAction::CopyUrl(item.url.clone()));
-            }
-            if ui.menu_item(s.download_row.details).clicked() {
-                menu_action = Some(RowAction::Details(item.id));
-            }
-            ui.menu_separator();
-            if ui.menu_item(s.toolbar.delete).danger().clicked() {
-                menu_action = Some(RowAction::Delete(item.id));
+            if menu_action.is_some() {
+                result = menu_action;
+            } else if check_toggled {
+                result = Some(RowAction::ToggleCheck(item.id));
+            } else if row_resp.double_clicked() {
+                result = Some(RowAction::DoubleClick {
+                    id: item.id,
+                    completed,
+                    save_path: item.save_path.clone(),
+                });
+            } else if row_resp.clicked() {
+                result = Some(RowAction::Click {
+                    id: item.id,
+                    shift: shift_held,
+                    command: cmd_held,
+                });
             }
         });
-
-        if menu_action.is_some() {
-            return menu_action;
-        }
-        if check_toggled {
-            return Some(RowAction::ToggleCheck(item.id));
-        }
-        if row_resp.double_clicked() {
-            return Some(RowAction::DoubleClick {
-                id: item.id,
-                completed,
-                save_path: item.save_path.clone(),
-            });
-        }
-        if row_resp.clicked() {
-            return Some(RowAction::Click {
-                id: item.id,
-                shift: shift_held,
-                command: cmd_held,
-            });
-        }
-        None
-    })
+    result
 }
 
 fn render_status_cell(ui: &mut Ui<'_>, item: &DownloadItem, s: &crate::i18n::Strings) {
@@ -801,12 +915,11 @@ fn render_status_cell(ui: &mut Ui<'_>, item: &DownloadItem, s: &crate::i18n::Str
         }
         DownloadStatus::Retrying | DownloadStatus::Merging => {
             let label = status_label(&item.status, s);
-            let txt = if item.total_size > 0 {
-                format!("{label} · {pct}%")
+            if item.total_size > 0 {
+                status_dot_display(ui, theme::WARNING, format_args!("{label} · {pct}%"));
             } else {
-                label.to_string()
-            };
-            status_dot_label(ui, theme::WARNING, &txt);
+                status_dot_label(ui, theme::WARNING, label);
+            }
         }
         DownloadStatus::Completed => {
             status_dot_label(ui, theme::SUCCESS, s.status.completed);
@@ -818,43 +931,74 @@ fn render_status_cell(ui: &mut Ui<'_>, item: &DownloadItem, s: &crate::i18n::Str
             status_dot_label(ui, theme::DIM_FG, s.status.queued);
         }
         status if is_failed(status) => {
-            let (code, message) = failure_text(status, &item.error_message);
-            let label = match code {
-                Some(c) => format!("{} · HTTP {c}", s.status.failed),
-                None => s.status.failed.to_string(),
-            };
-            ui.container(Style::row().items_center().gap(6))
-                .children(|ui| {
-                    ui.container(Style::row().w(6).h(6).rounded(3).bg(theme::DANGER));
-                    let resp = ui
-                        .text(label)
+            let (code, message) = failure_text_ref(status, &item.error_message);
+            ui.container(
+                Style::row()
+                    .w_fill()
+                    .items_center()
+                    .gap(6)
+                    .overflow_hidden(),
+            )
+            .children(|ui| {
+                ui.container(Style::row().w(6).h(6).rounded(3).bg(theme::DANGER));
+                let resp = match code {
+                    Some(c) => ui
+                        .text(format_args!("{} · HTTP {c}", s.status.failed))
                         .text_size(12)
                         .text_color(theme::DANGER)
-                        .response();
-                    if !message.is_empty() {
-                        ui.tooltip(&resp, &message);
-                    }
-                });
+                        .truncate()
+                        .w_fill()
+                        .response(),
+                    None => ui
+                        .text(s.status.failed)
+                        .text_size(12)
+                        .text_color(theme::DANGER)
+                        .truncate()
+                        .w_fill()
+                        .response(),
+                };
+                if !message.is_empty() {
+                    ui.tooltip(&resp, message);
+                }
+            });
         }
         status if is_active_status(status) && item.total_size > 0 => {
             ui.progress(pct as f64 / 100.0).w(86);
-            ui.text(format!("{pct}%"))
+            ui.text(format_args!("{pct}%"))
                 .text_size(11)
                 .tabular_nums(true)
                 .text_color(theme::MUTED_FG);
         }
         status => {
-            ui.text(status_label(status, s)).text_size(12).muted();
+            ui.text(status_label(status, s))
+                .text_size(12)
+                .muted()
+                .truncate()
+                .w_fill();
         }
     }
 }
 
 fn status_dot_label(ui: &mut Ui<'_>, dot: cpui::Color, label: &str) {
-    ui.container(Style::row().items_center().gap(6))
-        .children(|ui| {
-            ui.container(Style::row().w(6).h(6).rounded(3).bg(dot));
-            ui.text(label).text_size(12).text_color(theme::MUTED_FG);
-        });
+    status_dot_display(ui, dot, label);
+}
+
+fn status_dot_display(ui: &mut Ui<'_>, dot: cpui::Color, label: impl std::fmt::Display) {
+    ui.container(
+        Style::row()
+            .w_fill()
+            .items_center()
+            .gap(6)
+            .overflow_hidden(),
+    )
+    .children(|ui| {
+        ui.container(Style::row().w(6).h(6).rounded(3).bg(dot));
+        ui.text(label)
+            .text_size(12)
+            .text_color(theme::MUTED_FG)
+            .truncate()
+            .w_fill();
+    });
 }
 
 fn type_filter_label(kind: TypeFilter, s: &crate::i18n::Strings) -> &'static str {
@@ -889,10 +1033,6 @@ fn render_status_update_pill(
 ) -> Option<UpdatePillAction> {
     match state {
         AppUpdateState::Available { info, .. } => {
-            let tip = s
-                .about
-                .status_update_tip
-                .replace("{v}", &info.latest_version);
             let (_, resp) = ui
                 .container(
                     Style::row()
@@ -913,13 +1053,20 @@ fn render_status_update_pill(
                         .font_medium()
                         .text_color(theme::PRIMARY);
                 });
-            let header = s
-                .about
-                .update_menu_header
-                .replace("{v}", &info.latest_version);
-            let (menu_open, action) =
-                render_update_picker_menu(ui, &resp, &header, proxies, default_proxy, s);
-            if !menu_open {
+            let (menu_open, action) = render_update_picker_menu(
+                ui,
+                &resp,
+                s.about.update_menu_header,
+                &info.latest_version,
+                proxies,
+                default_proxy,
+                s,
+            );
+            if !menu_open && resp.hovered() {
+                let tip = s
+                    .about
+                    .status_update_tip
+                    .replace("{v}", &info.latest_version);
                 ui.tooltip(&resp, &tip);
             }
             action
@@ -932,25 +1079,6 @@ fn render_status_update_pill(
             percent,
         } => {
             let pct = *percent;
-            let via = if proxy_name.is_empty() {
-                s.new_download.direct
-            } else {
-                proxy_name.as_str()
-            };
-            let tip = s
-                .about
-                .status_downloading_tip
-                .replace("{v}", &info.latest_version)
-                .replace("{via}", via)
-                .replace("{done}", &format_bytes(*downloaded))
-                .replace(
-                    "{total}",
-                    &if *total > 0 {
-                        format_bytes(*total)
-                    } else {
-                        "—".to_string()
-                    },
-                );
             let (_, resp) = ui
                 .container(
                     Style::row()
@@ -964,20 +1092,37 @@ fn render_status_update_pill(
                 )
                 .children_with_response(|ui| {
                     draw_progress_ring(ui, pct);
-                    ui.text(format!("{pct}%"))
+                    ui.text(format_args!("{pct}%"))
                         .text_size(11)
                         .font_medium()
                         .tabular_nums(true)
                         .text_color(theme::PRIMARY);
                 });
-            ui.tooltip(&resp, &tip);
+            if resp.hovered() {
+                let via = if proxy_name.is_empty() {
+                    s.new_download.direct
+                } else {
+                    proxy_name.as_str()
+                };
+                let tip = s
+                    .about
+                    .status_downloading_tip
+                    .replace("{v}", &info.latest_version)
+                    .replace("{via}", via)
+                    .replace("{done}", &format_bytes(*downloaded))
+                    .replace(
+                        "{total}",
+                        &if *total > 0 {
+                            format_bytes(*total)
+                        } else {
+                            "—".to_string()
+                        },
+                    );
+                ui.tooltip(&resp, &tip);
+            }
             None
         }
         AppUpdateState::Ready { info, .. } => {
-            let tip = s
-                .about
-                .status_ready_tip
-                .replace("{v}", &info.latest_version);
             let (_, resp) = ui
                 .container(
                     Style::row()
@@ -998,7 +1143,13 @@ fn render_status_update_pill(
                         .font_medium()
                         .text_color(theme::PRIMARY_FG);
                 });
-            ui.tooltip(&resp, &tip);
+            if resp.hovered() {
+                let tip = s
+                    .about
+                    .status_ready_tip
+                    .replace("{v}", &info.latest_version);
+                ui.tooltip(&resp, &tip);
+            }
             resp.clicked().then_some(UpdatePillAction::Restart)
         }
         AppUpdateState::Failed {
@@ -1026,12 +1177,15 @@ fn render_status_update_pill(
                         .font_medium()
                         .text_color(theme::DANGER);
                 });
-            let header = s
-                .about
-                .update_retry_header
-                .replace("{v}", &info.latest_version);
-            let (menu_open, action) =
-                render_update_picker_menu(ui, &resp, &header, proxies, default_proxy, s);
+            let (menu_open, action) = render_update_picker_menu(
+                ui,
+                &resp,
+                s.about.update_retry_header,
+                &info.latest_version,
+                proxies,
+                default_proxy,
+                s,
+            );
             if !menu_open {
                 ui.tooltip(&resp, error);
             }
@@ -1046,7 +1200,8 @@ fn render_status_update_pill(
 fn render_update_picker_menu(
     ui: &mut Ui<'_>,
     trigger: &cpui::Response,
-    header: &str,
+    header_template: &str,
+    latest_version: &str,
     proxies: &HashMap<String, ProxyConfig>,
     default_proxy: &str,
     s: &crate::i18n::Strings,
@@ -1057,6 +1212,7 @@ fn render_update_picker_menu(
         .side(Side::Top)
         .align(Align::End)
         .children(|ui| {
+            let header = header_template.replace("{v}", latest_version);
             ui.menu_label(header);
             if ui
                 .menu_item(s.about.update_direct)
@@ -1116,4 +1272,22 @@ fn draw_progress_ring(ui: &mut Ui<'_>, percent: u8) {
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_rate_options_inserts_custom_rate_in_sorted_order() {
+        let presets = global_rate_options(0, "Unlimited");
+        assert_eq!(presets.len(), GLOBAL_RATE_PRESETS.len());
+        assert_eq!(presets[0], (0, "Unlimited".to_string()));
+
+        let custom_2mb = 2 * 1024 * 1024;
+        let with_custom = global_rate_options(custom_2mb, "Unlimited");
+        assert_eq!(with_custom.len(), GLOBAL_RATE_PRESETS.len() + 1);
+        assert!(with_custom.contains(&(custom_2mb, "2 MB/s".to_string())));
+        assert!(with_custom.windows(2).all(|w| w[0].0 < w[1].0));
+    }
 }

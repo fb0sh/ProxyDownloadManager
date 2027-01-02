@@ -126,7 +126,7 @@ pub fn macos_app_bundle_for_exe(exe: &Path) -> Option<PathBuf> {
         return None;
     }
     let app_dir = contents_dir.parent()?;
-    if app_dir.extension()?.to_str()? != "app" {
+    if !app_dir.extension()?.to_str()?.eq_ignore_ascii_case("app") {
         return None;
     }
     Some(app_dir.to_path_buf())
@@ -240,6 +240,37 @@ pub fn replace_dir_in_place(current_dir: &Path, new_dir: &Path) -> Result<PathBu
     Ok(current_dir.to_path_buf())
 }
 
+/// Fail-fast validation before downloading so unsupported release assets or non-bundle macOS
+/// installs do not waste bandwidth downloading a multi-megabyte archive.
+pub fn validate_stage_prerequisites(current_exe: &Path, asset_name: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = current_exe;
+        if !asset_name.ends_with(".exe") {
+            return Err(format!("Unsupported Windows update asset: {asset_name}"));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !asset_name.ends_with(".app.zip") {
+            return Err(format!("Unsupported macOS update asset: {asset_name}"));
+        }
+        macos_app_bundle_for_exe(current_exe).ok_or_else(|| {
+            "In-app update requires running from ProxyDownloadManager.app".to_string()
+        })?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = current_exe;
+        if !asset_name.ends_with(".tar.gz") {
+            return Err(format!("Unsupported Linux update asset: {asset_name}"));
+        }
+        Ok(())
+    }
+}
+
 /// Download and verify the release asset into a same-volume staging location WITHOUT replacing
 /// the running executable yet (Winc two-phase flow: download -> Ready -> user clicks Restart).
 pub async fn download_and_stage_update(
@@ -252,6 +283,7 @@ pub async fn download_and_stage_update(
 ) -> Result<StagedUpdate, String> {
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Cannot determine executable path: {e}"))?;
+    validate_stage_prerequisites(&current_exe, asset_name)?;
     let exe_dir = current_exe
         .parent()
         .ok_or_else(|| "Cannot determine executable directory".to_string())?;
@@ -367,7 +399,10 @@ fn verify_and_prepare_stage(
             let _ = fs::remove_dir_all(&unpack_dir);
             "Updated binary not found inside tar.gz archive".to_string()
         })?;
-        verify_magic(&new_bin, b"\x7fELF")?;
+        if let Err(e) = verify_magic(&new_bin, b"\x7fELF") {
+            let _ = fs::remove_dir_all(&unpack_dir);
+            return Err(e);
+        }
         Ok(StagedUpdate {
             payload: StagedPayload::Binary {
                 current_exe: current_exe.to_path_buf(),
@@ -393,11 +428,15 @@ fn find_app_bundle(dir: &Path) -> Option<PathBuf> {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn find_binary_named(dir: &Path, name: &str) -> Option<PathBuf> {
     for entry in fs::read_dir(dir).ok()? {
-        let path = entry.ok()?.path();
-        if path.is_file() && path.file_name().and_then(|s| s.to_str()) == Some(name) {
+        let entry = entry.ok()?;
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_file() && path.file_name().and_then(|s| s.to_str()) == Some(name) {
             return Some(path);
         }
-        if path.is_dir() {
+        if ft.is_dir() {
             if let Some(found) = find_binary_named(&path, name) {
                 return Some(found);
             }
@@ -485,5 +524,35 @@ mod tests {
             macos_app_bundle_for_exe(Path::new("/usr/local/bin/proxydownloadmanager")),
             None
         );
+    }
+
+    #[test]
+    fn validate_stage_prerequisites_rejects_mismatched_assets() {
+        let exe = Path::new("/tmp/proxydownloadmanager");
+        assert!(validate_stage_prerequisites(exe, "README.txt").is_err());
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert!(validate_stage_prerequisites(exe, "pdm-linux-amd64.tar.gz").is_ok());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn find_binary_named_skips_symlinks_and_avoids_cycles() {
+        let tmp = std::env::temp_dir().join(format!("pdm_self_update_sym_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let sub = tmp.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        // Create a symlink cycle back to tmp and a symlink pretending to be the binary
+        std::os::unix::fs::symlink(&tmp, sub.join("loop")).unwrap();
+        let decoy = tmp.join("decoy");
+        fs::write(&decoy, b"\x7fELF").unwrap();
+        std::os::unix::fs::symlink(&decoy, tmp.join("proxydownloadmanager")).unwrap();
+        // Symlinked binary must be ignored and loop must not stack-overflow
+        assert!(find_binary_named(&tmp, "proxydownloadmanager").is_none());
+
+        let real = sub.join("proxydownloadmanager");
+        fs::write(&real, b"\x7fELF").unwrap();
+        assert_eq!(find_binary_named(&tmp, "proxydownloadmanager"), Some(real));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -4,19 +4,20 @@ use crate::app::{
 use crate::bridge::DetailsControlKind;
 use crate::desktop;
 use crate::model::format::{
-    error_detail, failure_text, format_bytes, format_rate_limit, is_active_status, is_failed,
-    is_segment_item, status_label,
+    error_detail, failure_text_ref, format_bytes, format_rate_limit, is_active_status, is_failed,
+    is_segment_item, status_label, BytesDisplay, RateLimitDisplay,
 };
 use crate::model::headers::rows_to_headers;
 use crate::model::progress::{
     connection_segments, live_connection_count, overall_percent, ConnectionSegment,
 };
 use crate::model::runtime_controls::runtime_control_capabilities;
-use crate::model::speed::compute_eta;
+use crate::model::speed::eta_display;
 use crate::model::url::compact_url;
 use crate::ui::{headers_editor, theme};
-use cpui::{IconName, Rect, Sizing, Style, Ui};
+use cpui::{IconName, Key, Rect, Sizing, Style, Ui};
 use pdm_core::types::DownloadStatus;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const CONN_OPTIONS: &[u32] = &[0, 1, 4, 8, 16, 32, 64];
@@ -49,43 +50,34 @@ fn with_current_u64(base: &[u64], cur: u64) -> Vec<u64> {
 pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     let s = app.s();
     let Some(download_id) = app.details.as_ref().map(|d| d.download_id) else {
-        ui.container(
-            Style::column()
-                .w_fill()
-                .h_fill()
-                .bg(theme::FRAME_BG)
-                .items_center()
-                .justify_center(),
-        )
-        .children(|ui| {
-            ui.text("No download selected").muted();
-        });
+        render_fallback_shell(ui, s.properties.title, s.properties.no_selection);
+        if ui.key_pressed(Key::Escape) {
+            app.close_details_window();
+        }
         return;
     };
 
     let Some(item_idx) = app.download_index(download_id) else {
-        ui.container(
-            Style::column()
-                .w_fill()
-                .h_fill()
-                .bg(theme::FRAME_BG)
-                .items_center()
-                .justify_center(),
-        )
-        .children(|ui| {
-            ui.text(s.download_table.loading).muted();
-        });
+        render_fallback_shell(ui, s.properties.title, s.download_table.loading);
+        if ui.key_pressed(Key::Escape) {
+            app.close_details_window();
+        }
         return;
     };
+
+    // Keep stalled download speed decaying in sync with 1s UI repaints
+    if is_active_status(&app.downloads[item_idx].status) {
+        app.maybe_tick_speed_decay();
+        ui.request_repaint_after(Duration::from_secs(1));
+    }
+
+    // Pre-refresh cached sorted proxy names before taking an immutable borrow on `app.downloads`
+    let _ = app.sorted_proxy_names();
 
     // Borrow the DownloadItem directly from `app.downloads` (zero deep-clone per frame).
     let item_ref = &app.downloads[item_idx];
     if !item_ref.file_name.is_empty() {
         ui.set_title(&item_ref.file_name);
-    }
-
-    if is_active_status(&item_ref.status) {
-        ui.request_repaint_after(Duration::from_secs(1));
     }
 
     // Ensure headers are seeded once per download ID & adjust window height on tab switch
@@ -100,11 +92,16 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
             d.last_applied_height = target_h;
             ui.set_window_size(DETAILS_WIDTH, target_h);
         }
-        let copied = d
-            .url_copied_until
-            .is_some_and(|until| Instant::now() < until);
-        if copied {
-            ui.request_repaint_after(Duration::from_millis(400));
+        let now = Instant::now();
+        let copied = d.url_copied_until.is_some_and(|until| now < until);
+        if let Some(until) = d.url_copied_until {
+            if now < until {
+                ui.request_repaint_after(
+                    until
+                        .saturating_duration_since(now)
+                        .max(Duration::from_millis(50)),
+                );
+            }
         }
         (
             d.tab,
@@ -128,8 +125,12 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     let segments_mode = is_segment_item(&item.content_type, &item.file_name);
     let progress = overall_percent(item.downloaded, item.total_size, &item.status);
 
-    let (fail_code, fail_msg) = failure_text(&item.status, &item.error_message);
-    let fail_detail = error_detail(fail_code, &fail_msg);
+    let (fail_code, fail_msg) = if failed {
+        failure_text_ref(&item.status, &item.error_message)
+    } else {
+        (None, "")
+    };
+    let status_danger = failed || control_error.is_some();
     let status_text = if control_busy == Some("proxy") {
         s.properties.switching_proxy.to_string()
     } else if let Some(err) = &control_error {
@@ -143,10 +144,11 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         format!("{} · {progress}%", status_label(&item.status, s))
     };
     let status_tooltip = if failed {
+        let fail_detail = error_detail(fail_code, fail_msg);
         if !fail_detail.is_empty() {
             Some(fail_detail)
         } else if !fail_msg.is_empty() {
-            Some(fail_msg)
+            Some(fail_msg.to_string())
         } else {
             None
         }
@@ -155,54 +157,16 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     };
 
     let live_count = live_connection_count(item);
-    let conn_label = if item.connections == 0 {
-        s.properties
-            .auto_live
-            .replace("{n}", &live_count.to_string())
+    let slices = if tab == DetailsTab::Overview {
+        Rc::new(connection_segments(
+            &item.parts,
+            if item.parts.is_empty() { live_count } else { 0 },
+            &item.status,
+        ))
     } else {
-        item.connections.to_string()
+        Rc::new(Vec::new())
     };
-    let slices = connection_segments(
-        &item.parts,
-        if item.parts.is_empty() { live_count } else { 0 },
-        &item.status,
-    );
 
-    let size_text = if segments_mode {
-        if item.total_size > 0 {
-            s.properties
-                .segments
-                .replace("{done}", &item.downloaded.to_string())
-                .replace("{total}", &item.total_size.to_string())
-        } else {
-            "—".to_string()
-        }
-    } else if item.total_size > 0 {
-        format_bytes(item.total_size)
-    } else {
-        "—".to_string()
-    };
-    let downloaded_text = if segments_mode {
-        item.downloaded.to_string()
-    } else {
-        format_bytes(item.downloaded)
-    };
-    let remain_text = if active {
-        speed_info
-            .as_ref()
-            .map(|sp| compute_eta(item, sp.bps))
-            .unwrap_or_else(|| "—".to_string())
-    } else {
-        "—".to_string()
-    };
-    let speed_text = if active {
-        speed_info
-            .as_ref()
-            .map(|sp| sp.display(s.download_row.speed))
-            .unwrap_or_else(|| "—".to_string())
-    } else {
-        "—".to_string()
-    };
     let resume_text = match item.resumable {
         Some(true) => s.properties.supported,
         Some(false) => s.properties.unsupported,
@@ -213,40 +177,48 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     } else {
         item.proxy_name.as_str()
     };
-    let rate_display = format_rate_limit(item.rate_limit_bps, s.rate_limit.unlimited);
 
-    // Dropdown options for runtime controls
-    let mut proxy_names: Vec<String> = app.settings.proxies.keys().cloned().collect();
-    proxy_names.sort();
-    if !item.proxy_name.is_empty() && !proxy_names.contains(&item.proxy_name) {
-        proxy_names.insert(0, item.proxy_name.clone());
-    }
-    let mut proxy_opts: Vec<(String, String)> = Vec::with_capacity(proxy_names.len() + 1);
-    proxy_opts.push((String::new(), s.new_download.no_proxy.to_string()));
-    for name in &proxy_names {
-        proxy_opts.push((name.clone(), name.clone()));
-    }
+    // Dropdown options for runtime controls (skip all allocations when completed/failed)
+    let (proxy_opts, conn_opts, custom_rate_opts) = if adjustable {
+        let mut proxy_names: Vec<&str> = app.settings.proxies.keys().map(String::as_str).collect();
+        proxy_names.sort_unstable();
+        if !item.proxy_name.is_empty() && !proxy_names.contains(&item.proxy_name.as_str()) {
+            proxy_names.insert(0, item.proxy_name.as_str());
+        }
+        let mut proxy_opts: Vec<(String, String)> = Vec::with_capacity(proxy_names.len() + 1);
+        proxy_opts.push((String::new(), s.new_download.no_proxy.to_string()));
+        for name in proxy_names {
+            proxy_opts.push((name.to_string(), name.to_string()));
+        }
 
-    let auto_opt = s
-        .new_download
-        .auto_suggested
-        .replace("{n}", &live_count.to_string());
-    let conn_opts: Vec<(u32, String)> = with_current_u32(CONN_OPTIONS, item.connections)
-        .into_iter()
-        .map(|n| {
-            let lbl = if n == 0 {
-                auto_opt.clone()
-            } else {
-                n.to_string()
-            };
-            (n, lbl)
-        })
-        .collect();
+        let auto_opt = s
+            .new_download
+            .auto_suggested
+            .replace("{n}", &live_count.to_string());
+        let conn_opts: Vec<(u32, String)> = with_current_u32(CONN_OPTIONS, item.connections)
+            .into_iter()
+            .map(|n| {
+                let lbl = if n == 0 {
+                    auto_opt.clone()
+                } else {
+                    n.to_string()
+                };
+                (n, lbl)
+            })
+            .collect();
 
-    let rate_opts: Vec<(u64, String)> = with_current_u64(RATE_OPTIONS, item.rate_limit_bps)
-        .into_iter()
-        .map(|bps| (bps, format_rate_limit(bps, s.rate_limit.unlimited)))
-        .collect();
+        let custom_rate_opts = if RATE_OPTIONS.contains(&item.rate_limit_bps) {
+            Vec::new()
+        } else {
+            with_current_u64(RATE_OPTIONS, item.rate_limit_bps)
+                .into_iter()
+                .map(|bps| (bps, format_rate_limit(bps, s.rate_limit.unlimited)))
+                .collect()
+        };
+        (proxy_opts, conn_opts, custom_rate_opts)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
 
     let bitmap = app.icon_cache.get(item_id);
 
@@ -312,7 +284,11 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                     .response();
                 ui.tooltip(&url_resp, &item.url);
 
-                let copy_lbl = if url_copied { "OK" } else { s.properties.copy };
+                let copy_lbl = if url_copied {
+                    s.properties.copied
+                } else {
+                    s.properties.copy
+                };
                 if ui
                     .button(copy_lbl)
                     .outline()
@@ -385,35 +361,92 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                             196.0,
                                             s.properties.status,
                                             &status_text,
-                                            failed,
+                                            status_danger,
                                             status_tooltip.as_deref(),
                                         );
-                                        meta_field(ui, s.properties.size, &size_text, false, None);
-                                        meta_field(
-                                            ui,
-                                            s.properties.remain,
-                                            &remain_text,
-                                            false,
-                                            None,
-                                        );
+                                        if segments_mode {
+                                            if item.total_size > 0 {
+                                                meta_field_display(
+                                                    ui,
+                                                    s.properties.size,
+                                                    TemplateTwoU64(
+                                                        s.properties.segments,
+                                                        "{done}",
+                                                        item.downloaded,
+                                                        "{total}",
+                                                        item.total_size,
+                                                    ),
+                                                );
+                                            } else {
+                                                meta_field(ui, s.properties.size, "—", false, None);
+                                            }
+                                        } else if item.total_size > 0 {
+                                            meta_field_display(
+                                                ui,
+                                                s.properties.size,
+                                                BytesDisplay(item.total_size),
+                                            );
+                                        } else {
+                                            meta_field(ui, s.properties.size, "—", false, None);
+                                        }
+                                        if active {
+                                            meta_field_display(
+                                                ui,
+                                                s.properties.remain,
+                                                eta_display(
+                                                    item,
+                                                    speed_info
+                                                        .as_ref()
+                                                        .map(|sp| sp.bps)
+                                                        .unwrap_or(0),
+                                                ),
+                                            );
+                                        } else {
+                                            meta_field(ui, s.properties.remain, "—", false, None);
+                                        }
                                     });
                                     // Row 2
                                     ui.container(Style::row().w_fill().gap(10)).children(|ui| {
-                                        meta_field_w(
-                                            ui,
-                                            196.0,
-                                            s.properties.downloaded,
-                                            &downloaded_text,
-                                            false,
-                                            None,
-                                        );
-                                        meta_field(
-                                            ui,
-                                            s.download_table.speed,
-                                            &speed_text,
-                                            false,
-                                            None,
-                                        );
+                                        if segments_mode {
+                                            meta_field_w_display(
+                                                ui,
+                                                196.0,
+                                                s.properties.downloaded,
+                                                item.downloaded,
+                                            );
+                                        } else {
+                                            meta_field_w_display(
+                                                ui,
+                                                196.0,
+                                                s.properties.downloaded,
+                                                BytesDisplay(item.downloaded),
+                                            );
+                                        }
+                                        if active {
+                                            if let Some(sp) = speed_info.as_ref() {
+                                                meta_field_display(
+                                                    ui,
+                                                    s.download_table.speed,
+                                                    sp.fmt_display(s.download_row.speed),
+                                                );
+                                            } else {
+                                                meta_field(
+                                                    ui,
+                                                    s.download_table.speed,
+                                                    "—",
+                                                    false,
+                                                    None,
+                                                );
+                                            }
+                                        } else {
+                                            meta_field(
+                                                ui,
+                                                s.download_table.speed,
+                                                "—",
+                                                false,
+                                                None,
+                                            );
+                                        }
                                         meta_field(
                                             ui,
                                             s.properties.resume_short,
@@ -432,13 +465,30 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                             false,
                                             None,
                                         );
-                                        meta_field(ui, s.properties.conn, &conn_label, false, None);
-                                        meta_field(
+                                        if item.connections == 0 {
+                                            meta_field_display(
+                                                ui,
+                                                s.properties.conn,
+                                                TemplateOneUsize(
+                                                    s.properties.auto_live,
+                                                    "{n}",
+                                                    live_count as usize,
+                                                ),
+                                            );
+                                        } else {
+                                            meta_field_display(
+                                                ui,
+                                                s.properties.conn,
+                                                item.connections,
+                                            );
+                                        }
+                                        meta_field_display(
                                             ui,
                                             s.properties.speed_limit,
-                                            &rate_display,
-                                            false,
-                                            None,
+                                            RateLimitDisplay(
+                                                item.rate_limit_bps,
+                                                s.rate_limit.unlimited,
+                                            ),
                                         );
                                     });
                                 });
@@ -454,7 +504,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                         ui.container(Style::row().w_fill().items_center().gap(10))
                             .children(|ui| {
                                 ui.progress(progress as f64 / 100.0).w_fill();
-                                ui.text(format!("{progress}%"))
+                                ui.text(format_args!("{progress}%"))
                                     .text_size(11.5)
                                     .font_medium()
                                     .tabular_nums(true)
@@ -469,15 +519,15 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                 } else {
                                     slices.len()
                                 };
-                                ui.text(
-                                    s.properties
-                                        .connection_progress
-                                        .replace("{n}", &seg_count.to_string()),
-                                )
+                                ui.text(TemplateOneUsize(
+                                    s.properties.connection_progress,
+                                    "{n}",
+                                    seg_count,
+                                ))
                                 .text_size(11)
                                 .font_medium()
                                 .text_color(theme::MUTED_FG);
-                                render_connection_segments_bar(ui, &slices);
+                                render_connection_segments_bar(ui, slices);
                             });
                     }
                 });
@@ -521,13 +571,27 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                     }
 
                     let mut r_val = item.rate_limit_bps;
-                    if ui
-                        .select(&mut r_val, &rate_opts)
-                        .small()
-                        .w(108)
-                        .disabled(!caps.rate_limit || control_busy.is_some())
-                        .changed()
-                    {
+                    let rate_changed = if custom_rate_opts.is_empty() {
+                        let preset_rate_opts = [
+                            (0u64, s.rate_limit.unlimited),
+                            (256 * 1024, "256 KB/s"),
+                            (1024 * 1024, "1 MB/s"),
+                            (5 * 1024 * 1024, "5 MB/s"),
+                            (10 * 1024 * 1024, "10 MB/s"),
+                        ];
+                        ui.select(&mut r_val, &preset_rate_opts)
+                            .small()
+                            .w(108)
+                            .disabled(!caps.rate_limit || control_busy.is_some())
+                            .changed()
+                    } else {
+                        ui.select(&mut r_val, &custom_rate_opts)
+                            .small()
+                            .w(108)
+                            .disabled(!caps.rate_limit || control_busy.is_some())
+                            .changed()
+                    };
+                    if rate_changed {
                         new_rate = Some(r_val);
                     }
                 }
@@ -668,7 +732,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         }
         app.spawn_redownload(item_id, true);
     }
-    if close_clicked {
+    if close_clicked || ui.key_pressed(Key::Escape) {
         app.close_details_window();
     }
     if pause_clicked {
@@ -683,6 +747,130 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         }
         app.spawn_delete(vec![item_id], false, true);
     }
+}
+
+fn render_fallback_shell(ui: &mut Ui<'_>, title: &str, message: &str) {
+    let bar = ui.title_bar_insets();
+    let left_inset = (bar.left - theme::ISLAND_MARGIN).max(14.0);
+    ui.container(
+        Style::column()
+            .w_fill()
+            .h_fill()
+            .bg(theme::FRAME_BG)
+            .p(theme::ISLAND_MARGIN),
+    )
+    .children(|ui| {
+        ui.container(
+            Style::column()
+                .w_fill()
+                .h_fill()
+                .rounded(theme::RADIUS_ISLAND)
+                .bg(theme::CARD_BG)
+                .overflow_hidden(),
+        )
+        .children(|ui| {
+            ui.container(
+                Style::row()
+                    .w_fill()
+                    .h(theme::TOP_BAR_H)
+                    .items_center()
+                    .pl(left_inset)
+                    .pr(10)
+                    .gap(8)
+                    .border_b(1, theme::BORDER),
+            )
+            .drag_window()
+            .children(|ui| {
+                ui.text(title)
+                    .text_size(12.5)
+                    .font_semibold()
+                    .text_color(theme::FG);
+                ui.spacer();
+                theme::winc_window_controls(ui, false);
+            });
+            ui.container(
+                Style::column()
+                    .w_fill()
+                    .h_fill()
+                    .items_center()
+                    .justify_center(),
+            )
+            .children(|ui| {
+                ui.text(message).muted();
+            });
+        });
+    });
+}
+
+struct TemplateOneUsize(&'static str, &'static str, usize);
+
+impl std::fmt::Display for TemplateOneUsize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some((before, after)) = self.0.split_once(self.1) {
+            write!(f, "{before}{}{after}", self.2)
+        } else {
+            f.write_str(self.0)
+        }
+    }
+}
+
+struct TemplateTwoU64(&'static str, &'static str, u64, &'static str, u64);
+
+impl std::fmt::Display for TemplateTwoU64 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some((before, rest)) = self.0.split_once(self.1) {
+            if let Some((mid, after)) = rest.split_once(self.3) {
+                return write!(f, "{before}{}{mid}{}{after}", self.2, self.4);
+            }
+        }
+        write!(f, "{} / {}", self.2, self.4)
+    }
+}
+
+fn meta_field_display(ui: &mut Ui<'_>, label: &str, value: impl std::fmt::Display) {
+    ui.container(
+        Style::row()
+            .w_fill()
+            .items_center()
+            .gap(5)
+            .overflow_hidden(),
+    )
+    .children(|ui| {
+        ui.text(label).text_size(11.5).text_color(theme::MUTED_FG);
+        let resp = ui
+            .text(&value)
+            .text_size(12)
+            .tabular_nums(true)
+            .truncate()
+            .w_fill()
+            .response();
+        if resp.hovered() {
+            ui.tooltip(&resp, value.to_string());
+        }
+    });
+}
+
+fn meta_field_w_display(ui: &mut Ui<'_>, width: f32, label: &str, value: impl std::fmt::Display) {
+    ui.container(
+        Style::row()
+            .w(width)
+            .items_center()
+            .gap(5)
+            .overflow_hidden(),
+    )
+    .children(|ui| {
+        ui.text(label).text_size(11.5).text_color(theme::MUTED_FG);
+        let resp = ui
+            .text(&value)
+            .text_size(12)
+            .tabular_nums(true)
+            .truncate()
+            .w_fill()
+            .response();
+        if resp.hovered() {
+            ui.tooltip(&resp, value.to_string());
+        }
+    });
 }
 
 fn meta_field(ui: &mut Ui<'_>, label: &str, value: &str, danger: bool, tooltip: Option<&str>) {
@@ -742,35 +930,52 @@ fn meta_field_w(
     });
 }
 
-fn render_connection_segments_bar(ui: &mut Ui<'_>, slices: &[ConnectionSegment]) {
-    let slices_owned = slices.to_vec();
+fn render_connection_segments_bar(ui: &mut Ui<'_>, slices: Rc<Vec<ConnectionSegment>>) {
+    let slices_paint = Rc::clone(&slices);
     let resp = ui.canvas(Sizing::FILL, 8).paint(move |p| {
         let (w, h) = p.size();
-        if slices_owned.is_empty() || w <= 0.0 {
+        if slices_paint.is_empty() || w <= 0.0 {
             p.rounded(Rect::new(0.0, 0.0, w, h), 3.0, theme::SEGMENT_TRACK);
             return;
         }
-        let gap = 2.5f32;
-        let count = slices_owned.len();
+        let count = slices_paint.len();
+        let gap = if count > 32 {
+            1.0f32
+        } else if count > 16 {
+            1.5f32
+        } else {
+            2.5f32
+        };
         let total_gap = gap * (count.saturating_sub(1) as f32);
         let avail_w = (w - total_gap).max(count as f32);
-        let total_weight: u64 = slices_owned
+        let total_weight: u64 = slices_paint
             .iter()
             .map(|s| s.weight.max(1))
             .sum::<u64>()
             .max(1);
 
         let mut x = 0.0f32;
-        for (i, sl) in slices_owned.iter().enumerate() {
+        for (i, sl) in slices_paint.iter().enumerate() {
+            if x >= w {
+                break;
+            }
+            let remaining = (w - x).max(0.0);
             let seg_w = if i + 1 == count {
-                (w - x).max(1.0)
+                remaining
             } else {
-                (avail_w * (sl.weight.max(1) as f32 / total_weight as f32)).max(1.0)
+                (avail_w * (sl.weight.max(1) as f32 / total_weight as f32))
+                    .max(1.0)
+                    .min(remaining)
             };
-            p.rounded(Rect::new(x, 0.0, seg_w, h), 2.5, theme::SEGMENT_TRACK);
-            let fill_w = seg_w * (sl.percent as f32 / 100.0);
+            if seg_w <= 0.0 {
+                break;
+            }
+            let track_r = 2.5f32.min(seg_w * 0.5).min(h * 0.5);
+            p.rounded(Rect::new(x, 0.0, seg_w, h), track_r, theme::SEGMENT_TRACK);
+            let fill_w = (seg_w * (sl.percent as f32 / 100.0)).min(seg_w);
             if fill_w > 0.0 {
-                p.rounded(Rect::new(x, 0.0, fill_w, h), 2.5, theme::PRIMARY);
+                let fill_r = 2.5f32.min(fill_w * 0.5).min(h * 0.5);
+                p.rounded(Rect::new(x, 0.0, fill_w, h), fill_r, theme::PRIMARY);
             }
             x += seg_w + gap;
         }

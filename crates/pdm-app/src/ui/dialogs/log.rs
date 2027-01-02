@@ -17,7 +17,7 @@ pub fn render(app: &mut PdmApp, st: &mut LogDialogState, ui: &mut Ui<'_>) -> boo
                     .border_b(1, theme::BORDER),
             )
             .children(|ui| {
-                ui.text(format!("{} {}", st.logs.len(), s.log.entries))
+                ui.text(format_args!("{} {}", st.logs.len(), s.log.entries))
                     .text_size(12)
                     .muted();
                 let btn_label = if st.loading {
@@ -48,8 +48,10 @@ pub fn render(app: &mut PdmApp, st: &mut LogDialogState, ui: &mut Ui<'_>) -> boo
                             if st.logs.is_empty() {
                                 ui.text(s.log.no_entries).mono().text_size(12).muted();
                             } else {
-                                let body = st.logs.join("\n");
-                                ui.text(body).mono().text_size(12).selectable();
+                                ui.text(st.joined_body.as_str())
+                                    .mono()
+                                    .text_size(12)
+                                    .selectable();
                             }
                         });
                 });

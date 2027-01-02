@@ -55,6 +55,10 @@ pub struct IconBatch {
     pub matches: Vec<IconMatch>,
 }
 
+pub fn generic_fallback_png() -> Vec<u8> {
+    fallback::generic_png()
+}
+
 pub struct FileIconService {
     store: IconStore,
     theme: OnceLock<String>,

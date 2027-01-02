@@ -53,11 +53,19 @@ impl IconBitmapCache {
             self.by_key.insert(key, bitmap.clone());
             Some(bitmap)
         } else {
-            None
+            self.fallback_bitmap().cloned()
         };
         if let Some(bmp) = bmp {
             self.by_id.insert(id, bmp);
         }
+    }
+
+    fn fallback_bitmap(&mut self) -> Option<&Bitmap> {
+        if self.fallback.is_none() {
+            let png = crate::file_icon::generic_fallback_png();
+            self.fallback = Bitmap::from_png(&png).ok();
+        }
+        self.fallback.as_ref()
     }
 
     pub fn insert_batch(&mut self, entries: Vec<(u64, String, Arc<Vec<u8>>)>) {
@@ -82,5 +90,25 @@ impl IconBitmapCache {
     ) -> (u64, String, Arc<Vec<u8>>) {
         let (key, bytes) = svc.get_png(req);
         (req.id, key, bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_png_falls_back_and_stops_refetch_loop() {
+        let mut cache = IconBitmapCache::new();
+        assert!(cache.needs_fetch(7));
+        cache.mark_in_flight(7);
+        assert!(!cache.needs_fetch(7));
+
+        cache.insert_png(7, "type:broken".into(), b"not-a-valid-png");
+        assert!(
+            !cache.needs_fetch(7),
+            "corrupt PNG must populate fallback so item does not re-fetch forever"
+        );
+        assert!(cache.get(7).is_some());
     }
 }

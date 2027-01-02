@@ -1,6 +1,7 @@
-use crate::model::format::{format_bytes, is_active_status};
+use crate::model::format::{format_bytes, is_active_status, BytesDisplay};
 use pdm_core::types::DownloadItem;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::time::Instant;
 
 const WINDOW_SIZE: usize = 12;
@@ -21,6 +22,20 @@ pub struct SpeedInfo {
 impl SpeedInfo {
     pub fn display(&self, per_sec_suffix: &str) -> String {
         format!("{}{}", format_bytes(self.bps), per_sec_suffix)
+    }
+
+    pub fn fmt_display<'a>(&self, per_sec_suffix: &'a str) -> SpeedDisplay<'a> {
+        SpeedDisplay(self.bps, per_sec_suffix)
+    }
+}
+
+/// Zero-allocation `Display` wrapper for download speed (`"24.5 MB/s"`).
+#[derive(Debug, Clone, Copy)]
+pub struct SpeedDisplay<'a>(pub u64, pub &'a str);
+
+impl fmt::Display for SpeedDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", BytesDisplay(self.0), self.1)
     }
 }
 
@@ -109,17 +124,17 @@ impl SpeedTracker {
         self.prev_bps.retain(|id, _| live_ids.contains(id));
     }
 
+    pub fn has_tracked(&self) -> bool {
+        !self.samples.is_empty()
+    }
+
     pub fn tick_decay(&mut self) {
         let now_ms = self.epoch.elapsed().as_millis();
         self.tick_decay_at(now_ms);
     }
 
     pub fn tick_decay_at(&mut self, now_ms: u128) {
-        let ids: Vec<u64> = self.samples.keys().copied().collect();
-        for id in ids {
-            let Some(q) = self.samples.get_mut(&id) else {
-                continue;
-            };
+        for (&id, q) in &mut self.samples {
             if let Some(last) = q.back().cloned() {
                 if now_ms.saturating_sub(last.time_ms) >= SAMPLE_MIN_INTERVAL_MS {
                     q.push_back(Sample {
@@ -159,6 +174,13 @@ impl SpeedTracker {
             .filter(|&bps| bps > 0)
             .map(|bps| SpeedInfo { bps })
     }
+
+    /// Aggregate speed across all tracked active downloads in O(active).
+    pub fn total_bps(&self) -> u64 {
+        self.prev_bps
+            .values()
+            .fold(0u64, |acc, &bps| acc.saturating_add(bps))
+    }
 }
 
 fn compute_bps(samples: &VecDeque<Sample>, prev_bps: Option<u64>) -> Option<u64> {
@@ -181,33 +203,52 @@ fn compute_bps(samples: &VecDeque<Sample>, prev_bps: Option<u64>) -> Option<u64>
     })
 }
 
-pub fn format_eta(seconds: f64) -> String {
-    if !seconds.is_finite() || seconds <= 0.0 {
-        return "—".to_string();
-    }
-    if seconds < 60.0 {
-        format!("{}s", seconds.round() as u64)
-    } else if seconds < 3600.0 {
-        let m = (seconds / 60.0).floor() as u64;
-        let s = (seconds % 60.0).round() as u64;
-        format!("{m}m {s}s")
-    } else if seconds < 86_400.0 {
-        let h = (seconds / 3600.0).floor() as u64;
-        let m = ((seconds % 3600.0) / 60.0).floor() as u64;
-        format!("{h}h {m}m")
-    } else {
-        let d = (seconds / 86_400.0).floor() as u64;
-        let h = ((seconds % 86_400.0) / 3600.0).floor() as u64;
-        format!("{d}d {h}h")
+/// Zero-allocation `Display` wrapper for ETA durations with clean boundary rounding.
+#[derive(Debug, Clone, Copy)]
+pub struct EtaDisplay(pub f64);
+
+impl fmt::Display for EtaDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let seconds = self.0;
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return f.write_str("—");
+        }
+        let total = seconds.round() as u64;
+        if total == 0 {
+            return f.write_str("< 1s");
+        }
+        if total < 60 {
+            write!(f, "{total}s")
+        } else if total < 3600 {
+            let m = total / 60;
+            let s = total % 60;
+            write!(f, "{m}m {s}s")
+        } else if total < 86_400 {
+            let h = total / 3600;
+            let m = (total % 3600) / 60;
+            write!(f, "{h}h {m}m")
+        } else {
+            let d = total / 86_400;
+            let h = (total % 86_400) / 3600;
+            write!(f, "{d}d {h}h")
+        }
     }
 }
 
-pub fn compute_eta(item: &DownloadItem, bps: u64) -> String {
+pub fn format_eta(seconds: f64) -> String {
+    EtaDisplay(seconds).to_string()
+}
+
+pub fn eta_display(item: &DownloadItem, bps: u64) -> EtaDisplay {
     if bps == 0 || item.total_size == 0 || item.downloaded >= item.total_size {
-        return "—".to_string();
+        return EtaDisplay(0.0);
     }
     let remaining = item.total_size - item.downloaded;
-    format_eta(remaining as f64 / bps as f64)
+    EtaDisplay(remaining as f64 / bps as f64)
+}
+
+pub fn compute_eta(item: &DownloadItem, bps: u64) -> String {
+    eta_display(item, bps).to_string()
 }
 
 #[cfg(test)]
@@ -242,8 +283,12 @@ mod tests {
     #[test]
     fn format_eta_buckets() {
         assert_eq!(format_eta(0.0), "—");
+        assert_eq!(format_eta(0.2), "< 1s");
         assert_eq!(format_eta(45.0), "45s");
+        assert_eq!(format_eta(59.7), "1m 0s");
+        assert_eq!(format_eta(119.8), "2m 0s");
         assert_eq!(format_eta(125.0), "2m 5s");
+        assert_eq!(format_eta(3599.8), "1h 0m");
         assert_eq!(format_eta(3665.0), "1h 1m");
         assert_eq!(format_eta(90_000.0), "1d 1h");
     }
@@ -304,6 +349,7 @@ mod tests {
         tracker.update_one_at(&item2, 1000);
         assert_eq!(tracker.speed(1).unwrap().bps, 2 * 1024 * 1024);
         assert_eq!(tracker.speed(2).unwrap().bps, 512 * 1024);
+        assert_eq!(tracker.total_bps(), 2 * 1024 * 1024 + 512 * 1024);
 
         // Pausing item1 removes only item1; item2 remains intact
         item1.status = DownloadStatus::Paused;

@@ -100,20 +100,24 @@ pub fn file_type_of(name: &str) -> TypeFilter {
     }
 }
 
+pub fn is_http_url(raw: &str) -> bool {
+    let t = raw.trim().as_bytes();
+    (t.len() >= 7 && t[..7].eq_ignore_ascii_case(b"http://"))
+        || (t.len() >= 8 && t[..8].eq_ignore_ascii_case(b"https://"))
+}
+
 pub fn has_binary_ext(s: &str) -> bool {
-    let before_query = s.split('?').next().unwrap_or(s).to_ascii_lowercase();
-    BINARY_EXTS.iter().any(|ext| before_query.ends_with(ext))
+    let before_query = s.split(['?', '#']).next().unwrap_or(s).as_bytes();
+    BINARY_EXTS.iter().any(|ext| {
+        let eb = ext.as_bytes();
+        before_query.len() >= eb.len()
+            && before_query[before_query.len() - eb.len()..].eq_ignore_ascii_case(eb)
+    })
 }
 
 pub fn is_html_trap(filename: &str, target_url: &str, content_type: &str) -> bool {
-    let ct = content_type
-        .to_ascii_lowercase()
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if ct != "text/html" && ct != "application/xhtml+xml" {
+    let ct = content_type.split(';').next().unwrap_or("").trim();
+    if !ct.eq_ignore_ascii_case("text/html") && !ct.eq_ignore_ascii_case("application/xhtml+xml") {
         return false;
     }
     has_binary_ext(filename) || has_binary_ext(target_url)
@@ -135,17 +139,23 @@ pub fn compact_url(raw: &str) -> &str {
 }
 
 pub fn extract_filename(raw_url: &str) -> String {
-    let Ok(parsed) = url::Url::parse(raw_url) else {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
         return String::new();
     };
     if let Some(segments) = parsed.path_segments() {
         if let Some(last) = segments.filter(|s| !s.is_empty()).next_back() {
             if last.contains('.') && !last.ends_with('.') {
-                return percent_decode(last);
+                return sanitize_extracted_filename(&percent_decode(last));
             }
         }
     }
-    for (_, val) in parsed.query_pairs() {
+    for (key, val) in parsed.query_pairs() {
+        if key.eq_ignore_ascii_case("filename") && !val.trim().is_empty() {
+            let clean = sanitize_extracted_filename(&percent_decode(&val));
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
         let lower = val.to_ascii_lowercase();
         if let Some(idx) = lower.find("filename") {
             let rest = val[idx + 8..].trim_start();
@@ -162,12 +172,20 @@ pub fn extract_filename(raw_url: &str) -> String {
                     .find(|c: char| matches!(c, '"' | ';' | ' ' | '\t'))
                     .unwrap_or(rest.len());
                 if end > 0 {
-                    return percent_decode(&rest[..end]);
+                    return sanitize_extracted_filename(&percent_decode(&rest[..end]));
                 }
             }
         }
     }
     String::new()
+}
+
+fn sanitize_extracted_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    if base.is_empty() || base == "." || base == ".." {
+        return String::new();
+    }
+    base.to_string()
 }
 
 fn percent_decode(input: &str) -> String {
@@ -204,8 +222,12 @@ mod tests {
     #[test]
     fn extract_filename_from_path_and_query() {
         assert_eq!(
-            extract_filename("https://example.com/a/b/my%20file.zip?token=1"),
+            extract_filename("  https://example.com/a/b/my%20file.zip?token=1\n"),
             "my file.zip"
+        );
+        assert_eq!(
+            extract_filename("https://example.com/dl/..%2F..%2Fsecret.zip"),
+            "secret.zip"
         );
         assert_eq!(
             extract_filename(
@@ -213,7 +235,21 @@ mod tests {
             ),
             "report.pdf"
         );
+        assert_eq!(
+            extract_filename("https://cdn.example/dl?filename=direct%20report.pdf"),
+            "direct report.pdf"
+        );
         assert_eq!(extract_filename("not a url"), "");
+    }
+
+    #[test]
+    fn is_http_url_handles_case_whitespace_and_rejects_prefix_false_positives() {
+        assert!(is_http_url("https://example.com/a.zip"));
+        assert!(is_http_url("  HTTP://EXAMPLE.COM/a.zip\n"));
+        assert!(is_http_url("HTTPS://example.com/a.zip"));
+        assert!(!is_http_url("httpfoo"));
+        assert!(!is_http_url("ftp://example.com/a.zip"));
+        assert!(!is_http_url(""));
     }
 
     #[test]
@@ -222,6 +258,11 @@ mod tests {
             "archive.zip",
             "https://x/dl",
             "text/html; charset=utf-8"
+        ));
+        assert!(is_html_trap(
+            "",
+            "https://x/archive.ZIP#frag",
+            "TEXT/HTML; charset=UTF-8"
         ));
         assert!(!is_html_trap("index.html", "https://x/", "text/html"));
         assert!(!is_html_trap(

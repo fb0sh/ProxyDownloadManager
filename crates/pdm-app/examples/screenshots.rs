@@ -118,8 +118,11 @@ fn sample_parts(total: u64, fracs: &[f64]) -> Vec<DownloadPart> {
 }
 
 fn main() {
-    let out_dir = Path::new("docs/screenshots");
-    std::fs::create_dir_all(out_dir).expect("mkdir docs/screenshots");
+    let out_dir_buf = std::env::var_os("PDM_SCREENSHOT_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("docs/screenshots"));
+    let out_dir = out_dir_buf.as_path();
+    std::fs::create_dir_all(out_dir).expect("mkdir screenshots out_dir");
 
     let tmp_dir = std::env::temp_dir().join("pdm_screenshots_tmp");
     let _ = std::fs::remove_dir_all(&tmp_dir);

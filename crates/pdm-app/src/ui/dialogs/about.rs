@@ -1,6 +1,6 @@
 use crate::app::{AboutDialogState, AppUpdateState, PdmApp, VERSION};
 use crate::desktop;
-use crate::model::format::format_bytes;
+use crate::model::format::BytesDisplay;
 use crate::ui::theme;
 use cpui::{IconName, Style, Ui};
 
@@ -11,13 +11,12 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
     let mut do_restart = false;
     let mut manual_download_url: Option<String> = None;
 
-    let mut proxy_names: Vec<String> = app.settings.proxies.keys().cloned().collect();
-    proxy_names.sort();
-    let default_proxy = app.settings.default_proxy.as_str();
+    let default_proxy = app.settings.default_proxy.clone();
+    let proxy_names = app.sorted_proxy_names();
     let mut proxy_options: Vec<(String, String)> = Vec::with_capacity(proxy_names.len() + 1);
     proxy_options.push((String::new(), s.about.no_proxy.to_string()));
-    for name in &proxy_names {
-        let label = if !default_proxy.is_empty() && name == default_proxy {
+    for name in proxy_names {
+        let label = if !default_proxy.is_empty() && name == &default_proxy {
             s.about.update_proxy_default.replace("{name}", name)
         } else {
             name.clone()
@@ -131,61 +130,77 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
                                         if *total > 0 {
                                             ui.progress(*percent as f64 / 100.0).w_fill();
                                         }
-                                        let msg = if *total > 0 {
-                                            format!(
+                                        if *total > 0 {
+                                            ui.text(format_args!(
                                                 "{} {}%  ·  {} / {}  ·  {}",
                                                 s.about.updating,
                                                 percent,
-                                                format_bytes(*downloaded),
-                                                format_bytes(*total),
+                                                BytesDisplay(*downloaded),
+                                                BytesDisplay(*total),
                                                 via
-                                            )
-                                        } else {
-                                            format!(
-                                                "{} {}  ·  {}",
-                                                s.about.updating,
-                                                format_bytes(*downloaded),
-                                                via
-                                            )
-                                        };
-                                        ui.text(msg)
+                                            ))
                                             .text_size(11.5)
                                             .tabular_nums(true)
                                             .text_color(theme::MUTED_FG);
+                                        } else {
+                                            ui.text(format_args!(
+                                                "{} {}  ·  {}",
+                                                s.about.updating,
+                                                BytesDisplay(*downloaded),
+                                                via
+                                            ))
+                                            .text_size(11.5)
+                                            .tabular_nums(true)
+                                            .text_color(theme::MUTED_FG);
+                                        }
                                     });
                             }
                             _ => {
                                 if let Some(rec) = info.assets.iter().find(|a| a.recommended) {
-                                    ui.container(Style::row().w_fill().items_center().gap(6))
+                                    ui.container(Style::column().w_fill().gap(6))
                                         .children(|ui| {
-                                            if ui
-                                                .button(format!(
-                                                    "{} ({})",
-                                                    s.about.update_and_restart, rec.name
-                                                ))
-                                                .primary()
-                                                .small()
-                                                .disabled(busy)
-                                                .clicked()
-                                            {
-                                                start_download = true;
-                                            }
-                                            if ui
-                                                .button(s.about.download_update)
-                                                .outline()
-                                                .small()
-                                                .disabled(busy)
-                                                .clicked()
-                                            {
-                                                manual_download_url = Some(rec.url.clone());
-                                            }
+                                            let name_resp = ui
+                                                .text(&rec.name)
+                                                .mono()
+                                                .text_size(11.5)
+                                                .text_color(theme::MUTED_FG)
+                                                .truncate()
+                                                .w_fill()
+                                                .response();
+                                            ui.tooltip(&name_resp, &rec.name);
+                                            ui.container(
+                                                Style::row().w_fill().items_center().gap(6),
+                                            )
+                                            .children(
+                                                |ui| {
+                                                    if ui
+                                                        .button(s.about.update_and_restart)
+                                                        .primary()
+                                                        .small()
+                                                        .icon(IconName::DownloadLine)
+                                                        .disabled(busy)
+                                                        .clicked()
+                                                    {
+                                                        start_download = true;
+                                                    }
+                                                    if ui
+                                                        .button(s.about.download_update)
+                                                        .outline()
+                                                        .small()
+                                                        .disabled(busy)
+                                                        .clicked()
+                                                    {
+                                                        manual_download_url = Some(rec.url.clone());
+                                                    }
+                                                },
+                                            );
                                         });
                                 }
                             }
                         }
 
                         if let AppUpdateState::Failed { error, .. } = &app.app_update {
-                            ui.text(format!("{}: {error}", s.about.update_failed))
+                            ui.text(format_args!("{}: {error}", s.about.update_failed))
                                 .text_size(11.5)
                                 .text_color(theme::DANGER);
                         }
@@ -195,6 +210,7 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
                                 .button(&asset.name)
                                 .outline()
                                 .small()
+                                .w_fill()
                                 .disabled(busy)
                                 .clicked()
                             {
@@ -239,7 +255,7 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
 
     if do_restart {
         app.apply_ready_update_and_restart();
-        return true;
+        return app.is_quitting();
     }
 
     if let Some(url) = manual_download_url {

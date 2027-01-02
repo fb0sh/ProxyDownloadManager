@@ -81,7 +81,11 @@ pub fn render(
                     {
                         *paste_open = !*paste_open;
                     }
-                    ui.text(s.headers.hint).text_size(11).muted().truncate();
+                    ui.text(s.headers.hint)
+                        .text_size(11)
+                        .muted()
+                        .truncate()
+                        .w_fill();
                 });
 
             if *paste_open {

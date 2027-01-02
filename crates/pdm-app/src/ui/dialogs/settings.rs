@@ -1,9 +1,32 @@
 use crate::app::{PdmApp, SettingsDialogState, SettingsTab};
 use crate::bridge::FolderPickerTarget;
+use crate::desktop;
 use crate::ui::dialogs::proxy_table;
 use crate::ui::theme;
 use cpui::{IconName, Style, Ui};
 use pdm_core::types::FileConflictPolicy;
+
+fn select_u32_options(
+    presets: &[u32],
+    current: u32,
+    zero_label: Option<&str>,
+) -> Vec<(u32, String)> {
+    let mut vals = presets.to_vec();
+    if !vals.contains(&current) {
+        vals.push(current);
+        vals.sort_unstable();
+    }
+    vals.into_iter()
+        .map(|v| {
+            let lbl = if v == 0 {
+                zero_label.unwrap_or("0").to_string()
+            } else {
+                v.to_string()
+            };
+            (v, lbl)
+        })
+        .collect()
+}
 
 pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) -> bool {
     let s = app.s();
@@ -108,14 +131,11 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) -
                                             Some(s.settings.default_threads_hint),
                                             false,
                                             |ui| {
-                                                let thread_opts: [(u32, &str); 6] = [
-                                                    (0, s.new_download.auto),
-                                                    (4, "4"),
-                                                    (8, "8"),
-                                                    (16, "16"),
-                                                    (32, "32"),
-                                                    (64, "64"),
-                                                ];
+                                                let thread_opts = select_u32_options(
+                                                    &[0, 4, 8, 16, 32, 64],
+                                                    st.draft.max_connections,
+                                                    Some(s.new_download.auto),
+                                                );
                                                 ui.select(
                                                     &mut st.draft.max_connections,
                                                     &thread_opts,
@@ -130,15 +150,11 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) -
                                             Some(s.settings.max_active_hint),
                                             true,
                                             |ui| {
-                                                let active_opts: [(u32, &str); 7] = [
-                                                    (0, s.settings.unlimited),
-                                                    (1, "1"),
-                                                    (2, "2"),
-                                                    (4, "4"),
-                                                    (8, "8"),
-                                                    (16, "16"),
-                                                    (32, "32"),
-                                                ];
+                                                let active_opts = select_u32_options(
+                                                    &[0, 1, 2, 4, 8, 16, 32],
+                                                    st.draft.max_active_downloads,
+                                                    Some(s.settings.unlimited),
+                                                );
                                                 ui.select(
                                                     &mut st.draft.max_active_downloads,
                                                     &active_opts,
@@ -153,13 +169,11 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) -
                                             None,
                                             true,
                                             |ui| {
-                                                let retry_opts: [(u32, &str); 5] = [
-                                                    (3, "3"),
-                                                    (5, "5"),
-                                                    (10, "10"),
-                                                    (20, "20"),
-                                                    (50, "50"),
-                                                ];
+                                                let retry_opts = select_u32_options(
+                                                    &[3, 5, 10, 20, 50],
+                                                    st.draft.max_retries,
+                                                    None,
+                                                );
                                                 ui.select(&mut st.draft.max_retries, &retry_opts)
                                                     .small()
                                                     .w(128);
@@ -355,9 +369,14 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) -
                                             Some(s.settings.shortcut_caption),
                                             true,
                                             |ui| {
-                                                ui.text_input(&mut st.draft.global_shortcut)
+                                                if ui
+                                                    .text_input(&mut st.draft.global_shortcut)
                                                     .small()
-                                                    .w(170);
+                                                    .w(170)
+                                                    .changed()
+                                                {
+                                                    st.error = None;
+                                                }
                                             },
                                         );
                                     });
@@ -404,17 +423,28 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) -
     }
 
     if do_save {
-        match parse_global_rate_input(&st.global_rate_input) {
-            Ok(v) => {
-                st.draft.global_rate_limit = v;
-                st.error = None;
-                match app.save_settings(st.draft.clone()) {
-                    Ok(()) => close = true,
-                    Err(e) => st.error = Some(e),
+        let trimmed_shortcut = st.draft.global_shortcut.trim().to_string();
+        if !trimmed_shortcut.is_empty()
+            && desktop::parse_shortcut_compat(&trimmed_shortcut).is_none()
+        {
+            st.error = Some(s.settings.shortcut_invalid.to_string());
+        } else {
+            match parse_global_rate_input(&st.global_rate_input) {
+                Ok(v) => {
+                    st.draft.global_rate_limit = v;
+                    st.draft.download_dir = st.draft.download_dir.trim().to_string();
+                    st.draft.home_dir = st.draft.home_dir.trim().to_string();
+                    st.draft.user_agent = st.draft.user_agent.trim().to_string();
+                    st.draft.global_shortcut = trimmed_shortcut;
+                    st.error = None;
+                    match app.save_settings(st.draft.clone()) {
+                        Ok(()) => close = true,
+                        Err(e) => st.error = Some(e),
+                    }
                 }
-            }
-            Err(()) => {
-                st.error = Some(s.settings.invalid_rate_limit.to_string());
+                Err(()) => {
+                    st.error = Some(s.settings.invalid_rate_limit.to_string());
+                }
             }
         }
     }
@@ -494,5 +524,20 @@ mod tests {
         assert_eq!(parse_global_rate_input(" 512 "), Ok(512));
         assert_eq!(parse_global_rate_input("-10"), Err(()));
         assert_eq!(parse_global_rate_input("10MB"), Err(()));
+    }
+
+    #[test]
+    fn select_u32_options_preserves_custom_value_sorted() {
+        let opts = select_u32_options(&[0, 4, 8, 16], 12, Some("Auto"));
+        assert_eq!(
+            opts,
+            vec![
+                (0, "Auto".into()),
+                (4, "4".into()),
+                (8, "8".into()),
+                (12, "12".into()),
+                (16, "16".into()),
+            ]
+        );
     }
 }

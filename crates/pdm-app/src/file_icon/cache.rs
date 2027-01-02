@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use super::raster;
 
@@ -14,13 +16,54 @@ const MEM_CAP: usize = 512;
 pub const DISK_LIMIT: u64 = 64 * 1024 * 1024;
 
 struct MemEntry {
-    at: SystemTime,
+    seq: u64,
     bytes: Arc<Vec<u8>>,
+}
+
+struct MemCache {
+    entries: HashMap<String, MemEntry>,
+    next_seq: u64,
 }
 
 struct WaitSlot {
     lock: Mutex<Option<Arc<Vec<u8>>>>,
     cv: Condvar,
+}
+
+/// Ensures waiting threads are always unblocked and the in-flight key is removed
+/// even if an unexpected unwind occurs while producing or reading an icon.
+struct InflightGuard<'a> {
+    inflight: &'a Mutex<HashMap<String, Arc<WaitSlot>>>,
+    key: String,
+    slot: Arc<WaitSlot>,
+    completed: bool,
+}
+
+impl<'a> InflightGuard<'a> {
+    fn complete(mut self, bytes: Arc<Vec<u8>>) {
+        {
+            let mut guard = lock(&self.slot.lock);
+            *guard = Some(bytes);
+            self.slot.cv.notify_all();
+        }
+        lock(self.inflight).remove(&self.key);
+        self.completed = true;
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut guard = lock(&self.slot.lock);
+                if guard.is_none() {
+                    *guard = Some(empty_png());
+                }
+                self.slot.cv.notify_all();
+            }
+            lock(self.inflight).remove(&self.key);
+        }
+    }
 }
 
 struct Counter {
@@ -32,7 +75,7 @@ struct Counter {
 pub struct IconStore {
     root: PathBuf,
     limit: u64,
-    mem: Mutex<HashMap<String, MemEntry>>,
+    mem: Mutex<MemCache>,
     inflight: Mutex<HashMap<String, Arc<WaitSlot>>>,
     counter: Mutex<Counter>,
 }
@@ -42,7 +85,10 @@ impl IconStore {
         Self {
             root,
             limit,
-            mem: Mutex::new(HashMap::new()),
+            mem: Mutex::new(MemCache {
+                entries: HashMap::new(),
+                next_seq: 1,
+            }),
             inflight: Mutex::new(HashMap::new()),
             counter: Mutex::new(Counter {
                 loaded: false,
@@ -71,6 +117,12 @@ impl IconStore {
             inflight.insert(key.to_string(), slot.clone());
             slot
         };
+        let inflight_guard = InflightGuard {
+            inflight: &self.inflight,
+            key: key.to_string(),
+            slot,
+            completed: false,
+        };
 
         let bytes = if let Some(disk) = self.read_disk(key) {
             disk
@@ -98,12 +150,7 @@ impl IconStore {
         };
 
         self.remember(key, bytes.clone());
-        {
-            let mut guard = lock(&slot.lock);
-            *guard = Some(bytes.clone());
-            slot.cv.notify_all();
-        }
-        lock(&self.inflight).remove(key);
+        inflight_guard.complete(bytes.clone());
         bytes
     }
 
@@ -117,25 +164,28 @@ impl IconStore {
 
     fn mem_get(&self, key: &str) -> Option<Arc<Vec<u8>>> {
         let mut mem = lock(&self.mem);
-        let entry = mem.get_mut(key)?;
-        entry.at = SystemTime::now();
+        let seq = mem.next_seq;
+        mem.next_seq = mem.next_seq.wrapping_add(1);
+        let entry = mem.entries.get_mut(key)?;
+        entry.seq = seq;
         Some(entry.bytes.clone())
     }
 
     fn remember(&self, key: &str, bytes: Arc<Vec<u8>>) {
         let mut mem = lock(&self.mem);
-        if mem.len() >= MEM_CAP && !mem.contains_key(key) {
-            if let Some(old) = mem.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone()) {
-                mem.remove(&old);
+        if mem.entries.len() >= MEM_CAP && !mem.entries.contains_key(key) {
+            if let Some(old) = mem
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.seq)
+                .map(|(k, _)| k.clone())
+            {
+                mem.entries.remove(&old);
             }
         }
-        mem.insert(
-            key.to_string(),
-            MemEntry {
-                at: SystemTime::now(),
-                bytes,
-            },
-        );
+        let seq = mem.next_seq;
+        mem.next_seq = mem.next_seq.wrapping_add(1);
+        mem.entries.insert(key.to_string(), MemEntry { seq, bytes });
     }
 
     fn path_for(&self, key: &str) -> PathBuf {

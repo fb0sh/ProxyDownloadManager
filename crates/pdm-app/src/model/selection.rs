@@ -61,6 +61,17 @@ impl SelectionState {
         }
     }
 
+    pub fn select_all(&mut self, visible_ids: &[u64]) {
+        self.selected.clear();
+        self.selected.extend(visible_ids.iter().copied());
+        self.anchor = visible_ids.first().copied();
+    }
+
+    pub fn clear(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+    }
+
     pub fn retain_visible(&mut self, visible_ids: &[u64]) {
         let visible: HashSet<u64> = visible_ids.iter().copied().collect();
         self.selected.retain(|id| visible.contains(id));
@@ -133,5 +144,10 @@ mod tests {
         sel.retain_visible(&[2, 3]);
         assert_eq!(sel.ids_vec(), vec![2]);
         assert!(!sel.contains(1));
+
+        sel.select_all(&[2, 3, 4]);
+        assert_eq!(sel.ids_vec(), vec![2, 3, 4]);
+        sel.clear();
+        assert!(sel.is_empty());
     }
 }

@@ -3,6 +3,11 @@ use crate::ui::theme;
 use cpui::{Style, Ui};
 use pdm_core::types::{ProxyConfig, ProxyProtocol};
 
+const COL_NAME_W: f32 = 100.0;
+const COL_TYPE_W: f32 = 62.0;
+const COL_USER_W: f32 = 68.0;
+const COL_ACTIONS_W: f32 = 148.0;
+
 pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
     let s = app.s();
     let mut proxy_to_edit: Option<String> = None;
@@ -11,7 +16,7 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
     let mut save_proxy_form = false;
 
     let mut proxy_names: Vec<String> = st.draft.proxies.keys().cloned().collect();
-    proxy_names.sort();
+    proxy_names.sort_unstable();
 
     ui.container(
         Style::column()
@@ -25,23 +30,50 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
         ui.container(
             Style::row()
                 .w_fill()
+                .h(28)
+                .items_center()
                 .px(10)
-                .py(6)
+                .rounded_t(7)
                 .bg(theme::MUTED_BG)
                 .border_b(1, theme::BORDER),
         )
         .children(|ui| {
-            for (w, lbl) in [
-                (110.0, s.settings.name),
-                (70.0, s.settings.r#type),
-                (170.0, s.settings.host_port),
-                (70.0, s.settings.username),
-            ] {
-                ui.container(Style::row().w(w)).children(|ui| {
-                    ui.text(lbl).text_size(11).font_semibold().muted();
+            ui.container(Style::row().w(COL_NAME_W).pr(6))
+                .children(|ui| {
+                    ui.text(s.settings.name)
+                        .text_size(11)
+                        .font_semibold()
+                        .muted()
+                        .truncate()
+                        .w_fill();
                 });
-            }
-            ui.spacer();
+            ui.container(Style::row().w(COL_TYPE_W).pr(6))
+                .children(|ui| {
+                    ui.text(s.settings.r#type)
+                        .text_size(11)
+                        .font_semibold()
+                        .muted()
+                        .truncate()
+                        .w_fill();
+                });
+            ui.container(Style::row().w_fill().pr(6)).children(|ui| {
+                ui.text(s.settings.host_port)
+                    .text_size(11)
+                    .font_semibold()
+                    .muted()
+                    .truncate()
+                    .w_fill();
+            });
+            ui.container(Style::row().w(COL_USER_W).pr(6))
+                .children(|ui| {
+                    ui.text(s.settings.username)
+                        .text_size(11)
+                        .font_semibold()
+                        .muted()
+                        .truncate()
+                        .w_fill();
+                });
+            ui.container(Style::row().w(COL_ACTIONS_W));
         });
 
         // Rows
@@ -51,7 +83,7 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
                     ui.text(s.settings.no_proxy).muted();
                 });
         } else {
-            for name in &proxy_names {
+            for (idx, name) in proxy_names.iter().enumerate() {
                 let Some(proxy) = st.draft.proxies.get(name) else {
                     continue;
                 };
@@ -60,7 +92,11 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
                     ProxyProtocol::Https => "HTTPS",
                     ProxyProtocol::Socks5 => "SOCKS5",
                 };
-                let host_port = format!("{}:{}", proxy.host, proxy.port);
+                let host_port = if proxy.host.contains(':') && !proxy.host.starts_with('[') {
+                    format!("[{}]:{}", proxy.host, proxy.port)
+                } else {
+                    format!("{}:{}", proxy.host, proxy.port)
+                };
                 let user_mask = if proxy.username.is_empty() {
                     "—"
                 } else {
@@ -69,67 +105,98 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
                 let test_status = st.test_results.get(name).cloned();
 
                 ui.key(name.as_str(), |ui| {
-                    ui.container(
-                        Style::row()
-                            .w_fill()
-                            .items_center()
-                            .px(10)
-                            .py(6)
-                            .border_t(1, theme::BORDER),
-                    )
-                    .children(|ui| {
-                        ui.container(Style::row().w(110)).children(|ui| {
-                            ui.text(name).font_medium().truncate();
-                        });
-                        ui.container(Style::row().w(70)).children(|ui| {
-                            ui.text(proto).muted();
-                        });
-                        ui.container(Style::row().w(170)).children(|ui| {
-                            ui.text(host_port).mono().truncate();
-                        });
-                        ui.container(Style::row().w(70)).children(|ui| {
-                            ui.text(user_mask);
-                        });
-                        ui.container(Style::row().items_center().gap(4))
+                    let mut row_style = Style::column().w_fill().px(10).py(6).gap(4);
+                    if idx > 0 {
+                        row_style = row_style.border_t(1, theme::BORDER);
+                    }
+                    ui.container(row_style).children(|ui| {
+                        ui.container(Style::row().w_fill().h(28).items_center())
                             .children(|ui| {
-                                if ui.button(s.settings.edit).outline().small().clicked() {
-                                    proxy_to_edit = Some(name.clone());
-                                }
-                                let testing = matches!(test_status, Some(ProxyTestStatus::Testing));
-                                let test_lbl = if testing { "…" } else { s.settings.test };
-                                if ui
-                                    .button(test_lbl)
-                                    .outline()
-                                    .small()
-                                    .disabled(testing)
-                                    .clicked()
-                                {
-                                    proxy_to_test = Some(name.clone());
-                                }
-                                if ui.button(s.settings.remove).outline().small().clicked() {
-                                    proxy_to_remove = Some(name.clone());
-                                }
-                                if let Some(ProxyTestStatus::Done {
-                                    ok,
-                                    latency_ms,
-                                    error,
-                                }) = test_status
-                                {
+                                ui.container(Style::row().w(COL_NAME_W).pr(6))
+                                    .children(|ui| {
+                                        let resp = ui
+                                            .text(name)
+                                            .font_medium()
+                                            .truncate()
+                                            .w_fill()
+                                            .response();
+                                        ui.tooltip(&resp, name);
+                                    });
+                                ui.container(Style::row().w(COL_TYPE_W).pr(6))
+                                    .children(|ui| {
+                                        ui.text(proto).muted().truncate().w_fill();
+                                    });
+                                ui.container(Style::row().w_fill().pr(6)).children(|ui| {
+                                    let resp = ui
+                                        .text(&host_port)
+                                        .mono()
+                                        .text_size(12)
+                                        .truncate()
+                                        .w_fill()
+                                        .response();
+                                    ui.tooltip(&resp, &host_port);
+                                });
+                                ui.container(Style::row().w(COL_USER_W).pr(6))
+                                    .children(|ui| {
+                                        ui.text(user_mask).muted();
+                                    });
+                                ui.container(
+                                    Style::row()
+                                        .w(COL_ACTIONS_W)
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(4),
+                                )
+                                .children(|ui| {
+                                    if ui.button(s.settings.edit).outline().small().clicked() {
+                                        proxy_to_edit = Some(name.clone());
+                                    }
+                                    let testing =
+                                        matches!(test_status, Some(ProxyTestStatus::Testing));
+                                    let test_lbl = if testing { "…" } else { s.settings.test };
+                                    if ui
+                                        .button(test_lbl)
+                                        .outline()
+                                        .small()
+                                        .disabled(testing)
+                                        .clicked()
+                                    {
+                                        proxy_to_test = Some(name.clone());
+                                    }
+                                    if ui.button(s.settings.remove).outline().small().clicked() {
+                                        proxy_to_remove = Some(name.clone());
+                                    }
+                                });
+                            });
+
+                        if let Some(ProxyTestStatus::Done {
+                            ok,
+                            latency_ms,
+                            error,
+                        }) = test_status
+                        {
+                            ui.container(Style::row().w_fill().items_center().gap(5))
+                                .children(|ui| {
+                                    let dot = if ok { theme::SUCCESS } else { theme::DANGER };
+                                    ui.container(Style::row().w(6).h(6).rounded(3).bg(dot));
                                     if ok {
-                                        ui.text(format!("{latency_ms}ms"))
+                                        ui.text(format_args!("{latency_ms} ms"))
                                             .text_size(11)
+                                            .tabular_nums(true)
                                             .text_color(theme::SUCCESS);
                                     } else {
-                                        let preview: String = error
-                                            .as_deref()
-                                            .unwrap_or("FAIL")
-                                            .chars()
-                                            .take(24)
-                                            .collect();
-                                        ui.text(preview).text_size(11).text_color(theme::DANGER);
+                                        let err_txt = error.as_deref().unwrap_or("FAIL");
+                                        let resp = ui
+                                            .text(err_txt)
+                                            .text_size(11)
+                                            .text_color(theme::DANGER)
+                                            .truncate()
+                                            .w_fill()
+                                            .response();
+                                        ui.tooltip(&resp, err_txt);
                                     }
-                                }
-                            });
+                                });
+                        }
                     });
                 });
             }
@@ -142,6 +209,7 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
                     .w_fill()
                     .gap(8)
                     .p(10)
+                    .rounded_b(7)
                     .bg(theme::MUTED_BG)
                     .border_t(1, theme::BORDER),
             )
@@ -176,7 +244,7 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
                 ui.container(Style::row().w_fill().gap(8)).children(|ui| {
                     ui.container(Style::column().w_fill().gap(4))
                         .children(|ui| {
-                            ui.text("Host").text_size(11).muted();
+                            ui.text(s.settings.host).text_size(11).muted();
                             if ui
                                 .text_input(&mut st.proxy_form.host)
                                 .small()
@@ -188,7 +256,7 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
                         });
                     ui.container(Style::column().w_fill().gap(4))
                         .children(|ui| {
-                            ui.text("Port").text_size(11).muted();
+                            ui.text(s.settings.port).text_size(11).muted();
                             if ui
                                 .text_input(&mut st.proxy_form.port)
                                 .small()
@@ -309,6 +377,11 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
             st.draft.default_proxy.clear();
         }
         st.test_results.remove(&name);
+        if st.editing_proxy.as_deref() == Some(name.as_str()) {
+            st.editing_proxy = None;
+            st.show_proxy_form = false;
+            st.proxy_form = ProxyFormState::default();
+        }
     }
 
     if save_proxy_form {
@@ -318,32 +391,43 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
             &st.proxy_form.port,
         ) {
             Ok((name, host, port)) => {
-                if let Some(old_name) = st.editing_proxy.take() {
-                    if old_name != name {
-                        st.draft.proxies.remove(&old_name);
-                        if st.draft.default_proxy == old_name {
-                            st.draft.default_proxy = name.clone();
+                let duplicate = st.editing_proxy.as_deref() != Some(name.as_str())
+                    && st.draft.proxies.contains_key(&name);
+                if duplicate {
+                    st.proxy_form.error = Some(s.settings.proxy_name_exists.to_string());
+                } else {
+                    if let Some(old_name) = st.editing_proxy.take() {
+                        st.test_results.remove(&old_name);
+                        if old_name != name {
+                            st.draft.proxies.remove(&old_name);
+                            if st.draft.default_proxy == old_name {
+                                st.draft.default_proxy = name.clone();
+                            }
                         }
                     }
+                    st.test_results.remove(&name);
+                    st.draft.proxies.insert(
+                        name,
+                        ProxyConfig {
+                            protocol: st.proxy_form.protocol.clone(),
+                            host,
+                            port,
+                            username: st.proxy_form.username.clone(),
+                            password: st.proxy_form.password.clone(),
+                        },
+                    );
+                    st.show_proxy_form = false;
+                    st.proxy_form = ProxyFormState::default();
                 }
-                st.draft.proxies.insert(
-                    name,
-                    ProxyConfig {
-                        protocol: st.proxy_form.protocol.clone(),
-                        host,
-                        port,
-                        username: st.proxy_form.username.clone(),
-                        password: st.proxy_form.password.clone(),
-                    },
-                );
-                st.show_proxy_form = false;
-                st.proxy_form = ProxyFormState::default();
             }
             Err(ProxyFormError::EmptyName) => {
                 st.proxy_form.error = Some(s.settings.proxy_name_required.to_string());
             }
             Err(ProxyFormError::EmptyHost) => {
                 st.proxy_form.error = Some(s.settings.proxy_host_required.to_string());
+            }
+            Err(ProxyFormError::InvalidHost) => {
+                st.proxy_form.error = Some(s.settings.proxy_host_invalid.to_string());
             }
             Err(ProxyFormError::InvalidPort) => {
                 st.proxy_form.error = Some(s.settings.proxy_port_invalid.to_string());
@@ -356,6 +440,7 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
 pub enum ProxyFormError {
     EmptyName,
     EmptyHost,
+    InvalidHost,
     InvalidPort,
 }
 
@@ -371,6 +456,9 @@ pub fn validate_proxy_form(
     let host = host.trim();
     if host.is_empty() {
         return Err(ProxyFormError::EmptyHost);
+    }
+    if host.contains("://") || host.chars().any(char::is_whitespace) {
+        return Err(ProxyFormError::InvalidHost);
     }
     let port = port
         .trim()
@@ -394,6 +482,14 @@ mod tests {
         assert_eq!(
             validate_proxy_form("Tokyo", " ", "1080"),
             Err(ProxyFormError::EmptyHost)
+        );
+        assert_eq!(
+            validate_proxy_form("Tokyo", "http://127.0.0.1", "1080"),
+            Err(ProxyFormError::InvalidHost)
+        );
+        assert_eq!(
+            validate_proxy_form("Tokyo", "bad host", "1080"),
+            Err(ProxyFormError::InvalidHost)
         );
         assert_eq!(
             validate_proxy_form("Tokyo", "127.0.0.1", "0"),

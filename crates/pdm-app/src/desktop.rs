@@ -199,7 +199,7 @@ pub fn sync_extension_dirs(
     let current = std::fs::read_to_string(&stamp_path).unwrap_or_default();
     let browsers_present = EXTENSION_BROWSERS
         .iter()
-        .all(|name| target_dir.join(name).is_dir());
+        .all(|name| target_dir.join(name).join("manifest.json").is_file());
     if current.trim() == version && browsers_present {
         return Ok(false);
     }
@@ -228,7 +228,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         if ty.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else {
-            let _ = std::fs::copy(&src_path, &dst_path);
+            std::fs::copy(&src_path, &dst_path).map_err(|e| e.to_string())?;
         }
     }
     Ok(())

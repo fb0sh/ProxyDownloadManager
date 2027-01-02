@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use super::key::effective_mime;
@@ -138,7 +138,7 @@ fn lookup(name: &str, theme: &str, seen: &mut HashSet<String>) -> Option<PathBuf
     if theme.is_empty() || !seen.insert(theme.to_string()) {
         return None;
     }
-    for dir in theme_search_dirs(theme) {
+    for dir in theme_search_dirs(theme).iter() {
         let png = dir.join(format!("{name}.png"));
         if png.is_file() {
             return Some(png);
@@ -148,8 +148,8 @@ fn lookup(name: &str, theme: &str, seen: &mut HashSet<String>) -> Option<PathBuf
             return Some(svg);
         }
     }
-    for parent in inherits(theme) {
-        if let Some(found) = lookup(name, &parent, seen) {
+    for parent in inherits(theme).iter() {
+        if let Some(found) = lookup(name, parent, seen) {
             return Some(found);
         }
     }
@@ -172,12 +172,12 @@ fn lookup(name: &str, theme: &str, seen: &mut HashSet<String>) -> Option<PathBuf
 }
 
 /// Pre-filtered list of existing `<base>/<size>/<context>` directories for `theme`,
-/// cached across lookups to avoid hundreds of `stat()` calls on missing theme folders.
-fn theme_search_dirs(theme: &str) -> Vec<PathBuf> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Vec<PathBuf>>>> = OnceLock::new();
+/// cached across lookups as `Arc<[PathBuf]>` to avoid repeated `stat()` calls and `Vec` clones.
+fn theme_search_dirs(theme: &str) -> Arc<[PathBuf]> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<[PathBuf]>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(theme) {
-        return hit.clone();
+        return Arc::clone(hit);
     }
     const SIZES: [&str; 8] = [
         "128x128", "96x96", "64x64", "48x48", "scalable", "256x256", "32x32", "22x22",
@@ -208,9 +208,10 @@ fn theme_search_dirs(theme: &str) -> Vec<PathBuf> {
             }
         }
     }
+    let shared: Arc<[PathBuf]> = Arc::from(dirs);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(theme.to_string(), dirs.clone());
-    dirs
+    guard.insert(theme.to_string(), Arc::clone(&shared));
+    shared
 }
 
 fn pixmap_dirs() -> &'static [PathBuf] {
@@ -282,15 +283,15 @@ fn data_dirs() -> &'static [PathBuf] {
     })
 }
 
-fn inherits(theme: &str) -> Vec<String> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
+fn inherits(theme: &str) -> Arc<[String]> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<[String]>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(hit) = guard.get(theme) {
-        return hit.clone();
+        return Arc::clone(hit);
     }
-    let parsed = read_inherits(theme);
-    guard.insert(theme.to_string(), parsed.clone());
+    let parsed: Arc<[String]> = Arc::from(read_inherits(theme));
+    guard.insert(theme.to_string(), Arc::clone(&parsed));
     parsed
 }
 

@@ -62,6 +62,7 @@ pub struct ToolbarStrings {
     pub about: &'static str,
     pub extension: &'static str,
     pub quit: &'static str,
+    pub tray_show: &'static str,
 }
 
 pub struct SidebarStrings {
@@ -136,6 +137,8 @@ pub struct PropertiesStrings {
     pub connection_progress: &'static str,
     pub auto_live: &'static str,
     pub copy: &'static str,
+    pub copied: &'static str,
+    pub no_selection: &'static str,
     pub close: &'static str,
     pub retry: &'static str,
     pub conn: &'static str,
@@ -165,6 +168,8 @@ pub struct SettingsStrings {
     pub none: &'static str,
     pub name: &'static str,
     pub r#type: &'static str,
+    pub host: &'static str,
+    pub port: &'static str,
     pub host_port: &'static str,
     pub remove: &'static str,
     pub edit: &'static str,
@@ -190,8 +195,11 @@ pub struct SettingsStrings {
     pub global_rate: &'static str,
     pub invalid_rate_limit: &'static str,
     pub proxy_name_required: &'static str,
+    pub proxy_name_exists: &'static str,
     pub proxy_host_required: &'static str,
+    pub proxy_host_invalid: &'static str,
     pub proxy_port_invalid: &'static str,
+    pub shortcut_invalid: &'static str,
 }
 
 pub struct NewDownloadStrings {
