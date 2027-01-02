@@ -114,13 +114,15 @@ impl ConcurrentDownloader {
             )));
         }
 
-        let remaining_total: u64 = tasks.iter().map(|t| t.length).sum();
+        let remaining_total: u64 = tasks
+            .iter()
+            .fold(0u64, |acc, t| acc.saturating_add(t.length));
         let splittable_cap = if remaining_total > 0 {
             (remaining_total / chunk::MIN_INFLIGHT_SPLIT)
                 .max(tasks.len() as u64)
-                .max(1) as u32
+                .clamp(1, chunk::MAX_CONNECTIONS as u64) as u32
         } else {
-            tasks.len().max(1) as u32
+            (tasks.len() as u64).clamp(1, chunk::MAX_CONNECTIONS as u64) as u32
         };
         let num_workers = num_conns.min(splittable_cap).max(1);
         log::info!(
@@ -368,17 +370,30 @@ impl ConcurrentDownloader {
             })
         };
 
-        for h in handles {
-            let _ = h.await;
+        // Wait for all workers (initial + dynamically scaled) to drain; keep
+        // `scale_handle` alive as long as any worker is still running so scaling
+        // down initial workers does not permanently disable subsequent scale-ups.
+        loop {
+            for h in std::mem::take(&mut handles) {
+                let _ = h.await;
+            }
+            let next_extras = extra_handles
+                .lock()
+                .map(|mut guard| std::mem::take(&mut *guard))
+                .unwrap_or_default();
+            if next_extras.is_empty() {
+                break;
+            }
+            handles = next_extras;
         }
         accept_scale.store(false, Ordering::Release);
         scale_notify.notify_waiters();
         let _ = scale_handle.await;
-        let extras = extra_handles
+        let tail_extras = extra_handles
             .lock()
             .map(|mut guard| std::mem::take(&mut *guard))
             .unwrap_or_default();
-        for h in extras {
+        for h in tail_extras {
             let _ = h.await;
         }
         log::info!("[ProxyDM] concurrent id={} all workers done", cfg.id);
@@ -405,10 +420,10 @@ impl ConcurrentDownloader {
             });
         }
 
-        {
+        let sync_res = {
             let f = file.clone();
-            let _ = tokio::task::spawn_blocking(move || f.sync_all()).await;
-        }
+            tokio::task::spawn_blocking(move || f.sync_all()).await
+        };
 
         let save_snapshot = || {
             let saved = crate::types::DownloadState {
@@ -443,6 +458,10 @@ impl ConcurrentDownloader {
                 downloaded, cfg.total_size
             )));
         }
+
+        sync_res
+            .map_err(|e| PdmError::Io(e.to_string()))?
+            .map_err(|e| PdmError::Io(e.to_string()))?;
 
         // Release our handle before the rename — Windows refuses to rename a
         // file that still has an open handle with default share flags.
@@ -573,44 +592,52 @@ fn spawn_chunk_worker(env: ChunkWorker) -> tokio::task::JoinHandle<()> {
             }
             let task = match env.queue.pop_or_steal() {
                 Some(t) => t,
-                None => match env.queue.split_largest(chunk::MIN_INFLIGHT_SPLIT) {
-                    Some(t) => t,
-                    None => match env.leases.steal_largest(chunk::MIN_INFLIGHT_SPLIT) {
-                        Some(t) => {
-                            log::debug!(
-                                "[ProxyDM] worker#{} stole in-flight tail offset={} len={}",
-                                worker_idx,
-                                t.offset,
-                                t.length
-                            );
-                            t
+                None => match env.leases.steal_or_grace(chunk::MIN_INFLIGHT_SPLIT) {
+                    chunk::StealOutcome::Stolen(t) => {
+                        log::debug!(
+                            "[ProxyDM] worker#{} stole in-flight tail offset={} len={}",
+                            worker_idx,
+                            t.offset,
+                            t.length
+                        );
+                        t
+                    }
+                    chunk::StealOutcome::WaitGrace(wait) => {
+                        // A sibling's large lease is still inside its initial grace
+                        // window: wait it out rather than exiting and getting respawned.
+                        tokio::select! {
+                            biased;
+                            _ = env.stop_notify.notified() => {
+                                stop_worker(&env.live_workers);
+                                return;
+                            }
+                            _ = tokio::time::sleep(wait.min(chunk::STEAL_GRACE_WINDOW)) => {}
                         }
-                        None => {
-                            tokio::select! {
-                                biased;
-                                _ = env.stop_notify.notified() => {
-                                    stop_worker(&env.live_workers);
-                                    return;
+                        continue;
+                    }
+                    chunk::StealOutcome::None => {
+                        tokio::select! {
+                            biased;
+                            _ = env.stop_notify.notified() => {
+                                stop_worker(&env.live_workers);
+                                return;
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+                        }
+                        match env.leases.steal_or_grace(chunk::MIN_INFLIGHT_SPLIT) {
+                            chunk::StealOutcome::Stolen(stolen) => stolen,
+                            chunk::StealOutcome::WaitGrace(_) => continue,
+                            chunk::StealOutcome::None => {
+                                if !env.queue.is_empty() {
+                                    continue;
                                 }
-                                _ = tokio::time::sleep(Duration::from_millis(80)) => {}
-                            }
-                            if let Some(stolen) =
-                                env.leases.steal_largest(chunk::MIN_INFLIGHT_SPLIT)
-                            {
-                                stolen
-                            } else if env.queue.is_empty() && !env.leases.any_active() {
+                                // Queue is empty and active workers only have unstealable
+                                // (<2 MiB) tails left; exit cleanly.
                                 stop_worker(&env.live_workers);
                                 return;
-                            } else if env.queue.is_empty() {
-                                // Active workers are finishing unstealable (<2 MiB) tails;
-                                // keep one spare cycle only while work could bounce back, then exit.
-                                stop_worker(&env.live_workers);
-                                return;
-                            } else {
-                                continue;
                             }
                         }
-                    },
+                    }
                 },
             };
             log::debug!(

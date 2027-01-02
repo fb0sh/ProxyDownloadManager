@@ -82,17 +82,16 @@ fn is_cross_device_error(err: &std::io::Error) -> bool {
     format!("{:?}", err.kind()).eq_ignore_ascii_case("CrossesDevices")
 }
 
-/// Copy `src` to `{dst}.pdm-part` on the destination volume using `std::fs::copy`
-/// (which leverages kernel `copy_file_range` / `sendfile` on Linux and `fclonefileat`
-/// on macOS), fsync it, atomically rename onto `dst`, and only then unlink `src`.
-/// A crash or disk-full error leaves `src` intact for retry.
+/// Copy `src` to a short unique staging file in `dst`'s directory using
+/// `std::fs::copy` (which leverages kernel `copy_file_range` / `sendfile` on
+/// Linux and `fclonefileat` on macOS), fsync it, atomically rename onto `dst`,
+/// and only then unlink `src`. A crash or disk-full error leaves `src` intact
+/// for retry, and the short staging name never exceeds `NAME_MAX` or collides
+/// between concurrent finalizations.
 fn copy_and_swap_sync(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let staging_name = format!(
-        ".{}.pdm-part",
-        dst.file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_else(|| "download".into())
-    );
+    static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staging_name = format!(".pdm-part-{}-{}.tmp", std::process::id(), seq);
     let staging = dst.with_file_name(staging_name);
     let copy_res = (|| -> std::io::Result<()> {
         std::fs::copy(src, &staging)?;
@@ -114,14 +113,24 @@ fn copy_and_swap_sync(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// and synced. Falls back to atomic staging copy when `temp` and `save_path`
 /// live on different filesystems/drives (`EXDEV` / `ERROR_NOT_SAME_DEVICE`).
 pub async fn finalize_file(download_id: u64, save_path: &str) -> Result<(), String> {
-    migrate_legacy_temp(download_id, save_path);
-    let pdm_path = temp_path(download_id);
-    if !Path::new(&pdm_path).exists() {
-        return Err(format!("partial file missing: {pdm_path}"));
-    }
+    let pdm_path = {
+        let save = save_path.to_string();
+        tokio::task::spawn_blocking(move || {
+            migrate_legacy_temp(download_id, &save);
+            let path = temp_path(download_id);
+            if !Path::new(&path).exists() {
+                return Err(format!("partial file missing: {path}"));
+            }
+            Ok(path)
+        })
+        .await
+        .map_err(|e| format!("Failed to prepare finalize task: {e}"))??
+    };
     if let Some(parent) = Path::new(save_path).parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| e.to_string())?;
         }
     }
     // Windows: antivirus/indexers briefly hold freshly written files, making
@@ -173,6 +182,12 @@ pub fn write_at(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Resul
     let mut written = 0;
     while written < buf.len() {
         let n = FileExt::seek_write(file, &buf[written..], offset + written as u64)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ));
+        }
         written += n;
     }
     Ok(())
@@ -221,6 +236,15 @@ mod tests {
         copy_and_swap_sync(&src, &dst).unwrap();
         assert!(!src.exists(), "source temp file must be cleaned up");
         assert_eq!(std::fs::read(&dst).unwrap(), payload);
+
+        // Long filename near POSIX 255-byte NAME_MAX must not fail with ENAMETOOLONG
+        // due to staging suffix expansion.
+        let long_name = format!("{}.bin", "a".repeat(244));
+        let src2 = dir.join("source2.pdm");
+        let dst2 = dir.join(&long_name);
+        std::fs::write(&src2, b"ok").unwrap();
+        copy_and_swap_sync(&src2, &dst2).unwrap();
+        assert_eq!(std::fs::read(&dst2).unwrap(), b"ok");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use tungstenite::Message;
 
-use crate::headers::{filter_headers, redact_log};
+use crate::headers::{filter_headers, redact_log_cow};
 use crate::types::{DownloadAck, Event, PendingDownloadRequest};
 
 /// Parse a WebSocket text message into a PendingDownloadRequest.
@@ -74,7 +74,12 @@ pub fn parse_message(text: &str) -> PendingDownloadRequest {
 
     serde_json::from_str::<Incoming>(text)
         .ok()
-        .filter(|i| !i.url.is_empty())
+        .filter(|i| {
+            !i.url.is_empty()
+                || i.action.eq_ignore_ascii_case("add")
+                || i.action.eq_ignore_ascii_case("claim")
+                || i.action.eq_ignore_ascii_case("ping")
+        })
         .map(|i| PendingDownloadRequest {
             protocol_version: if i.protocol_version == 0 {
                 1
@@ -83,6 +88,11 @@ pub fn parse_message(text: &str) -> PendingDownloadRequest {
             },
             request_id: i.request_id,
             action: i.action,
+            headers: if !i.url.is_empty() {
+                filter_headers(&i.headers)
+            } else {
+                HashMap::new()
+            },
             url: i.url,
             final_url: i.final_url,
             filename: i.filename,
@@ -90,7 +100,6 @@ pub fn parse_message(text: &str) -> PendingDownloadRequest {
             referrer: i.referrer,
             user_agent: i.user_agent,
             cookies: i.cookies,
-            headers: filter_headers(&i.headers),
             tab_url: i.tab_url,
             content_type: i.content_type,
             content_length: i.content_length,
@@ -98,7 +107,8 @@ pub fn parse_message(text: &str) -> PendingDownloadRequest {
             connections: i.connections.unwrap_or(0),
         })
         .unwrap_or_else(|| {
-            let filename = text.rsplit('/').next().unwrap_or("").to_string();
+            let filename = crate::filename::from_url(text)
+                .unwrap_or_else(|| text.rsplit('/').next().unwrap_or("").to_string());
             PendingDownloadRequest {
                 protocol_version: 0,
                 url: text.to_string(),
@@ -137,8 +147,11 @@ enum WsRoute {
 }
 
 const ADD_SEEN_TTL: Duration = Duration::from_secs(120);
+const ADD_SEEN_MAX: usize = 1024;
 const PENDING_STORE_TTL: Duration = Duration::from_secs(120);
 const PENDING_STORE_MAX: usize = 32;
+const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 static ADD_SEEN: LazyLock<Mutex<HashMap<String, Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -206,6 +219,15 @@ fn add_should_forward(request_id: &str) -> bool {
     seen.retain(|_, at| now.duration_since(*at) < ADD_SEEN_TTL);
     if seen.contains_key(request_id) {
         return false;
+    }
+    if seen.len() >= ADD_SEEN_MAX {
+        if let Some(oldest) = seen
+            .iter()
+            .min_by_key(|(_, at)| *at)
+            .map(|(k, _)| k.clone())
+        {
+            seen.remove(&oldest);
+        }
     }
     seen.insert(request_id.to_string(), now);
     true
@@ -318,6 +340,10 @@ impl WsServer {
         let peer = stream.peer_addr().ok();
         log::info!("[WS] New connection from {:?}", peer);
 
+        // Bound handshake so a silent TCP peer cannot leak a worker thread forever.
+        let _ = stream.set_read_timeout(Some(WS_HANDSHAKE_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(WS_WRITE_TIMEOUT));
+
         let mut ws = match tungstenite::accept(stream) {
             Ok(ws) => ws,
             Err(e) => {
@@ -325,6 +351,9 @@ impl WsServer {
                 return;
             }
         };
+        // Once upgraded, keep persistent WS connections idle indefinitely on read,
+        // while keeping write timeout bounded.
+        let _ = ws.get_ref().set_read_timeout(None);
 
         if let Err(e) = ws.send(Message::Text(desktop_hello().into())) {
             log::error!("[WS] hello send failed: {}", e);
@@ -352,7 +381,7 @@ impl WsServer {
                 Message::Text(text) => {
                     let request = parse_message(&text);
                     if !request.action.eq_ignore_ascii_case("ping") {
-                        let preview = redact_log(&text);
+                        let preview = redact_log_cow(&text);
                         let max_preview = preview
                             .char_indices()
                             .nth(200)
@@ -641,5 +670,22 @@ mod tests {
         let got_b = store.take(&b.request_id).unwrap();
         assert_eq!(got_b.url, "https://example.com/b.zip");
         assert_eq!(got_b.cookies, "sid=b");
+    }
+
+    #[test]
+    fn empty_add_with_null_connections_is_still_rejected() {
+        let req =
+            parse_message(r#"{"action":"add","request_id":"e3","url":"","connections":null}"#);
+        assert_eq!(req.action, "add");
+        assert!(req.url.is_empty());
+        assert_eq!(route_request(&req), WsRoute::RejectEmpty);
+    }
+
+    #[test]
+    fn parse_raw_url_strips_query_from_filename() {
+        let url = "https://cdn.example.com/path/video.mp4?token=abc&sig=123#frag";
+        let req = parse_message(url);
+        assert_eq!(req.url, url);
+        assert_eq!(req.filename, "video.mp4");
     }
 }

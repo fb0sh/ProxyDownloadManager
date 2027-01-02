@@ -2,6 +2,7 @@ use log::{set_logger, set_max_level, Level, LevelFilter, Log, Metadata, Record};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,12 +13,38 @@ const TAIL_WINDOW_BYTES: u64 = 64 * 1024;
 /// Upper bound for tail-read expansion when callers ask for many lines.
 const MAX_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 
+struct LogSink {
+    writer: BufWriter<File>,
+    path: PathBuf,
+    written: u64,
+}
+
 static LOGGER: Logger = Logger {
     file: Mutex::new(None),
+    is_open: AtomicBool::new(false),
 };
 
 pub struct Logger {
-    file: Mutex<Option<BufWriter<File>>>,
+    file: Mutex<Option<LogSink>>,
+    is_open: AtomicBool,
+}
+
+fn open_log_sink(path: &Path) -> Result<LogSink, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    rotate_if_oversized(path);
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+    Ok(LogSink {
+        writer: BufWriter::new(file),
+        path: path.to_path_buf(),
+        written,
+    })
 }
 
 fn rotate_if_oversized(path: &Path) {
@@ -35,17 +62,10 @@ fn rotate_if_oversized(path: &Path) {
 impl Logger {
     pub fn new() -> Result<Self, String> {
         let path = Self::log_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        rotate_if_oversized(&path);
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| e.to_string())?;
+        let sink = open_log_sink(&path)?;
         Ok(Self {
-            file: Mutex::new(Some(BufWriter::new(file))),
+            file: Mutex::new(Some(sink)),
+            is_open: AtomicBool::new(true),
         })
     }
 
@@ -71,9 +91,23 @@ impl Logger {
 
     fn write_line(&self, _level: &str, line: &str) {
         let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref mut f) = *guard {
-            let _ = f.write_all(line.as_bytes());
-            let _ = f.flush();
+        let Some(ref mut sink) = *guard else {
+            return;
+        };
+        let bytes = line.as_bytes();
+        if sink.writer.write_all(bytes).is_ok() {
+            let _ = sink.writer.flush();
+            sink.written = sink.written.saturating_add(bytes.len() as u64);
+            if sink.written > MAX_LOG_BYTES {
+                let path = sink.path.clone();
+                // Drop old handle before renaming (required on Windows).
+                *guard = None;
+                if let Ok(reopened) = open_log_sink(&path) {
+                    *guard = Some(reopened);
+                } else {
+                    self.is_open.store(false, Ordering::Release);
+                }
+            }
         }
     }
 
@@ -92,50 +126,33 @@ impl Logger {
         let hours = remaining / 3600;
         let minutes = (remaining % 3600) / 60;
         let seconds = remaining % 60;
-        let days_since_epoch = secs / 86400;
-
-        let mut y = 1970i64;
-        let mut remaining_days = days_since_epoch as i64;
-
-        loop {
-            let days_in_year = if is_leap(y) { 366 } else { 365 };
-            if remaining_days < days_in_year {
-                break;
-            }
-            remaining_days -= days_in_year;
-            y += 1;
-        }
-
-        let month_days = if is_leap(y) {
-            [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-        } else {
-            [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-        };
-
-        let mut m = 0;
-        for &days_in_m in &month_days {
-            if remaining_days < days_in_m {
-                break;
-            }
-            remaining_days -= days_in_m;
-            m += 1;
-        }
-
+        let days_since_epoch = (secs / 86400).min(3_650_000_000) as i64;
+        let (y, m, d) = civil_from_days(days_since_epoch);
         format!(
             "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-            y,
-            m + 1,
-            remaining_days + 1,
-            hours,
-            minutes,
-            seconds
+            y, m, d, hours, minutes, seconds
         )
     }
 }
 
+/// Howard Hinnant's O(1) civil-date conversion from days since 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
 impl Log for Logger {
     fn enabled(&self, _metadata: &Metadata) -> bool {
-        true
+        self.is_open.load(Ordering::Acquire)
     }
 
     fn log(&self, record: &Record) {
@@ -167,33 +184,25 @@ impl Log for Logger {
 
     fn flush(&self) {
         let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref mut f) = *guard {
-            let _ = f.flush();
+        if let Some(ref mut sink) = *guard {
+            let _ = sink.writer.flush();
         }
     }
 }
 
 /// Initialize the global logger. Call once at startup.
 pub fn init_log() {
-    // Open the log file and store it in the static LOGGER
     let path = Logger::log_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    rotate_if_oversized(&path);
-    if let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(sink) = open_log_sink(&path) {
         let mut guard = LOGGER.file.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(BufWriter::new(file));
+        *guard = Some(sink);
+        LOGGER.is_open.store(true, Ordering::Release);
     }
     let _ = set_logger(&LOGGER);
     #[cfg(debug_assertions)]
     set_max_level(LevelFilter::Debug);
     #[cfg(not(debug_assertions))]
     set_max_level(LevelFilter::Info);
-}
-
-fn is_leap(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
 pub fn log_path_str() -> String {
@@ -323,5 +332,14 @@ mod tests {
         let backup = dir.join("proxydm.log.1");
         assert!(backup.exists(), "backup log.1 should exist");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fmt_time_known_dates_and_leap_day() {
+        assert_eq!(Logger::fmt_time(0), "1970-01-01 00:00:00");
+        // 2024-02-29 12:34:56 UTC
+        assert_eq!(Logger::fmt_time(1_709_210_096), "2024-02-29 12:34:56");
+        // 2026-12-31 23:59:59 UTC
+        assert_eq!(Logger::fmt_time(1_798_761_599), "2026-12-31 23:59:59");
     }
 }

@@ -36,12 +36,27 @@ pub fn load() -> Settings {
 
 pub fn save(settings: &Settings) -> PdmResult<()> {
     let path = config_path();
+    save_to_path(&path, settings)?;
+    log::info!("[ProxyDM] config saved to {:?}", path);
+    Ok(())
+}
+
+fn save_to_path(path: &std::path::Path, settings: &Settings) -> PdmResult<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| PdmError::Config(e.to_string()))?;
     }
     let content = toml::to_string(settings).map_err(|e| PdmError::Config(e.to_string()))?;
-    std::fs::write(&path, content).map_err(|e| PdmError::Config(e.to_string()))?;
-    log::info!("[ProxyDM] config saved to {:?}", path);
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("toml.{}.{}.tmp", std::process::id(), seq));
+    if let Err(e) = std::fs::write(&tmp, &content) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(PdmError::Config(e.to_string()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(PdmError::Config(e.to_string()));
+    }
     Ok(())
 }
 
@@ -115,5 +130,23 @@ mod tests {
         let toml_str = toml::to_string(&s).unwrap();
         assert!(toml_str.contains("max_connections"));
         assert!(toml_str.contains("download_dir"));
+    }
+
+    #[test]
+    fn save_to_path_writes_atomically_without_leaving_temp_files() {
+        let dir = std::env::temp_dir().join(format!("pdm_cfg_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("ProxyDM.toml");
+        let mut s = Settings::default();
+        s.max_connections = 12;
+        save_to_path(&path, &s).unwrap();
+        let loaded: Settings = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(loaded.max_connections, 12);
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(entries.len(), 1, "no stale .tmp files should remain");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -106,7 +106,7 @@ fn create_engine(
 }
 
 pub async fn run_download(
-    cfg: EngineConfig,
+    mut cfg: EngineConfig,
     pool: Arc<NetworkPool>,
     event_tx: mpsc::UnboundedSender<Event>,
     limiter: Arc<MultiLimiter>,
@@ -169,14 +169,17 @@ pub async fn run_download(
             // claim progress the truncated file doesn't have.
             (hooks.invalidate_for_restart)(cfg.id);
             let pdm_path = file_io::temp_path(cfg.id);
-            if let Some(parent) = std::path::Path::new(&pdm_path).parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&pdm_path);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(parent) = std::path::Path::new(&pdm_path).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&pdm_path);
+            })
+            .await;
             // Progress Map: Concurrent → Single becomes one cell; reset progress.
             let _ = event_tx.send(Event {
                 kind: EventKind::DownloadProgress {
@@ -186,6 +189,8 @@ pub async fn run_download(
                 },
                 download_id: cfg.id,
             });
+            cfg.is_resume = false;
+            cfg.downloaded = 0;
             let fallback: Box<dyn DownloadEngine> =
                 Box::new(single::SingleDownloader::new(pool, event_tx.clone()));
             fallback
@@ -1022,5 +1027,133 @@ mod tests {
             "merging was never reported: {reports:?}"
         );
         let _ = std::fs::remove_file(&save_path);
+    }
+
+    #[tokio::test]
+    async fn test_hls_byterange_segments_and_init_map_merge_exact_bytes() {
+        let media_blob: Vec<u8> = (0..16_384u32).map(|i| ((i * 13 + 5) % 251) as u8).collect();
+        let blob_srv = media_blob.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let blob = blob_srv.clone();
+                tokio::spawn(async move {
+                    let Some(req) = read_http_headers(&mut stream).await else {
+                        return;
+                    };
+                    let path = req.split_whitespace().nth(1).unwrap_or("");
+                    if path == "/br.m3u8" {
+                        let body = "#EXTM3U\n\
+#EXT-X-VERSION:7\n\
+#EXT-X-TARGETDURATION:4\n\
+#EXT-X-MAP:URI=\"media.mp4\",BYTERANGE=\"512@1000\"\n\
+#EXTINF:4.0,\n\
+#EXT-X-BYTERANGE:2048@4000\n\
+media.mp4\n\
+#EXTINF:4.0,\n\
+#EXT-X-BYTERANGE:1500\n\
+media.mp4\n\
+#EXT-X-ENDLIST\n";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(body.as_bytes()).await;
+                    } else if let Some((start, end)) = first_range(&req) {
+                        let end = end
+                            .unwrap_or(blob.len() as u64 - 1)
+                            .min(blob.len() as u64 - 1);
+                        let slice = &blob[start as usize..=end as usize];
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            blob.len(),
+                            slice.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(slice).await;
+                    }
+                });
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{}/br.m3u8", addr.port());
+        let mut cfg = test_config_at("hls_br", &url, false, 0);
+        cfg.is_hls = true;
+        cfg.max_retries = 1;
+        let save_path = cfg.save_path.clone();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let result = run_download(
+            cfg,
+            Arc::new(NetworkPool::new(false)),
+            tx,
+            Arc::new(MultiLimiter::new(0, 0)),
+            Arc::new(AtomicBool::new(false)),
+            test_hooks(),
+        )
+        .await;
+        assert!(result.is_ok(), "HLS byterange failed: {:?}", result.err());
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&media_blob[1000..1512]);
+        expected.extend_from_slice(&media_blob[4000..6048]);
+        expected.extend_from_slice(&media_blob[6048..7548]);
+        assert_eq!(std::fs::read(&save_path).unwrap(), expected);
+        let _ = std::fs::remove_file(&save_path);
+    }
+
+    #[tokio::test]
+    async fn single_saves_progress_when_fetch_fails_after_partial_write() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // First request sends 2000 of 8000 bytes then drops; second returns 503.
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_http_headers(&mut stream).await;
+                let head = "HTTP/1.1 200 OK\r\nContent-Length: 8000\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&vec![0x42u8; 2000]).await;
+                let _ = stream.flush().await;
+            }
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = read_http_headers(&mut stream).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{}/fail_partial.bin", addr.port());
+        let mut cfg = test_config_at("single_fail_save", &url, false, 8000);
+        cfg.max_retries = 0;
+        let id = cfg.id;
+        let saved: Arc<std::sync::Mutex<Option<DownloadState>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let recorder = saved.clone();
+        let hooks = EngineHooks {
+            save_resume_state: Box::new(move |_, state| {
+                *recorder.lock().unwrap() = Some(state.clone());
+            }),
+            invalidate_for_restart: Box::new(|_| {}),
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let result = run_download(
+            cfg,
+            Arc::new(NetworkPool::new(false)),
+            tx,
+            Arc::new(MultiLimiter::new(0, 0)),
+            Arc::new(AtomicBool::new(false)),
+            hooks,
+        )
+        .await;
+        assert!(result.is_err());
+        let snap = saved
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("single failure after partial write must save resume progress");
+        assert_eq!(snap.downloaded, 2000);
+        file_io::remove_temp(id);
     }
 }

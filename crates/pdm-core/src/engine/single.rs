@@ -39,7 +39,7 @@ impl SingleDownloader {
             })
             .map_err(|e| PdmError::ClientBuild(e.to_string()))?;
         let perf = Arc::new(PerfStats::new(cfg.id));
-        let transfer = Transfer::new(client, cfg, limiter, cancel, perf.clone());
+        let transfer = Transfer::new(client, cfg, limiter, cancel.clone(), perf.clone());
 
         let download_id = cfg.id;
         let save_path_for_open = cfg.save_path.clone();
@@ -177,7 +177,13 @@ impl SingleDownloader {
                     "resume rejected at offset {resume_from}"
                 )));
             }
-            Fetched::Failed(error) => return Err(error),
+            Fetched::Failed(error) => {
+                if total > 0 {
+                    report(total);
+                }
+                save_progress(total);
+                return Err(error);
+            }
         }
 
         {
@@ -188,6 +194,14 @@ impl SingleDownloader {
                 .map_err(|e| PdmError::Io(e.to_string()))?;
         }
         drop(file);
+
+        if cancel.load(Ordering::Relaxed) {
+            if total > 0 {
+                report(total);
+            }
+            save_progress(total);
+            return Err(PdmError::Cancelled);
+        }
 
         if let Some(missing) = length_shortfall(total, cfg.total_size) {
             log::error!(

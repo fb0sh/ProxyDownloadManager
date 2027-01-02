@@ -96,14 +96,22 @@ fn reconcile(item: &DownloadItem, saved: Option<&DownloadState>) -> ProgressBasi
     let gob_parts = gob.map(|s| parts_downloaded_from_tasks(&ranges, &s.tasks));
 
     match (gob, gob_parts) {
-        (Some(s), Some(parts))
-            if parts.iter().sum::<u64>() >= db_sum && parts.iter().sum::<u64>() <= s.downloaded =>
-        {
-            ProgressBasis {
-                downloaded: parts.iter().sum(),
-                part_downloaded: parts,
-                tasks: s.tasks.clone(),
-                ranges,
+        (Some(s), Some(parts)) => {
+            let gob_sum: u64 = parts.iter().sum();
+            if gob_sum >= db_sum && gob_sum <= s.downloaded {
+                ProgressBasis {
+                    downloaded: gob_sum,
+                    part_downloaded: parts,
+                    tasks: s.tasks.clone(),
+                    ranges,
+                }
+            } else {
+                ProgressBasis {
+                    downloaded: db_sum,
+                    tasks: remaining_tasks_from_parts(&ranges, &db_parts),
+                    part_downloaded: db_parts,
+                    ranges,
+                }
             }
         }
         _ => ProgressBasis {
@@ -240,8 +248,21 @@ impl ProgressLedger {
     fn on_started(&self, id: u64) {
         let _guard = self.status_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(Some(mut item)) = self.db.get_by_id(id) {
-            self.runtime
-                .register_with_meta(id, item.total_size, Some(Phase::Downloading));
+            let part_ranges: Vec<(u64, u64)> = if item.parts.is_empty() {
+                if item.total_size > 0 {
+                    vec![(0, item.total_size)]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                item.parts.iter().map(|p| (p.start, p.end)).collect()
+            };
+            self.runtime.register_with_parts(
+                id,
+                item.total_size,
+                Some(Phase::Downloading),
+                part_ranges,
+            );
             if matches!(
                 item.status,
                 DownloadStatus::Queued | DownloadStatus::Connecting | DownloadStatus::Retrying
@@ -319,8 +340,10 @@ impl ProgressLedger {
     /// For unknown-size downloads (`total_size == 0`), resolves the actual byte
     /// count from the finalized file or runtime counter instead of wiping to 0.
     pub fn on_completed(&self, id: u64) {
+        let _guard = self.status_lock.lock().unwrap_or_else(|e| e.into_inner());
         let rt_downloaded = self.runtime.get_downloaded(id);
         self.runtime.remove(id);
+        let _ = gob::delete_state(id);
         if let Ok(Some(mut item)) = self.db.get_by_id(id) {
             item.status = DownloadStatus::Completed;
             if item.total_size == 0 {
@@ -351,12 +374,16 @@ impl ProgressLedger {
     }
 
     /// Mark download as failed: clean up runtime, update DB status.
-    /// Skips if the download is paused (paused downloads emit errors
-    /// during cancel which should not overwrite the paused status).
+    /// Skips if the download is paused or already completed (stale cancel/error
+    /// reports must never overwrite Paused or Completed).
     fn on_error(&self, id: u64, error: &PdmError) {
+        let _guard = self.status_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.runtime.remove(id);
         if let Ok(Some(mut item)) = self.db.get_by_id(id) {
-            if matches!(item.status, DownloadStatus::Paused) {
+            if matches!(
+                item.status,
+                DownloadStatus::Paused | DownloadStatus::Completed
+            ) {
                 return;
             }
             let message = error.to_string();
@@ -379,6 +406,7 @@ impl ProgressLedger {
     /// so runtime is final: flush it, reconcile with the gob the engine wrote
     /// on cancel, and persist the winning basis to both DB and gob.
     pub fn on_paused(&self, id: u64) -> PdmResult<()> {
+        let _guard = self.status_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.flush();
         self.runtime.remove(id);
         if let Ok(Some(mut item)) = self.db.get_by_id(id) {
@@ -400,6 +428,7 @@ impl ProgressLedger {
     /// plan. The plan is the only path to a resume `EngineConfig` — callers
     /// never patch fields afterwards.
     pub fn begin_resume(&self, id: u64) -> PdmResult<ResumePlan> {
+        let _guard = self.status_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut item = self.db.get_by_id(id)?.ok_or(PdmError::NotFound(id))?;
         if item.status.is_live() || matches!(item.status, DownloadStatus::Completed) {
             return Err(PdmError::Other(format!(
@@ -455,29 +484,25 @@ impl ProgressLedger {
         n
     }
 
-    /// Delete a download: remove from DB and delete resume state.
+    /// Delete a download: remove from runtime, DB, and delete resume state.
     pub fn on_deleted(&self, id: u64) -> PdmResult<()> {
+        let _guard = self.status_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.runtime.remove(id);
         self.db.delete_download(id)?;
         let _ = gob::delete_state(id);
         Ok(())
     }
 
     pub fn update_connections(&self, id: u64, connections: u32) -> PdmResult<()> {
-        let mut item = self.db.get_by_id(id)?.ok_or(PdmError::NotFound(id))?;
-        item.connections = connections;
-        self.db.update_download(&item)
+        self.db.update_connections(id, connections)
     }
 
     pub fn update_rate_limit(&self, id: u64, rate_limit_bps: u64) -> PdmResult<()> {
-        let mut item = self.db.get_by_id(id)?.ok_or(PdmError::NotFound(id))?;
-        item.rate_limit_bps = rate_limit_bps;
-        self.db.update_download(&item)
+        self.db.update_rate_limit(id, rate_limit_bps)
     }
 
     pub fn update_proxy_name(&self, id: u64, proxy_name: String) -> PdmResult<()> {
-        let mut item = self.db.get_by_id(id)?.ok_or(PdmError::NotFound(id))?;
-        item.proxy_name = proxy_name;
-        self.db.update_download(&item)
+        self.db.update_proxy_name(id, &proxy_name)
     }
 
     /// Check whether the same URL is already active, queued, or paused.
@@ -503,6 +528,32 @@ impl ProgressLedger {
         content_type: String,
         file_size: u64,
     ) -> PdmResult<DownloadItem> {
+        let final_url = new_url.clone();
+        self.refresh_source_with_final_url(
+            id,
+            new_url,
+            final_url,
+            headers,
+            etag,
+            last_modified,
+            content_type,
+            file_size,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn refresh_source_with_final_url(
+        &self,
+        id: u64,
+        new_url: String,
+        final_url: String,
+        headers: std::collections::HashMap<String, String>,
+        etag: String,
+        last_modified: String,
+        content_type: String,
+        file_size: u64,
+    ) -> PdmResult<DownloadItem> {
+        let _guard = self.status_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut item = self.db.get_by_id(id)?.ok_or(PdmError::NotFound(id))?;
         if item.total_size > 0 && file_size > 0 && item.total_size != file_size {
             return Err(PdmError::ResourceMismatch(format!(
@@ -517,7 +568,11 @@ impl ProgressLedger {
             )));
         }
         item.url = new_url.clone();
-        item.final_url = new_url;
+        item.final_url = if final_url.is_empty() {
+            new_url
+        } else {
+            final_url
+        };
         item.headers = headers;
         if !etag.is_empty() {
             item.etag = etag;
@@ -528,7 +583,15 @@ impl ProgressLedger {
         if !content_type.is_empty() {
             item.content_type = content_type;
         }
-        self.db.update_download(&item)?;
+        self.db.update_source(
+            id,
+            &item.url,
+            &item.final_url,
+            &item.headers,
+            &item.etag,
+            &item.last_modified,
+            &item.content_type,
+        )?;
         Ok(item)
     }
 
@@ -1304,6 +1367,57 @@ mod tests {
         );
 
         ledger.on_deleted(92).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn on_completed_deletes_stale_gob_and_on_error_skips_completed() {
+        let (ledger, dir) = test_ledger("complete_cleanup");
+        let mut item = sample_item(93);
+        item.status = DownloadStatus::Downloading;
+        ledger.insert_item(&item).unwrap();
+        ledger.save_resume_state(
+            93,
+            &gob_state(
+                93,
+                500,
+                vec![Task {
+                    offset: 500,
+                    length: 500,
+                }],
+            ),
+        );
+        assert!(gob::load_state(93).unwrap().is_some());
+
+        ledger.on_completed(93);
+        assert!(
+            gob::load_state(93).unwrap().is_none(),
+            "completed download must remove stale gob resume state"
+        );
+
+        // Late error after completion must not revert Completed to Failed.
+        ledger.on_error(93, &PdmError::Network("late error".into()));
+        let got = ledger.get_item(93).unwrap().unwrap();
+        assert!(matches!(got.status, DownloadStatus::Completed));
+
+        ledger.on_deleted(93).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn on_deleted_removes_runtime_entry() {
+        let (ledger, dir) = test_ledger("delete_runtime");
+        let mut item = sample_item(94);
+        item.status = DownloadStatus::Downloading;
+        ledger.insert_item(&item).unwrap();
+        ledger.on_started(94);
+        assert!(ledger.runtime.is_registered(94));
+
+        ledger.on_deleted(94).unwrap();
+        assert!(
+            !ledger.runtime.is_registered(94),
+            "on_deleted must remove active runtime entry so flush loop does not leak it"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

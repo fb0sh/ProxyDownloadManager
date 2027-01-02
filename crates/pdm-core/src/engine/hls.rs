@@ -6,7 +6,8 @@ use crate::types::{
     EngineConfig, Event, EventKind, HlsVariantInfo, PdmError, PdmResult, Phase, Task,
 };
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(not(target_os = "linux"))]
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Notify};
@@ -59,7 +60,11 @@ fn parse_byterange(spec: &str, default_offset: u64) -> Option<Task> {
 }
 
 pub fn parse_playlist(text: &str, base: &str) -> PdmResult<HlsPlaylist> {
-    if !text.lines().any(|l| l.trim().starts_with("#EXTM3U")) {
+    let text = text.trim_start_matches('\u{FEFF}');
+    // RFC 8216 §4.3.1.1: #EXTM3U must be the first non-empty line, not buried
+    // inside an HTML error page.
+    let first_non_empty = text.lines().map(str::trim).find(|l| !l.is_empty());
+    if !first_non_empty.is_some_and(|l| l.starts_with("#EXTM3U")) {
         return Err(PdmError::Hls("not an M3U8 playlist".into()));
     }
     let base_url = Url::parse(base).map_err(|e| PdmError::Hls(e.to_string()))?;
@@ -78,7 +83,7 @@ pub fn parse_playlist(text: &str, base: &str) -> PdmResult<HlsPlaylist> {
         if line.is_empty() {
             continue;
         }
-        if line.starts_with("#EXT-X-KEY") {
+        if line.starts_with("#EXT-X-KEY") || line.starts_with("#EXT-X-SESSION-KEY") {
             let method = attr(line, "METHOD")
                 .unwrap_or_default()
                 .to_ascii_uppercase();
@@ -163,14 +168,36 @@ pub fn parse_playlist(text: &str, base: &str) -> PdmResult<HlsPlaylist> {
     })
 }
 
+/// Parse an RFC 8216 attribute list (`#TAG:KEY=VAL,KEY2="VAL,2"`) matching
+/// `key` by exact attribute name while ignoring `key=` inside quoted values or
+/// hyphenated prefixes (e.g. `AVERAGE-BANDWIDTH` must not match `BANDWIDTH`).
 fn attr(line: &str, key: &str) -> Option<String> {
-    let k = format!("{}=", key);
-    let rest = line.split(&k).nth(1)?;
-    if rest.starts_with('"') {
-        Some(rest[1..].split('"').next().unwrap_or("").to_string())
-    } else {
-        Some(rest.split(',').next().unwrap_or("").trim().to_string())
+    let mut rest = line.split_once(':')?.1;
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|c: char| c == ',' || c.is_ascii_whitespace());
+        if rest.is_empty() {
+            break;
+        }
+        let eq = rest.find('=')?;
+        let name = rest[..eq].trim();
+        let after_eq = &rest[eq + 1..];
+        let (val, next) = if let Some(quoted) = after_eq.strip_prefix('"') {
+            match quoted.find('"') {
+                Some(end) => (&quoted[..end], &quoted[end + 1..]),
+                None => (quoted, ""),
+            }
+        } else {
+            match after_eq.find(',') {
+                Some(comma) => (after_eq[..comma].trim(), &after_eq[comma + 1..]),
+                None => (after_eq.trim(), ""),
+            }
+        };
+        if name.eq_ignore_ascii_case(key) {
+            return Some(val.to_string());
+        }
+        rest = next;
     }
+    None
 }
 
 fn resolve(base: &Url, href: &str) -> String {
@@ -186,17 +213,53 @@ pub async fn fetch_text(
     pool: &NetworkPool,
     user_agent: &str,
 ) -> PdmResult<String> {
+    fetch_text_with_final_url(url, headers, proxy, pool, user_agent, None)
+        .await
+        .map(|(_, body)| body)
+}
+
+async fn fetch_text_with_final_url(
+    url: &str,
+    headers: &HashMap<String, String>,
+    proxy: Option<&str>,
+    pool: &NetworkPool,
+    user_agent: &str,
+    cancel: Option<&AtomicBool>,
+) -> PdmResult<(String, String)> {
     let client = pool.get_client(proxy)?;
     let req = crate::headers::prepare_request(client.get(url), headers, user_agent, None);
-    let resp = send_headers(req, None)
-        .await
-        .map_err(|e| PdmError::Network(e.to_string()))?;
+    let resp = send_headers(req, cancel).await.map_err(|e| match e {
+        crate::engine::transfer::HeaderWait::Cancelled => PdmError::Cancelled,
+        crate::engine::transfer::HeaderWait::TimedOut => PdmError::Timeout(e.to_string()),
+        crate::engine::transfer::HeaderWait::Failed(msg) => PdmError::Network(msg),
+    })?;
     if !resp.status().is_success() {
         return Err(PdmError::Http(resp.status().as_u16()));
     }
-    resp.text()
-        .await
-        .map_err(|e| PdmError::Network(e.to_string()))
+    let final_url = resp.url().to_string();
+    let body_fut = resp.text();
+    tokio::pin!(body_fut);
+    let timeout = tokio::time::sleep(std::time::Duration::from_secs(30));
+    tokio::pin!(timeout);
+    let cancel_fut = async {
+        match cancel {
+            Some(flag) => loop {
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            },
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(cancel_fut);
+    let body = tokio::select! {
+        biased;
+        _ = &mut cancel_fut => return Err(PdmError::Cancelled),
+        res = &mut body_fut => res.map_err(|e| PdmError::Network(e.to_string()))?,
+        _ = &mut timeout => return Err(PdmError::Timeout("timed out reading HLS playlist".into())),
+    };
+    Ok((final_url, body))
 }
 
 fn reject_unplayable(plist: &HlsPlaylist) -> PdmResult<()> {
@@ -222,9 +285,11 @@ async fn resolve_media(
     proxy: Option<&str>,
     pool: &NetworkPool,
     user_agent: &str,
+    cancel: Option<&AtomicBool>,
 ) -> PdmResult<HlsPlaylist> {
-    let text = fetch_text(media_url, headers, proxy, pool, user_agent).await?;
-    let plist = parse_playlist(&text, media_url)?;
+    let (master_final_url, text) =
+        fetch_text_with_final_url(media_url, headers, proxy, pool, user_agent, cancel).await?;
+    let plist = parse_playlist(&text, &master_final_url)?;
     reject_unplayable(&plist)?;
     if !plist.is_master {
         return Ok(plist);
@@ -234,8 +299,18 @@ async fn resolve_media(
         .iter()
         .max_by_key(|v| v.bandwidth)
         .ok_or_else(|| PdmError::Hls("master playlist has no variants".into()))?;
-    let nested = fetch_text(&variant.uri, headers, proxy, pool, user_agent).await?;
-    let media = parse_playlist(&nested, &variant.uri)?;
+    let variant_headers =
+        crate::headers::strip_cross_origin_credentials(headers, media_url, &variant.uri);
+    let (variant_final_url, nested) = fetch_text_with_final_url(
+        &variant.uri,
+        &variant_headers,
+        proxy,
+        pool,
+        user_agent,
+        cancel,
+    )
+    .await?;
+    let media = parse_playlist(&nested, &variant_final_url)?;
     reject_unplayable(&media)?;
     if media.segments.is_empty() {
         return Err(PdmError::Hls("media playlist has no segments".into()));
@@ -275,6 +350,7 @@ impl HlsDownloader {
             proxy,
             self.pool.as_ref(),
             &cfg.user_agent,
+            Some(&cancel),
         )
         .await?;
         let total = media.segments.len() as u64;
@@ -326,9 +402,13 @@ impl HlsDownloader {
         let init_map = media.init_map.clone();
         if let Some(ref map) = init_map {
             let init_final = part_dir.join("init.part");
+            let expected_init_len = map.byte_range.as_ref().map(|r| r.length);
             let already_ok = tokio::fs::metadata(&init_final)
                 .await
-                .map(|m| m.len() > 0)
+                .map(|m| match expected_init_len {
+                    Some(expected) => m.len() == expected,
+                    None => m.len() > 0,
+                })
                 .unwrap_or(false);
             if !already_ok {
                 let init_tmp = part_dir.join("init.part.tmp");
@@ -345,7 +425,15 @@ impl HlsDownloader {
                 };
                 let mut buffers = TransferBuffers::new();
                 let fetched = transfer
-                    .fetch_buffered(&map.uri, &file, want, 0, &mut buffers, &|_, _| {}, &|_| {})
+                    .fetch_buffered_zero_based(
+                        &map.uri,
+                        &file,
+                        want,
+                        0,
+                        &mut buffers,
+                        &|_, _| {},
+                        &|_| {},
+                    )
                     .await;
                 drop(file);
                 match fetched {
@@ -423,9 +511,13 @@ impl HlsDownloader {
                         return;
                     }
                     let final_path = part_dir.join(format!("{i:06}.part"));
+                    let expected_seg_len = segments[i].byte_range.as_ref().map(|r| r.length);
                     let cached = tokio::fs::metadata(&final_path)
                         .await
-                        .map(|m| m.len() > 0)
+                        .map(|m| match expected_seg_len {
+                            Some(expected) => m.len() == expected,
+                            None => m.len() > 0,
+                        })
                         .unwrap_or(false);
                     if !cached {
                         let tmp_path = part_dir.join(format!("{i:06}.part.tmp"));
@@ -458,7 +550,7 @@ impl HlsDownloader {
                             None => Want::Whole,
                         };
                         let outcome = worker_transfer
-                            .fetch_buffered(
+                            .fetch_buffered_zero_based(
                                 &segments[i].uri,
                                 &file,
                                 want,
@@ -546,68 +638,75 @@ impl HlsDownloader {
         let pdm = crate::engine::file_io::temp_path(cfg.id);
         let seg_count = segments.len();
         let part_dir_merge = part_dir.clone();
-        let seg_ranges: Vec<Option<Task>> = segments.iter().map(|s| s.byte_range.clone()).collect();
+        let has_init_map = init_map.is_some();
+        let merge_cancel = cancel.clone();
         tokio::task::spawn_blocking(move || -> PdmResult<()> {
             if let Some(parent) = std::path::Path::new(&pdm).parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut out_file = std::fs::File::create(&pdm)?;
-            // On Linux, `std::io::copy(&mut File, &mut File)` specializes to
-            // kernel `copy_file_range` zero-copy. For slices (`Take`) and non-Linux
-            // targets, reuse a single 2 MiB buffer instead of std::io::copy's 8 KiB.
-            let mut copy_buf = vec![0u8; 2 * 1024 * 1024];
+            let merge_res = (|| -> PdmResult<()> {
+                let mut out_file = std::fs::File::create(&pdm)?;
+                // On Linux, `std::io::copy(&mut File, &mut File)` specializes to
+                // kernel `copy_file_range` zero-copy. On other platforms, reuse a
+                // single 2 MiB buffer instead of `std::io::copy`'s 8 KiB.
+                #[cfg(not(target_os = "linux"))]
+                let mut copy_buf = vec![0u8; 2 * 1024 * 1024];
 
-            let copy_with_buf = |src: &mut dyn Read,
-                                 dst: &mut std::fs::File,
-                                 buf: &mut [u8]|
-             -> std::io::Result<()> {
-                loop {
-                    let n = src.read(buf)?;
-                    if n == 0 {
-                        break;
+                #[cfg(not(target_os = "linux"))]
+                let copy_with_buf = |src: &mut dyn Read,
+                                     dst: &mut std::fs::File,
+                                     buf: &mut [u8]|
+                 -> std::io::Result<()> {
+                    loop {
+                        let n = src.read(buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        dst.write_all(&buf[..n])?;
                     }
-                    dst.write_all(&buf[..n])?;
-                }
-                Ok(())
-            };
+                    Ok(())
+                };
 
-            if let Some(map) = init_map {
-                let init_path = part_dir_merge.join("init.part");
-                let mut init_file = std::fs::File::open(&init_path)?;
-                if let Some(range) = map.byte_range {
-                    init_file.seek(SeekFrom::Start(range.offset))?;
-                    let mut slice = init_file.take(range.length);
-                    copy_with_buf(&mut slice, &mut out_file, &mut copy_buf)?;
-                } else {
+                if merge_cancel.load(Ordering::Relaxed) {
+                    return Err(PdmError::Cancelled);
+                }
+                if has_init_map {
+                    let init_path = part_dir_merge.join("init.part");
+                    let mut init_file = std::fs::File::open(&init_path)?;
                     #[cfg(target_os = "linux")]
                     std::io::copy(&mut init_file, &mut out_file)?;
                     #[cfg(not(target_os = "linux"))]
                     copy_with_buf(&mut init_file, &mut out_file, &mut copy_buf)?;
                 }
-            }
-            for (i, byte_range) in seg_ranges.iter().enumerate().take(seg_count) {
-                let path = part_dir_merge.join(format!("{i:06}.part"));
-                let mut part = std::fs::File::open(&path)?;
-                if let Some(range) = byte_range {
-                    // `Transfer::attempt` with `Want::Range(range)` writes at
-                    // `range.offset` in the segment temp file.
-                    part.seek(SeekFrom::Start(range.offset))?;
-                    let mut slice = part.take(range.length);
-                    copy_with_buf(&mut slice, &mut out_file, &mut copy_buf)?;
-                } else {
+                for i in 0..seg_count {
+                    if merge_cancel.load(Ordering::Relaxed) {
+                        return Err(PdmError::Cancelled);
+                    }
+                    let path = part_dir_merge.join(format!("{i:06}.part"));
+                    let mut part = std::fs::File::open(&path)?;
                     #[cfg(target_os = "linux")]
                     std::io::copy(&mut part, &mut out_file)?;
                     #[cfg(not(target_os = "linux"))]
                     copy_with_buf(&mut part, &mut out_file, &mut copy_buf)?;
                 }
-                let _ = std::fs::remove_file(&path);
+                out_file.sync_all()?;
+                Ok(())
+            })();
+            if merge_res.is_err() {
+                // Keep downloaded `.part` segments intact so resume doesn't
+                // re-fetch them; only remove the incomplete merged temp file.
+                let _ = std::fs::remove_file(&pdm);
+                return merge_res;
             }
-            out_file.sync_all()?;
             let _ = std::fs::remove_dir_all(&part_dir_merge);
             Ok(())
         })
         .await
         .map_err(|e| PdmError::Hls(e.to_string()))??;
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PdmError::Cancelled);
+        }
 
         crate::engine::file_io::finalize_file(cfg.id, &cfg.save_path)
             .await
@@ -722,6 +821,100 @@ media.mp4
                 offset: 1500,
                 length: 2000
             })
+        );
+    }
+
+    #[test]
+    fn attr_matches_exact_key_not_average_bandwidth_or_quoted_query_and_strips_bom() {
+        let text = "\u{FEFF}#EXTM3U\n\
+#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=900000,BANDWIDTH=2500000,CODECS=\"avc1,mp4a\",RESOLUTION=1920x1080\n\
+high.m3u8\n";
+        let p = parse_playlist(text, "https://cdn.example/master.m3u8").unwrap();
+        assert!(p.is_master);
+        assert_eq!(p.variants.len(), 1);
+        assert_eq!(p.variants[0].bandwidth, 2_500_000);
+        assert_eq!(p.variants[0].codecs, "avc1,mp4a");
+        assert_eq!(p.variants[0].resolution, "1920x1080");
+
+        let key_line = "#EXT-X-KEY:URI=\"https://cdn.example/k?METHOD=NONE\",METHOD=AES-128";
+        assert_eq!(attr(key_line, "METHOD").as_deref(), Some("AES-128"));
+    }
+
+    #[test]
+    fn session_key_drm_and_first_line_extm3u_validation() {
+        let master = "#EXTM3U\n\
+#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI=\"skd://key\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=1000000\n\
+v.m3u8\n";
+        let p = parse_playlist(master, "https://cdn.example/master.m3u8").unwrap();
+        assert!(p.drm);
+        assert!(p.encrypted);
+
+        // An HTML page mentioning #EXTM3U mid-body must be rejected.
+        let html = "<html><body>Error: expected #EXTM3U header</body></html>";
+        assert!(parse_playlist(html, "https://cdn.example/bad.m3u8").is_err());
+    }
+
+    #[tokio::test]
+    async fn redirected_hls_playlist_resolves_relative_uris_against_final_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = match path {
+                        "/entry/master.m3u8" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/cdn/v2/master.m3u8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        "/cdn/v2/master.m3u8" => {
+                            let body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\n720p.m3u8\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                        "/cdn/v2/720p.m3u8" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/edge/chunks/index.m3u8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        "/edge/chunks/index.m3u8" => {
+                            let body = "#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string(),
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let pool = NetworkPool::new(false);
+        let url = format!("http://127.0.0.1:{port}/entry/master.m3u8");
+        let media = resolve_media(&url, &HashMap::new(), None, &pool, "test-ua", None)
+            .await
+            .expect("redirected HLS must resolve relative URIs against final URL");
+        assert_eq!(media.segments.len(), 1);
+        assert_eq!(
+            media.segments[0].uri,
+            format!("http://127.0.0.1:{port}/edge/chunks/seg0.ts")
         );
     }
 }

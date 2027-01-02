@@ -34,11 +34,28 @@ pub(crate) struct GithubAsset {
     pub browser_download_url: String,
 }
 
+fn split_semver(v: &str) -> (Vec<u32>, Option<&str>) {
+    let v = v.trim();
+    let v = v
+        .strip_prefix('v')
+        .or_else(|| v.strip_prefix('V'))
+        .unwrap_or(v);
+    let without_build = v.split('+').next().unwrap_or(v);
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p)),
+        Some((c, _)) => (c, None),
+        None => (without_build, None),
+    };
+    let parts = core
+        .split('.')
+        .map(|s| s.parse::<u32>().unwrap_or(0))
+        .collect();
+    (parts, pre)
+}
+
 pub fn compare_versions(a: &str, b: &str) -> i32 {
-    let a = a.strip_prefix('v').unwrap_or(a);
-    let b = b.strip_prefix('v').unwrap_or(b);
-    let a_parts: Vec<u32> = a.split('.').filter_map(|s| s.parse().ok()).collect();
-    let b_parts: Vec<u32> = b.split('.').filter_map(|s| s.parse().ok()).collect();
+    let (a_parts, a_pre) = split_semver(a);
+    let (b_parts, b_pre) = split_semver(b);
     let max_len = a_parts.len().max(b_parts.len());
     for i in 0..max_len {
         let a_val = a_parts.get(i).copied().unwrap_or(0);
@@ -50,7 +67,30 @@ pub fn compare_versions(a: &str, b: &str) -> i32 {
             return -1;
         }
     }
-    0
+    // SemVer §11: stable release has higher precedence than a prerelease of the same core version.
+    match (a_pre, b_pre) {
+        (None, None) => 0,
+        (None, Some(_)) => 1,
+        (Some(_), None) => -1,
+        (Some(ap), Some(bp)) => {
+            for (ai, bi) in ap.split('.').zip(bp.split('.')) {
+                let ord = match (ai.parse::<u32>(), bi.parse::<u32>()) {
+                    (Ok(an), Ok(bn)) => an.cmp(&bn),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => ai.cmp(bi),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return if ord.is_gt() { 1 } else { -1 };
+                }
+            }
+            match ap.split('.').count().cmp(&bp.split('.').count()) {
+                std::cmp::Ordering::Greater => 1,
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+            }
+        }
+    }
 }
 
 pub fn platform_suffix_for(os: &str, arch: &str) -> &'static str {
@@ -132,5 +172,14 @@ mod tests {
         assert_eq!(compare_versions("v0.24.0", "v0.23.0"), 1);
         assert_eq!(compare_versions("0.23.0", "v0.23.0"), 0);
         assert_eq!(compare_versions("v0.22.9", "v0.23.0"), -1);
+    }
+
+    #[test]
+    fn test_compare_versions_handles_prerelease_and_build_metadata() {
+        assert_eq!(compare_versions("v0.25.0-rc.1", "v0.25.0"), -1);
+        assert_eq!(compare_versions("v0.25.0", "v0.25.0-rc.1"), 1);
+        assert_eq!(compare_versions("v0.25.0-rc.2", "v0.25.0-rc.1"), 1);
+        assert_eq!(compare_versions("v0.25.0-beta.1", "v0.25.0-rc.1"), -1);
+        assert_eq!(compare_versions("v0.25.0+build.42", "v0.25.0"), 0);
     }
 }

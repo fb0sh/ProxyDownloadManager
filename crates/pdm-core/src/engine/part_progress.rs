@@ -68,7 +68,7 @@ impl PartProgressTracker {
                     let cap = range.len();
                     loop {
                         let cur = self.downloaded[i].load(Ordering::Relaxed);
-                        let next = (cur + add).min(cap);
+                        let next = cur.saturating_add(add).min(cap);
                         if self.downloaded[i]
                             .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
                             .is_ok()
@@ -89,7 +89,7 @@ impl PartProgressTracker {
                 let cap = range.len();
                 loop {
                     let cur = self.downloaded[i].load(Ordering::Relaxed);
-                    let next = (cur + add).min(cap);
+                    let next = cur.saturating_add(add).min(cap);
                     if self.downloaded[i]
                         .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
                         .is_ok()
@@ -125,7 +125,7 @@ pub fn apply_write_to_parts(ranges: &[PartRange], downloaded: &mut [u64], offset
         let overlap_end = write_end.min(range.end);
         if overlap_end > overlap_start {
             let add = overlap_end - overlap_start;
-            downloaded[i] = (downloaded[i] + add).min(range.len());
+            downloaded[i] = downloaded[i].saturating_add(add).min(range.len());
         }
     }
 }
@@ -176,15 +176,12 @@ pub fn parts_downloaded_from_tasks(ranges: &[PartRange], tasks: &[crate::types::
         .iter()
         .map(|range| {
             let len = range.len();
-            let remaining: u64 = tasks
-                .iter()
-                .map(|t| {
-                    let t_end = t.offset.saturating_add(t.length);
-                    let s = t.offset.max(range.start);
-                    let e = t_end.min(range.end);
-                    e.saturating_sub(s)
-                })
-                .sum();
+            let remaining: u64 = tasks.iter().fold(0u64, |acc, t| {
+                let t_end = t.offset.saturating_add(t.length);
+                let s = t.offset.max(range.start);
+                let e = t_end.min(range.end);
+                acc.saturating_add(e.saturating_sub(s))
+            });
             len.saturating_sub(remaining.min(len))
         })
         .collect()

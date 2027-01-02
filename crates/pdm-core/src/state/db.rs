@@ -64,6 +64,17 @@ const UPDATE_TOTAL_IF_UNKNOWN_SQL: &str =
 const UPDATE_STATUS_IF_LIVE_SQL: &str = "UPDATE downloads SET status=?1 \
      WHERE id=?2 AND status NOT IN ('paused','completed') AND status NOT LIKE 'failed%'";
 
+const SELECT_TOTAL_SIZE_SQL: &str = "SELECT total_size FROM downloads WHERE id=?1";
+
+const RESET_PARTS_SINGLE_SQL: &str = "UPDATE downloads SET parts=?1, downloaded=?2, resumable=0 \
+     WHERE id=?3 AND status IN ('downloading','queued','connecting','retrying','merging')";
+
+const UPDATE_CONNECTIONS_SQL: &str = "UPDATE downloads SET connections=?1 WHERE id=?2";
+const UPDATE_RATE_LIMIT_SQL: &str = "UPDATE downloads SET rate_limit_bps=?1 WHERE id=?2";
+const UPDATE_PROXY_NAME_SQL: &str = "UPDATE downloads SET proxy_name=?1 WHERE id=?2";
+const UPDATE_SOURCE_SQL: &str = "UPDATE downloads SET url=?1, final_url=?2, headers=?3, \
+     etag=?4, last_modified=?5, content_type=?6 WHERE id=?7";
+
 const DELETE_SQL: &str = "DELETE FROM downloads WHERE id=?1";
 
 const MAX_ID_SQL: &str = "SELECT COALESCE(MAX(id), 0) FROM downloads";
@@ -107,11 +118,42 @@ fn row_to_item(row: &rusqlite::Row) -> rusqlite::Result<DownloadItem> {
     })
 }
 
+fn build_parts_from_ranges(
+    ranges: &[(u64, u64)],
+    part_downloaded: &[u64],
+) -> Vec<crate::types::DownloadPart> {
+    ranges
+        .iter()
+        .zip(part_downloaded.iter())
+        .enumerate()
+        .map(|(i, (&(start, end), &d))| {
+            let len = end.saturating_sub(start);
+            let status = if d >= len && len > 0 {
+                crate::types::PartStatus::Completed
+            } else if d > 0 {
+                crate::types::PartStatus::Downloading
+            } else {
+                crate::types::PartStatus::Pending
+            };
+            crate::types::DownloadPart {
+                index: i as u32,
+                start,
+                end,
+                downloaded: d,
+                temp_path: String::new(),
+                status,
+                retries: 0,
+            }
+        })
+        .collect()
+}
+
 fn flush_one_progress(
     conn: &Connection,
     id: u64,
     downloaded: u64,
     part_downloaded: Option<&[u64]>,
+    cached_ranges: Option<&[(u64, u64)]>,
 ) -> PdmResult<()> {
     let Some(part_downloaded) = part_downloaded else {
         let mut stmt = conn
@@ -121,42 +163,51 @@ fn flush_one_progress(
             .map_err(PdmError::from)?;
         return Ok(());
     };
-    let row: Option<(String, u64)> = {
-        let mut stmt = conn
-            .prepare_cached(SELECT_PARTS_SQL)
-            .map_err(PdmError::from)?;
-        stmt.query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()
-            .map_err(PdmError::from)?
-    };
-    let Some((parts_str, total_size)) = row else {
-        return Ok(());
-    };
-    let mut parts: Vec<crate::types::DownloadPart> =
-        serde_json::from_str(&parts_str).unwrap_or_default();
-    if parts.is_empty() && !part_downloaded.is_empty() {
-        parts = vec![crate::types::DownloadPart {
-            index: 0,
-            start: 0,
-            end: total_size,
-            downloaded: part_downloaded.first().copied().unwrap_or(0),
-            temp_path: String::new(),
-            status: crate::types::PartStatus::Downloading,
-            retries: 0,
-        }];
+    // Fast path: when runtime already cached the immutable part ranges, build
+    // the JSON directly in memory — zero SQLite SELECT and zero JSON parse.
+    let parts = if let Some(ranges) =
+        cached_ranges.filter(|r| !r.is_empty() && r.len() == part_downloaded.len())
+    {
+        build_parts_from_ranges(ranges, part_downloaded)
     } else {
-        for (i, d) in part_downloaded.iter().enumerate() {
-            if let Some(part) = parts.get_mut(i) {
-                part.downloaded = *d;
-                let len = part.end.saturating_sub(part.start);
-                if *d >= len && len > 0 {
-                    part.status = crate::types::PartStatus::Completed;
-                } else if *d > 0 {
-                    part.status = crate::types::PartStatus::Downloading;
+        let row: Option<(String, u64)> = {
+            let mut stmt = conn
+                .prepare_cached(SELECT_PARTS_SQL)
+                .map_err(PdmError::from)?;
+            stmt.query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(PdmError::from)?
+        };
+        let Some((parts_str, total_size)) = row else {
+            return Ok(());
+        };
+        let mut parts: Vec<crate::types::DownloadPart> =
+            serde_json::from_str(&parts_str).unwrap_or_default();
+        if parts.is_empty() && !part_downloaded.is_empty() {
+            parts = vec![crate::types::DownloadPart {
+                index: 0,
+                start: 0,
+                end: total_size,
+                downloaded: part_downloaded.first().copied().unwrap_or(0),
+                temp_path: String::new(),
+                status: crate::types::PartStatus::Downloading,
+                retries: 0,
+            }];
+        } else {
+            for (i, d) in part_downloaded.iter().enumerate() {
+                if let Some(part) = parts.get_mut(i) {
+                    part.downloaded = *d;
+                    let len = part.end.saturating_sub(part.start);
+                    if *d >= len && len > 0 {
+                        part.status = crate::types::PartStatus::Completed;
+                    } else if *d > 0 {
+                        part.status = crate::types::PartStatus::Downloading;
+                    }
                 }
             }
         }
-    }
+        parts
+    };
     let parts_str = serde_json::to_string(&parts).map_err(PdmError::from)?;
     let mut stmt = conn
         .prepare_cached(FLUSH_PARTS_SQL)
@@ -200,12 +251,12 @@ impl Db {
     fn init(&self) -> PdmResult<()> {
         let conn = self.conn.lock().map_err(PdmError::from)?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA busy_timeout=5000;
+             PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA temp_store=MEMORY;
              PRAGMA cache_size=-16000;
              PRAGMA mmap_size=67108864;
-             PRAGMA busy_timeout=5000;
              CREATE TABLE IF NOT EXISTS downloads (
                 id INTEGER PRIMARY KEY,
                 url TEXT NOT NULL,
@@ -352,7 +403,7 @@ impl Db {
         part_downloaded: Option<&[u64]>,
     ) -> PdmResult<()> {
         let conn = self.conn.lock().map_err(PdmError::from)?;
-        flush_one_progress(&conn, id, downloaded, part_downloaded)
+        flush_one_progress(&conn, id, downloaded, part_downloaded, None)
     }
 
     /// Flush a batch of active downloads inside a single SQLite transaction.
@@ -367,11 +418,113 @@ impl Db {
         let tx = conn.transaction().map_err(PdmError::from)?;
         let mut flushed = 0usize;
         for (id, downloaded, parts) in entries {
-            flush_one_progress(&tx, *id, *downloaded, parts.as_deref())?;
+            flush_one_progress(&tx, *id, *downloaded, parts.as_deref(), None)?;
             flushed += 1;
         }
         tx.commit().map_err(PdmError::from)?;
         Ok(flushed)
+    }
+
+    /// Flush a batch of active downloads with runtime-cached part ranges so
+    /// SQLite only executes `UPDATE` (skipping `SELECT` + JSON parse per row).
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn flush_progress_batch_with_ranges(
+        &self,
+        entries: &[(u64, u64, Option<Vec<u64>>, Option<Vec<(u64, u64)>>)],
+    ) -> PdmResult<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().map_err(PdmError::from)?;
+        let tx = conn.transaction().map_err(PdmError::from)?;
+        let mut flushed = 0usize;
+        for (id, downloaded, parts, ranges) in entries {
+            flush_one_progress(&tx, *id, *downloaded, parts.as_deref(), ranges.as_deref())?;
+            flushed += 1;
+        }
+        tx.commit().map_err(PdmError::from)?;
+        Ok(flushed)
+    }
+
+    /// Targeted single-column update (avoids full-row JSON roundtrip and never
+    /// clobbers concurrent `status`/`downloaded`/`parts` updates).
+    pub fn update_connections(&self, id: u64, connections: u32) -> PdmResult<()> {
+        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let mut stmt = conn
+            .prepare_cached(UPDATE_CONNECTIONS_SQL)
+            .map_err(PdmError::from)?;
+        let changed = stmt
+            .execute(params![connections, id])
+            .map_err(PdmError::from)?;
+        if changed == 0 {
+            return Err(PdmError::NotFound(id));
+        }
+        Ok(())
+    }
+
+    /// Targeted single-column update for per-download rate limit.
+    pub fn update_rate_limit(&self, id: u64, rate_limit_bps: u64) -> PdmResult<()> {
+        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let mut stmt = conn
+            .prepare_cached(UPDATE_RATE_LIMIT_SQL)
+            .map_err(PdmError::from)?;
+        let changed = stmt
+            .execute(params![rate_limit_bps, id])
+            .map_err(PdmError::from)?;
+        if changed == 0 {
+            return Err(PdmError::NotFound(id));
+        }
+        Ok(())
+    }
+
+    /// Targeted single-column update for proxy selection.
+    pub fn update_proxy_name(&self, id: u64, proxy_name: &str) -> PdmResult<()> {
+        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let mut stmt = conn
+            .prepare_cached(UPDATE_PROXY_NAME_SQL)
+            .map_err(PdmError::from)?;
+        let changed = stmt
+            .execute(params![proxy_name, id])
+            .map_err(PdmError::from)?;
+        if changed == 0 {
+            return Err(PdmError::NotFound(id));
+        }
+        Ok(())
+    }
+
+    /// Targeted source metadata update for `refresh_url` without touching
+    /// `status`, `downloaded`, or `parts`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_source(
+        &self,
+        id: u64,
+        url: &str,
+        final_url: &str,
+        headers: &std::collections::HashMap<String, String>,
+        etag: &str,
+        last_modified: &str,
+        content_type: &str,
+    ) -> PdmResult<()> {
+        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let headers_str = serde_json::to_string(headers).unwrap_or_else(|_| "{}".into());
+        let mut stmt = conn
+            .prepare_cached(UPDATE_SOURCE_SQL)
+            .map_err(PdmError::from)?;
+        let changed = stmt
+            .execute(params![
+                url,
+                final_url,
+                headers_str,
+                etag,
+                last_modified,
+                content_type,
+                id,
+            ])
+            .map_err(PdmError::from)?;
+        if changed == 0 {
+            return Err(PdmError::NotFound(id));
+        }
+        Ok(())
     }
 
     /// Targeted update for HLS segment count discovery without deserializing parts/headers.
@@ -400,17 +553,25 @@ impl Db {
 
     /// Replace parts with a single Progress Map cell (Single / degrade).
     pub fn reset_parts_to_single(&self, id: u64, downloaded: u64) -> PdmResult<()> {
-        let mut item = match self.get_by_id(id)? {
-            Some(i) => i,
-            None => return Ok(()),
+        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let total_size: Option<u64> = {
+            let mut stmt = conn
+                .prepare_cached(SELECT_TOTAL_SIZE_SQL)
+                .map_err(PdmError::from)?;
+            stmt.query_row(params![id], |r| r.get(0))
+                .optional()
+                .map_err(PdmError::from)?
         };
-        item.parts = vec![crate::types::DownloadPart {
+        let Some(total_size) = total_size else {
+            return Ok(());
+        };
+        let parts = vec![crate::types::DownloadPart {
             index: 0,
             start: 0,
-            end: item.total_size,
+            end: total_size,
             downloaded,
             temp_path: String::new(),
-            status: if downloaded >= item.total_size && item.total_size > 0 {
+            status: if downloaded >= total_size && total_size > 0 {
                 crate::types::PartStatus::Completed
             } else if downloaded > 0 {
                 crate::types::PartStatus::Downloading
@@ -419,19 +580,17 @@ impl Db {
             },
             retries: 0,
         }];
-        let parts_str = serde_json::to_string(&item.parts).map_err(PdmError::from)?;
-        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let parts_str = serde_json::to_string(&parts).map_err(PdmError::from)?;
         // 'queued' included: a degrade can fire before the DownloadStarted
         // event flipped the admission-queued row to downloading.
         // resumable=0: the reset means the server's Range support failed (or
         // was never there) — future resumes must go straight to Single
         // instead of degrading through another truncate.
-        conn.execute(
-            "UPDATE downloads SET parts=?1, downloaded=?2, resumable=0
-             WHERE id=?3 AND status IN ('downloading','queued','connecting','retrying','merging')",
-            params![parts_str, downloaded, id],
-        )
-        .map_err(PdmError::from)?;
+        let mut stmt = conn
+            .prepare_cached(RESET_PARTS_SINGLE_SQL)
+            .map_err(PdmError::from)?;
+        stmt.execute(params![parts_str, downloaded, id])
+            .map_err(PdmError::from)?;
         Ok(())
     }
 
@@ -737,5 +896,48 @@ mod tests {
         let got = db.get_by_id(1).unwrap().unwrap();
         assert_eq!(got.downloaded, 450);
         assert_eq!(got.parts[0].downloaded, 450);
+
+        // Cached-range batch flush writes exact parts without SELECT/parse.
+        let flushed2 = db
+            .flush_progress_batch_with_ranges(&[(1, 900, Some(vec![900]), Some(vec![(0, 1000)]))])
+            .unwrap();
+        assert_eq!(flushed2, 1);
+        let got2 = db.get_by_id(1).unwrap().unwrap();
+        assert_eq!(got2.downloaded, 900);
+        assert_eq!(got2.parts[0].downloaded, 900);
+        assert_eq!(got2.parts[0].end, 1000);
+    }
+
+    #[test]
+    fn test_targeted_column_updates_do_not_clobber_status_or_progress() {
+        let db = test_db();
+        let mut item = sample_item(10);
+        item.status = DownloadStatus::Completed;
+        item.downloaded = 1000;
+        db.insert_download(&item).unwrap();
+
+        db.update_connections(10, 16).unwrap();
+        db.update_rate_limit(10, 512_000).unwrap();
+        db.update_proxy_name(10, "clash").unwrap();
+
+        let got = db.get_by_id(10).unwrap().unwrap();
+        assert_eq!(got.connections, 16);
+        assert_eq!(got.rate_limit_bps, 512_000);
+        assert_eq!(got.proxy_name, "clash");
+        assert!(matches!(got.status, DownloadStatus::Completed));
+        assert_eq!(got.downloaded, 1000);
+
+        assert!(matches!(
+            db.update_connections(999, 4),
+            Err(PdmError::NotFound(999))
+        ));
+        assert!(matches!(
+            db.update_rate_limit(999, 1),
+            Err(PdmError::NotFound(999))
+        ));
+        assert!(matches!(
+            db.update_proxy_name(999, "p"),
+            Err(PdmError::NotFound(999))
+        ));
     }
 }

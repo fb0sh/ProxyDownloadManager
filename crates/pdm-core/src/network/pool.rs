@@ -1,7 +1,7 @@
 use crate::types::{PdmError, PdmResult};
 use reqwest::Proxy;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::RwLock;
 use std::time::Duration;
 
@@ -33,6 +33,9 @@ pub struct NetworkPool {
     clients: RwLock<HashMap<String, reqwest::Client>>,
     danger_accept_invalid_certs: AtomicBool,
     client_creations: AtomicUsize,
+    /// Bumped on every `clear()` / TLS flag change so an in-flight build that
+    /// started with an older TLS setting never populates the cache afterward.
+    generation: AtomicU64,
 }
 
 impl NetworkPool {
@@ -41,16 +44,17 @@ impl NetworkPool {
             clients: RwLock::new(HashMap::new()),
             danger_accept_invalid_certs: AtomicBool::new(danger_accept_invalid_certs),
             client_creations: AtomicUsize::new(0),
+            generation: AtomicU64::new(0),
         }
     }
 
     pub fn danger_accept_invalid_certs(&self) -> bool {
-        self.danger_accept_invalid_certs.load(Ordering::Relaxed)
+        self.danger_accept_invalid_certs.load(Ordering::Acquire)
     }
 
     pub fn set_danger_accept_invalid_certs(&self, accept: bool) {
         self.danger_accept_invalid_certs
-            .store(accept, Ordering::Relaxed);
+            .store(accept, Ordering::Release);
         self.clear();
     }
 
@@ -74,18 +78,27 @@ impl NetworkPool {
     fn get_or_build(&self, proxy_url: Option<&str>, lane: usize) -> PdmResult<reqwest::Client> {
         let proxy_url = proxy_url.filter(|s| !s.is_empty());
         let base = proxy_url.unwrap_or("direct");
-        let key = if lane == 0 {
-            base.to_string()
-        } else {
-            format!("{base}#lane{lane}")
-        };
-        // Fast path: concurrent read lock without blocking cache hits.
-        {
+        // Fast path: zero-allocation lookup for lane 0 under a shared read lock.
+        if lane == 0 {
             let map = self.clients.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(client) = map.get(&key) {
+            if let Some(client) = map.get(base) {
                 return Ok(client.clone());
             }
         }
+        let key = if lane == 0 {
+            base.to_string()
+        } else {
+            let k = format!("{base}#lane{lane}");
+            let map = self.clients.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(client) = map.get(&k) {
+                return Ok(client.clone());
+            }
+            k
+        };
+
+        // Snapshot generation + TLS setting before building outside the lock.
+        let build_gen = self.generation.load(Ordering::Acquire);
+        let accept_invalid = self.danger_accept_invalid_certs.load(Ordering::Acquire);
 
         // Build the TLS/HTTP client OUTSIDE the lock so cache hits and other
         // lookups never stall on root-cert / TLS initialization.
@@ -108,7 +121,7 @@ impl NetworkPool {
             .http2_max_frame_size(Some(H2_MAX_FRAME_SIZE))
             .connect_timeout(CONNECT_TIMEOUT)
             .https_only(false)
-            .danger_accept_invalid_certs(self.danger_accept_invalid_certs.load(Ordering::Relaxed));
+            .danger_accept_invalid_certs(accept_invalid);
 
         if let Some(proxy_str) = proxy_url {
             let proxy = Proxy::all(proxy_str)
@@ -125,6 +138,12 @@ impl NetworkPool {
             .map_err(|e| PdmError::ClientBuild(e.to_string()))?;
 
         let mut map = self.clients.write().unwrap_or_else(|e| e.into_inner());
+        if self.generation.load(Ordering::Acquire) != build_gen {
+            // `clear()` / TLS flag toggle raced with this build — return the
+            // freshly built client to the caller without poisoning the cache.
+            self.client_creations.fetch_add(1, Ordering::Relaxed);
+            return Ok(built);
+        }
         let client = map
             .entry(key)
             .or_insert_with(|| {
@@ -150,6 +169,7 @@ impl NetworkPool {
     /// (only settings that change how a Client is constructed, e.g. TLS).
     pub fn clear(&self) {
         let mut map = self.clients.write().unwrap_or_else(|e| e.into_inner());
+        self.generation.fetch_add(1, Ordering::AcqRel);
         let count = map.len();
         map.clear();
         log::info!("[ProxyDM] pool cleared {} cached client(s)", count);

@@ -570,3 +570,154 @@ async fn distinct_url_sharing_filename_with_queued_and_disk_files_skips_both() {
     assert_file(&item_a.save_path, size);
     assert_file(&item_b.save_path, size);
 }
+
+#[tokio::test]
+async fn resuming_a_truncated_temp_file_does_not_finalize_as_completed() {
+    let rig = Rig::new(0);
+    let size = 64 * 1024u64;
+    let id = rig.dm.worker_pool.next_id();
+    let save_path = rig.dir.join("trunc.bin").to_string_lossy().into_owned();
+
+    let temp = file_io::temp_path(id);
+    std::fs::create_dir_all(Path::new(&temp).parent().unwrap()).unwrap();
+    // Partial file is truncated to only 100 bytes despite DB claiming 64 KiB downloaded.
+    std::fs::write(&temp, vec![0xAA; 100]).unwrap();
+    rig.ledger
+        .insert_item(&DownloadItem {
+            id,
+            url: "http://127.0.0.1:1/trunc.bin".to_string(),
+            file_name: "trunc.bin".to_string(),
+            save_path: save_path.clone(),
+            total_size: size,
+            downloaded: size,
+            status: DownloadStatus::Paused,
+            resumable: Some(true),
+            created_at: now_str(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let err = rig.dm.resume_download(id).await.unwrap_err();
+    assert!(
+        matches!(err, PdmError::Incomplete(_)),
+        "expected Incomplete error for truncated partial file, got {err:?}"
+    );
+    assert!(matches!(rig.item(id).status, DownloadStatus::Paused));
+    assert!(!Path::new(&save_path).exists());
+    let _ = std::fs::remove_file(&temp);
+}
+
+#[tokio::test]
+async fn cross_origin_redirect_strips_cookie_and_authorization_before_download() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Origin B (CDN on a different port = different origin) rejects requests that
+    // leak Origin A's Authorization or Cookie headers (mirrors S3 presigned URLs).
+    let cdn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdn_port = cdn_listener.local_addr().unwrap().port();
+    let payload: Vec<u8> = (0..16 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let cdn_payload = payload.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = cdn_listener.accept().await else {
+                return;
+            };
+            let body = cdn_payload.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if req.contains("authorization:") || req.contains("cookie:") {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+                if let Some(line) = req.lines().find(|l| l.starts_with("range:")) {
+                    if let Some((s, e)) = line
+                        .split("bytes=")
+                        .nth(1)
+                        .and_then(|spec| spec.trim().split_once('-'))
+                    {
+                        let start: usize = s.parse().unwrap_or(0);
+                        let end: usize = e.parse().unwrap_or(body.len() - 1).min(body.len() - 1);
+                        let slice = &body[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            slice.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(slice).await;
+                        return;
+                    }
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+
+    // Origin A requires Authorization/Cookie, then 302-redirects to Origin B.
+    let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_port = origin_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = origin_listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if req.contains("authorization: bearer secret") && req.contains("cookie: sid=xyz") {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{cdn_port}/signed.bin?sig=ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let rig = Rig::new(0);
+    let mut headers = HashMap::new();
+    headers.insert("Authorization".into(), "Bearer secret".into());
+    headers.insert("Cookie".into(), "sid=xyz".into());
+    headers.insert("Referer".into(), "https://app.example/".into());
+
+    let id = rig
+        .dm
+        .start_download(
+            format!("http://127.0.0.1:{origin_port}/protected/file.bin"),
+            "signed.bin".into(),
+            String::new(),
+            String::new(),
+            2,
+            headers,
+            0,
+            false,
+        )
+        .await
+        .expect("start_download through cross-origin redirect must succeed");
+
+    let done = rig.wait_completed(id).await;
+    assert_eq!(std::fs::read(&done.save_path).unwrap(), payload);
+    assert!(
+        !done.headers.contains_key("Authorization") && !done.headers.contains_key("Cookie"),
+        "cross-origin credentials must not be stored against redirected final_url: {:?}",
+        done.headers
+    );
+    assert_eq!(
+        done.headers.get("Referer").map(String::as_str),
+        Some("https://app.example/")
+    );
+}

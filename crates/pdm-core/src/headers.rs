@@ -13,25 +13,22 @@ use std::collections::HashMap;
 
 /// Hop-by-hop, framing, pseudo and engine-owned headers.
 fn is_blocked(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    matches!(
-        n.as_str(),
-        "host"
-            | "connection"
-            | "keep-alive"
-            | "proxy-connection"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "content-length"
-            | "content-encoding"
-            | "expect"
-            | "range"
-            | "if-range"
-    ) || n.starts_with(':')
+    name.starts_with(':')
+        || name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("proxy-connection")
+        || name.eq_ignore_ascii_case("proxy-authenticate")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("trailer")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("content-encoding")
+        || name.eq_ignore_ascii_case("expect")
+        || name.eq_ignore_ascii_case("range")
+        || name.eq_ignore_ascii_case("if-range")
 }
 
 /// Keep only headers a download engine should replay.
@@ -50,24 +47,79 @@ pub fn filter_headers(input: &HashMap<String, String>) -> HashMap<String, String
 }
 
 fn canonical_name(name: &str) -> String {
-    match name.to_ascii_lowercase().as_str() {
-        "cookie" => "Cookie".into(),
-        "referer" => "Referer".into(),
-        "origin" => "Origin".into(),
-        "user-agent" => "User-Agent".into(),
-        "authorization" => "Authorization".into(),
-        "accept" => "Accept".into(),
-        "accept-language" => "Accept-Language".into(),
-        "accept-encoding" => "Accept-Encoding".into(),
+    if name.eq_ignore_ascii_case("cookie") {
+        "Cookie".into()
+    } else if name.eq_ignore_ascii_case("referer") {
+        "Referer".into()
+    } else if name.eq_ignore_ascii_case("origin") {
+        "Origin".into()
+    } else if name.eq_ignore_ascii_case("user-agent") {
+        "User-Agent".into()
+    } else if name.eq_ignore_ascii_case("authorization") {
+        "Authorization".into()
+    } else if name.eq_ignore_ascii_case("accept") {
+        "Accept".into()
+    } else if name.eq_ignore_ascii_case("accept-language") {
+        "Accept-Language".into()
+    } else if name.eq_ignore_ascii_case("accept-encoding") {
+        "Accept-Encoding".into()
+    } else {
         // Anything else keeps the caller's spelling: header names are
         // case-insensitive on the wire, and the settings UI shows them back.
-        _ => name.to_string(),
+        name.to_string()
     }
 }
 
+/// True when `to_url` may receive `Cookie` / `Authorization` headers originally
+/// captured for `from_url`. Mirrors reqwest's redirect policy: host and
+/// effective port must match, and scheme may only stay identical or upgrade
+/// `http -> https` (never downgrade `https -> http`).
+pub fn is_same_credential_origin(from_url: &str, to_url: &str) -> bool {
+    if from_url.is_empty() || to_url.is_empty() || from_url == to_url {
+        return true;
+    }
+    let (Ok(from), Ok(to)) = (url::Url::parse(from_url), url::Url::parse(to_url)) else {
+        return true;
+    };
+    let same_host = from.host_str() == to.host_str();
+    let port_ok = if from.scheme() == to.scheme() {
+        from.port_or_known_default() == to.port_or_known_default()
+    } else if from.scheme() == "http" && to.scheme() == "https" {
+        from.port_or_known_default() == Some(80) && to.port_or_known_default() == Some(443)
+    } else {
+        false
+    };
+    same_host && port_ok
+}
+
+/// Strip `Authorization`, `Proxy-Authorization`, and `Cookie` when a probe or
+/// refresh redirect crossed origins (`from_url` -> `to_url`). Prevents leaking
+/// origin credentials to third-party CDNs and avoids S3/R2/OSS HTTP 400 errors
+/// caused by sending a foreign `Authorization` header to presigned URLs.
+pub fn strip_cross_origin_credentials(
+    headers: &HashMap<String, String>,
+    from_url: &str,
+    to_url: &str,
+) -> HashMap<String, String> {
+    if is_same_credential_origin(from_url, to_url) {
+        return headers.clone();
+    }
+    headers
+        .iter()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("proxy-authorization")
+                && !k.eq_ignore_ascii_case("cookie")
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 /// Merge structured request fields into a single header map.
+/// Filters and canonicalizes `req.headers` first so lowercase keys (e.g.
+/// `"cookie"`) cannot collide nondeterministically with `"Cookie"`.
 pub fn merge_request_headers(req: &PendingDownloadRequest) -> HashMap<String, String> {
-    let mut headers = req.headers.clone();
+    let mut headers = filter_headers(&req.headers);
     if !req.cookies.is_empty() {
         headers
             .entry("Cookie".into())
@@ -83,7 +135,7 @@ pub fn merge_request_headers(req: &PendingDownloadRequest) -> HashMap<String, St
             .entry("User-Agent".into())
             .or_insert_with(|| req.user_agent.clone());
     }
-    filter_headers(&headers)
+    headers
 }
 
 /// Apply filtered headers onto a reqwest builder. `user_agent` is used only
@@ -97,10 +149,7 @@ pub fn apply_headers(
     for (k, v) in headers {
         // Old rows may still store these. reqwest appends headers, so they
         // have to be dropped here — setting Range afterwards would not replace them.
-        if k.eq_ignore_ascii_case("range")
-            || k.eq_ignore_ascii_case("if-range")
-            || k.eq_ignore_ascii_case("accept-encoding")
-        {
+        if is_blocked(k) || k.eq_ignore_ascii_case("accept-encoding") {
             continue;
         }
         if k.eq_ignore_ascii_case("user-agent") {
@@ -176,12 +225,48 @@ fn find_ascii_ci_from(hay: &[u8], needle_lower: &[u8], from: usize) -> Option<us
     None
 }
 
+/// Single-pass fast-path scan: detects whether `line` contains any sensitive
+/// header keyword (`cookie` / `authorization`) or URL credentials (`://` + `@`)
+/// in one byte walk so clean log lines never scan the string three times.
+fn scan_sensitive_markers(bytes: &[u8]) -> (bool, bool) {
+    let mut has_header = false;
+    let mut has_at = false;
+    let mut has_scheme = false;
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        match bytes[i] {
+            b'@' => has_at = true,
+            b':' if !has_scheme && i + 2 < len && bytes[i + 1] == b'/' && bytes[i + 2] == b'/' => {
+                has_scheme = true;
+            }
+            b'c' | b'C'
+                if !has_header
+                    && i + 6 <= len
+                    && bytes[i..i + 6].eq_ignore_ascii_case(b"cookie") =>
+            {
+                has_header = true;
+            }
+            b'a' | b'A'
+                if !has_header
+                    && i + 13 <= len
+                    && bytes[i..i + 13].eq_ignore_ascii_case(b"authorization") =>
+            {
+                has_header = true;
+            }
+            _ => {}
+        }
+        if has_header && has_at && has_scheme {
+            break;
+        }
+        i += 1;
+    }
+    (has_header, has_at && has_scheme)
+}
+
 /// Zero-allocation fast path when no sensitive headers or URL credentials appear.
 pub fn redact_log_cow(line: &str) -> Cow<'_, str> {
-    let bytes = line.as_bytes();
-    let has_header = find_ascii_ci_from(bytes, b"cookie", 0).is_some()
-        || find_ascii_ci_from(bytes, b"authorization", 0).is_some();
-    let has_url_creds = bytes.contains(&b'@') && line.contains("://");
+    let (has_header, has_url_creds) = scan_sensitive_markers(line.as_bytes());
     if !has_header && !has_url_creds {
         return Cow::Borrowed(line);
     }
@@ -266,13 +351,29 @@ fn redact_url_userinfo(mut s: String) -> String {
     s
 }
 
+fn find_unescaped_quote(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn redact_from(s: &str, start: usize) -> (String, usize) {
     let rest = &s[start..];
     let trimmed = rest.trim_start();
     let pad = rest.len() - trimmed.len();
     let at = start + pad;
     if trimmed.starts_with('"') {
-        if let Some(end) = trimmed[1..].find('"') {
+        if let Some(end) = find_unescaped_quote(&trimmed[1..]) {
             let mut out = String::with_capacity(s.len());
             out.push_str(&s[..at]);
             out.push_str("\"<redacted>\"");
@@ -522,5 +623,109 @@ curl 'https://example.com/file.bin' \
         assert!(!parsed.contains_key("curl 'https"));
         assert!(!parsed.contains_key("not a valid header"));
         assert_eq!(parsed.len(), 3);
+    }
+
+    #[test]
+    fn merge_request_headers_handles_lowercase_keys_deterministically() {
+        let mut raw = HashMap::new();
+        raw.insert("cookie".into(), "from_headers=1".into());
+        raw.insert("referer".into(), "https://hdr.example/".into());
+        let req = PendingDownloadRequest {
+            headers: raw,
+            cookies: "from_field=2".into(),
+            referrer: "https://field.example/".into(),
+            user_agent: "UA/2".into(),
+            url: "https://x".into(),
+            ..Default::default()
+        };
+        for _ in 0..16 {
+            let merged = merge_request_headers(&req);
+            assert_eq!(
+                merged.get("Cookie").map(String::as_str),
+                Some("from_headers=1")
+            );
+            assert_eq!(
+                merged.get("Referer").map(String::as_str),
+                Some("https://hdr.example/")
+            );
+            assert_eq!(merged.get("User-Agent").map(String::as_str), Some("UA/2"));
+        }
+    }
+
+    #[test]
+    fn redact_log_handles_escaped_quotes_inside_json_secrets() {
+        let line = r#"{"Cookie":"a=\"b\"; secret_tok=xyz","url":"https://ok"}"#;
+        let out = redact_log(line);
+        assert!(!out.contains("secret_tok"), "{out}");
+        assert!(!out.contains("xyz"), "{out}");
+        assert!(out.contains(r#""Cookie":"<redacted>""#), "{out}");
+        assert!(out.contains("https://ok"), "{out}");
+    }
+
+    #[test]
+    fn strip_cross_origin_credentials_protects_cdns_and_preserves_same_origin() {
+        let mut h = HashMap::new();
+        h.insert("Cookie".into(), "sid=secret".into());
+        h.insert("Authorization".into(), "Bearer tok".into());
+        h.insert("Proxy-Authorization".into(), "Basic abc".into());
+        h.insert("Referer".into(), "https://app.example.com/".into());
+        h.insert("User-Agent".into(), "Mozilla/5.0".into());
+
+        // Cross-host redirect (e.g. app -> S3 presigned URL): strip credentials, keep Referer/UA.
+        let s3 = strip_cross_origin_credentials(
+            &h,
+            "https://app.example.com/dl/1",
+            "https://bucket.s3.amazonaws.com/file.zip?X-Amz-Signature=abc",
+        );
+        assert!(!s3.contains_key("Cookie"));
+        assert!(!s3.contains_key("Authorization"));
+        assert!(!s3.contains_key("Proxy-Authorization"));
+        assert_eq!(
+            s3.get("Referer").map(String::as_str),
+            Some("https://app.example.com/")
+        );
+        assert_eq!(
+            s3.get("User-Agent").map(String::as_str),
+            Some("Mozilla/5.0")
+        );
+
+        // Scheme downgrade https -> http on same host must strip credentials.
+        let downgraded = strip_cross_origin_credentials(
+            &h,
+            "https://app.example.com/a",
+            "http://app.example.com/b",
+        );
+        assert!(!downgraded.contains_key("Cookie"));
+        assert!(!downgraded.contains_key("Authorization"));
+
+        // Different port on same host must strip credentials.
+        let diff_port = strip_cross_origin_credentials(
+            &h,
+            "https://app.example.com:8443/a",
+            "https://app.example.com/b",
+        );
+        assert!(!diff_port.contains_key("Authorization"));
+
+        // Same origin (case-insensitive host) and http -> https upgrade keep credentials.
+        let same = strip_cross_origin_credentials(
+            &h,
+            "https://App.Example.com/a",
+            "https://app.example.com:443/b",
+        );
+        assert_eq!(same.get("Cookie").map(String::as_str), Some("sid=secret"));
+        assert_eq!(
+            same.get("Authorization").map(String::as_str),
+            Some("Bearer tok")
+        );
+
+        let upgraded = strip_cross_origin_credentials(
+            &h,
+            "http://app.example.com/a",
+            "https://app.example.com/b",
+        );
+        assert_eq!(
+            upgraded.get("Authorization").map(String::as_str),
+            Some("Bearer tok")
+        );
     }
 }

@@ -33,45 +33,59 @@ impl SettingsService {
     }
 
     pub fn get(&self) -> Settings {
-        self.settings.lock().map(|s| s.clone()).unwrap_or_default()
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn reload(&self) {
-        if let Ok(mut s) = self.settings.lock() {
-            *s = config::load();
-        }
+        let loaded = config::load();
+        let mut s = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        *s = loaded;
     }
 
-    /// Save settings to disk and reload the cache.
+    /// Save settings to disk and update the in-memory cache directly without
+    /// re-reading and re-parsing the TOML file from disk.
     /// Returns change flags so the caller can handle Tauri-specific side effects (autostart, shortcuts).
     pub fn save(&self, new_settings: &Settings) -> PdmResult<SettingsSaveResult> {
-        let old = self.get();
-        let tls_changed =
-            old.danger_accept_invalid_certs != new_settings.danger_accept_invalid_certs;
-        let shortcut_changed = old.global_shortcut != new_settings.global_shortcut;
+        let (tls_changed, shortcut_changed, old_shortcut) = {
+            let old = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                old.danger_accept_invalid_certs != new_settings.danger_accept_invalid_certs,
+                old.global_shortcut != new_settings.global_shortcut,
+                old.global_shortcut.clone(),
+            )
+        };
 
         config::save(new_settings)?;
-        self.reload();
+        {
+            let mut cached = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            *cached = new_settings.clone();
+        }
 
         Ok(SettingsSaveResult {
             tls_changed,
             shortcut_changed,
-            old_shortcut: old.global_shortcut,
+            old_shortcut,
             new_shortcut: new_settings.global_shortcut.clone(),
             launch_at_startup: new_settings.launch_at_startup,
             silent_startup: new_settings.silent_startup,
         })
     }
 
-    /// Resolve a proxy name to a URL using cached settings.
+    /// Resolve a proxy name to a URL using cached settings (without cloning `Settings`).
     pub fn resolve_proxy_url(&self, proxy_name: &str) -> Option<String> {
-        let settings = self.get();
+        if proxy_name.is_empty() {
+            return None;
+        }
+        let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
         resolve_proxy_url_from(proxy_name, &settings)
     }
 
     /// Build the user-agent fallback list: configured UA + browser defaults.
     pub fn build_user_agents(&self) -> Vec<String> {
-        let settings = self.get();
+        let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
         build_user_agents_list(&settings.user_agent)
     }
 }
@@ -101,15 +115,19 @@ pub fn proxy_url(proxy: &ProxyConfig) -> String {
         ProxyProtocol::Https => "https",
         ProxyProtocol::Socks5 => "socks5",
     };
+    let raw_host = proxy.host.trim();
+    let host = if raw_host.contains(':') && !(raw_host.starts_with('[') && raw_host.ends_with(']'))
+    {
+        std::borrow::Cow::Owned(format!("[{raw_host}]"))
+    } else {
+        std::borrow::Cow::Borrowed(raw_host)
+    };
     if proxy.username.is_empty() {
-        format!("{}://{}:{}", protocol, proxy.host, proxy.port)
+        format!("{}://{}:{}", protocol, host, proxy.port)
     } else {
         let user = urlencoding_minimal(&proxy.username);
         let pass = urlencoding_minimal(&proxy.password);
-        format!(
-            "{}://{}:{}@{}:{}",
-            protocol, user, pass, proxy.host, proxy.port
-        )
+        format!("{}://{}:{}@{}:{}", protocol, user, pass, host, proxy.port)
     }
 }
 
@@ -163,5 +181,26 @@ mod tests {
         assert!(url.contains("127.0.0.1:8080"));
         assert!(!url.contains("p@ss"));
         assert!(url.contains("%40"));
+    }
+
+    #[test]
+    fn proxy_url_brackets_bare_ipv6_and_trims_host() {
+        let bare = ProxyConfig {
+            protocol: ProxyProtocol::Socks5,
+            host: " ::1 ".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+        };
+        assert_eq!(proxy_url(&bare), "socks5://[::1]:1080");
+
+        let bracketed = ProxyConfig {
+            protocol: ProxyProtocol::Http,
+            host: "[2001:db8::1]".into(),
+            port: 8080,
+            username: "u".into(),
+            password: "p".into(),
+        };
+        assert_eq!(proxy_url(&bracketed), "http://u:p@[2001:db8::1]:8080");
     }
 }

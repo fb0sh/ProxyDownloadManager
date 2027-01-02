@@ -18,7 +18,7 @@ pub const STEAL_GRACE_WINDOW: Duration = Duration::from_millis(250);
 const MIN_CHUNK: u64 = 2 * 1024 * 1024;
 
 pub fn align_up(v: u64) -> u64 {
-    (v + ALIGN - 1) & !(ALIGN - 1)
+    v.saturating_add(ALIGN - 1) & !(ALIGN - 1)
 }
 
 /// Compute chunk size so each worker handles ~20 chunks.
@@ -43,13 +43,9 @@ pub fn compute_chunks(file_size: u64, num_chunks: u32, _min_chunk_size: u64) -> 
     let mut tasks = Vec::new();
     let mut offset = 0u64;
     while offset < file_size {
-        let length = if offset + chunk_size > file_size {
-            file_size - offset
-        } else {
-            chunk_size
-        };
+        let length = (file_size - offset).min(chunk_size);
         tasks.push(Task { offset, length });
-        offset += chunk_size;
+        offset = offset.saturating_add(length);
     }
     tasks
 }
@@ -165,7 +161,7 @@ pub fn check_disk_space(path: &str, file_size: u64) -> PdmResult<()> {
         let save = std::path::Path::new(path);
         if let Some(parent) = save.parent() {
             if let Ok(available) = fs2::available_space(parent) {
-                let needed = file_size + (2u64 * 1024 * 1024);
+                let needed = file_size.saturating_add(2u64 * 1024 * 1024);
                 if available < needed {
                     return Err(PdmError::Other(format!(
                         "Insufficient disk space: need {}, available {}",
@@ -362,6 +358,26 @@ impl SpanLease {
         }
     }
 
+    fn stealable_status(&self, min_split: u64, grace: Duration) -> (u64, Option<Duration>) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.active {
+            return (0, None);
+        }
+        let rem = g.limit_end.saturating_sub(g.inflight_end);
+        if rem < min_split * 2 {
+            return (0, None);
+        }
+        if !grace.is_zero() {
+            if let Some(at) = g.activated_at {
+                let elapsed = at.elapsed();
+                if elapsed < grace {
+                    return (0, Some(grace - elapsed));
+                }
+            }
+        }
+        (rem, None)
+    }
+
     fn stealable_with_grace(&self, grace: Duration) -> u64 {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.active {
@@ -385,9 +401,11 @@ impl SpanLease {
         if stealable < min_split * 2 {
             return None;
         }
-        let keep = align_up(stealable / 2);
-        let split_at = g.inflight_end.saturating_add(keep);
-        if split_at >= g.limit_end || g.limit_end - split_at < min_split {
+        let split_at = align_up(g.inflight_end.saturating_add(stealable / 2));
+        if split_at <= g.inflight_end
+            || split_at >= g.limit_end
+            || g.limit_end - split_at < min_split
+        {
             return None;
         }
         let stolen = Task {
@@ -398,6 +416,18 @@ impl SpanLease {
         self.limit_end_atomic.store(split_at, Ordering::Release);
         Some(stolen)
     }
+}
+
+/// Outcome of attempting to steal an active worker's tail range.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StealOutcome {
+    /// Successfully stole a disjoint upper-half tail.
+    Stolen(Task),
+    /// At least one active lease has enough uncommitted tail bytes to steal,
+    /// but is still inside `STEAL_GRACE_WINDOW`; wait this long and retry.
+    WaitGrace(Duration),
+    /// No active lease has enough uncommitted bytes to split.
+    None,
 }
 
 /// Registry of active worker leases for in-flight tail work stealing.
@@ -424,6 +454,49 @@ impl LeasePool {
     /// help finish a slow tail chunk on a fresh connection.
     pub fn steal_largest(&self, min_split: u64) -> Option<Task> {
         self.steal_largest_with_grace(min_split, STEAL_GRACE_WINDOW)
+    }
+
+    /// Like `steal_largest`, but distinguishes between "nothing large enough to
+    /// steal" and "large lease is still inside its initial grace window" so an
+    /// idle worker can wait out the remaining grace time instead of exiting and
+    /// getting respawned by the scale watcher.
+    pub fn steal_or_grace(&self, min_split: u64) -> StealOutcome {
+        self.steal_or_grace_with_grace(min_split, STEAL_GRACE_WINDOW)
+    }
+
+    pub(crate) fn steal_or_grace_with_grace(
+        &self,
+        min_split: u64,
+        grace: Duration,
+    ) -> StealOutcome {
+        let snapshot: Vec<Arc<SpanLease>> = {
+            let mut list = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+            list.retain(|l| Arc::strong_count(l) > 1);
+            list.clone()
+        };
+        let mut candidates: Vec<(u64, Arc<SpanLease>)> = Vec::new();
+        let mut shortest_grace: Option<Duration> = None;
+        for lease in snapshot {
+            let (rem, wait) = lease.stealable_status(min_split, grace);
+            if rem >= min_split * 2 {
+                candidates.push((rem, lease));
+            } else if let Some(w) = wait {
+                shortest_grace = Some(match shortest_grace {
+                    Some(prev) => prev.min(w),
+                    None => w,
+                });
+            }
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, lease) in candidates {
+            if let Some(task) = lease.try_steal_half_with_grace(min_split, grace) {
+                return StealOutcome::Stolen(task);
+            }
+        }
+        match shortest_grace {
+            Some(w) => StealOutcome::WaitGrace(w),
+            None => StealOutcome::None,
+        }
     }
 
     pub(crate) fn steal_largest_with_grace(&self, min_split: u64, grace: Duration) -> Option<Task> {
@@ -686,5 +759,44 @@ mod tests {
         assert_eq!(rem_a.offset, committed);
         assert_eq!(rem_a.offset + rem_a.length, stolen.offset);
         assert_eq!(committed + rem_a.length + stolen.length, total);
+    }
+
+    #[test]
+    fn span_lease_steal_keeps_page_alignment_from_unaligned_inflight_end() {
+        let pool = LeasePool::new();
+        let lease = pool.register();
+        let total = 8 * 1024 * 1024u64;
+        lease.activate(0, total);
+        // Reserve an unaligned chunk size (13_500 bytes).
+        let (off, allow) = lease.begin_write(13_500);
+        assert_eq!((off, allow), (0, 13_500));
+
+        let stolen = pool
+            .steal_largest_with_grace(MIN_INFLIGHT_SPLIT, Duration::ZERO)
+            .expect("should steal");
+        assert!(stolen.offset > 13_500);
+        assert_eq!(
+            stolen.offset % ALIGN,
+            0,
+            "stolen offset {} must stay 4 KiB aligned even after unaligned writes",
+            stolen.offset
+        );
+        assert_eq!(stolen.offset + stolen.length, total);
+    }
+
+    #[test]
+    fn steal_or_grace_reports_wait_during_grace_window_and_steals_after() {
+        let pool = LeasePool::new();
+        let lease = pool.register();
+        lease.activate(0, 8 * 1024 * 1024);
+
+        match pool.steal_or_grace(MIN_INFLIGHT_SPLIT) {
+            StealOutcome::WaitGrace(d) => assert!(d <= STEAL_GRACE_WINDOW),
+            other => panic!("expected WaitGrace, got {other:?}"),
+        }
+        match pool.steal_or_grace_with_grace(MIN_INFLIGHT_SPLIT, Duration::ZERO) {
+            StealOutcome::Stolen(t) => assert_eq!(t.offset + t.length, 8 * 1024 * 1024),
+            other => panic!("expected Stolen, got {other:?}"),
+        }
     }
 }

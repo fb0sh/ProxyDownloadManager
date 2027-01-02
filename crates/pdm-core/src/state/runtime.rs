@@ -29,6 +29,8 @@ pub struct DownloadRuntime {
     restart_pending: bool,
     /// Cached known total size (0 = unknown), avoiding SQLite SELECT on every HLS segment.
     total_size: u64,
+    /// Cached immutable part `(start, end)` ranges so 1s flushes avoid SQLite SELECT + JSON parse.
+    part_ranges: Vec<(u64, u64)>,
     /// Cached last phase, avoiding SQLite SELECT/UPDATE on unchanged phases.
     last_phase: Option<Phase>,
     /// Generation bumped on `register` / `arm_restart` to guard async batch flushes.
@@ -74,6 +76,17 @@ impl DownloadManagerState {
 
     /// Register a new active download with cached metadata (`total_size` and initial phase).
     pub fn register_with_meta(&self, id: u64, total_size: u64, phase: Option<Phase>) {
+        self.register_with_parts(id, total_size, phase, Vec::new());
+    }
+
+    /// Register a new active download with cached metadata and part ranges.
+    pub fn register_with_parts(
+        &self,
+        id: u64,
+        total_size: u64,
+        phase: Option<Phase>,
+        part_ranges: Vec<(u64, u64)>,
+    ) {
         let mut map = recover_lock(self.inner.lock());
         let next_gen = map.get(&id).map(|rt| rt.generation + 1).unwrap_or(1);
         map.insert(
@@ -86,6 +99,7 @@ impl DownloadManagerState {
                 single_reset: false,
                 restart_pending: false,
                 total_size,
+                part_ranges,
                 last_phase: phase,
                 generation: next_gen,
             },
@@ -142,6 +156,7 @@ impl DownloadManagerState {
         if let Some(rt) = map.get_mut(&id) {
             rt.downloaded = 0;
             rt.part_downloaded = vec![0];
+            rt.part_ranges = vec![(0, rt.total_size)];
             rt.parts_dirty = true;
             rt.single_reset = true;
             rt.restart_pending = true;
@@ -180,6 +195,9 @@ impl DownloadManagerState {
         let first_single_reset = is_reset_event && !rt.single_reset;
         if is_reset_event {
             rt.single_reset = true;
+            if first_single_reset {
+                rt.part_ranges = vec![(0, rt.total_size)];
+            }
         }
         rt.downloaded = downloaded;
         if let Some(parts) = part_downloaded {
@@ -249,42 +267,47 @@ impl DownloadManagerState {
     pub fn flush_to_db(&self, db: &crate::state::db::Db) -> usize {
         let _gate = recover_lock(self.flush_gate.lock());
 
-        let snapshot: Vec<(u64, u64, u64, Option<Vec<u64>>)> = {
+        #[allow(clippy::type_complexity)]
+        let mut batch: Vec<(u64, u64, Option<Vec<u64>>, Option<Vec<(u64, u64)>>)> = Vec::new();
+        let mut meta: Vec<(u64, u64, u64, bool)> = Vec::new();
+        {
             let map = recover_lock(self.inner.lock());
-            map.iter()
-                .filter_map(|(&id, rt)| {
-                    if rt.restart_pending || (rt.downloaded == rt.last_flushed && !rt.parts_dirty) {
-                        return None;
-                    }
-                    let parts = if rt.parts_dirty && !rt.part_downloaded.is_empty() {
-                        Some(rt.part_downloaded.clone())
-                    } else {
-                        None
-                    };
-                    Some((id, rt.generation, rt.downloaded, parts))
-                })
-                .collect()
-        };
+            for (&id, rt) in map.iter() {
+                if rt.restart_pending || (rt.downloaded == rt.last_flushed && !rt.parts_dirty) {
+                    continue;
+                }
+                let parts = if rt.parts_dirty && !rt.part_downloaded.is_empty() {
+                    Some(rt.part_downloaded.clone())
+                } else {
+                    None
+                };
+                let ranges = if parts
+                    .as_ref()
+                    .is_some_and(|p| !rt.part_ranges.is_empty() && rt.part_ranges.len() == p.len())
+                {
+                    Some(rt.part_ranges.clone())
+                } else {
+                    None
+                };
+                meta.push((id, rt.generation, rt.downloaded, parts.is_some()));
+                batch.push((id, rt.downloaded, parts, ranges));
+            }
+        }
 
-        if snapshot.is_empty() {
+        if batch.is_empty() {
             return 0;
         }
 
-        let batch: Vec<(u64, u64, Option<Vec<u64>>)> = snapshot
-            .iter()
-            .map(|(id, _, dl, parts)| (*id, *dl, parts.clone()))
-            .collect();
-
-        let Ok(flushed) = db.flush_progress_batch(&batch) else {
+        let Ok(flushed) = db.flush_progress_batch_with_ranges(&batch) else {
             return 0;
         };
 
         let mut map = recover_lock(self.inner.lock());
-        for (id, generation, downloaded, had_parts) in snapshot {
+        for (id, generation, downloaded, had_parts) in meta {
             if let Some(rt) = map.get_mut(&id) {
                 if rt.generation == generation && !rt.restart_pending {
                     rt.last_flushed = downloaded;
-                    if had_parts.is_some() && rt.downloaded == downloaded {
+                    if had_parts && rt.downloaded == downloaded {
                         rt.parts_dirty = false;
                     }
                 }

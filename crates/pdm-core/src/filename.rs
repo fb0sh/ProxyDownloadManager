@@ -30,6 +30,9 @@ pub fn sanitize(name: &str) -> String {
             | "PRN"
             | "AUX"
             | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM0"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -39,6 +42,7 @@ pub fn sanitize(name: &str) -> String {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "LPT0"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -56,14 +60,34 @@ pub fn sanitize(name: &str) -> String {
         return "download".to_string();
     }
 
-    const MAX_LEN: usize = 150;
-    if s.chars().count() > MAX_LEN {
+    const MAX_CHARS: usize = 150;
+    // Leave headroom under POSIX NAME_MAX (255 bytes) for conflict suffixes
+    // (`.1`) and staging filenames (`.<name>.pdm-part`), especially for CJK.
+    const MAX_BYTES: usize = 200;
+    if s.chars().count() > MAX_CHARS || s.len() > MAX_BYTES {
         let (stem, ext) = match s.rfind('.') {
-            Some(dot) if s.len() - dot <= 10 => (s[..dot].to_string(), s[dot..].to_string()),
+            Some(dot) if dot > 0 && s.len() - dot <= 16 => {
+                (s[..dot].to_string(), s[dot..].to_string())
+            }
             _ => (s.clone(), String::new()),
         };
-        let keep = MAX_LEN.saturating_sub(ext.chars().count());
-        s = format!("{}{}", stem.chars().take(keep).collect::<String>(), ext);
+        let keep_chars = MAX_CHARS.saturating_sub(ext.chars().count());
+        let keep_bytes = MAX_BYTES.saturating_sub(ext.len());
+        let mut truncated = String::new();
+        for (count, ch) in stem.chars().enumerate() {
+            if count >= keep_chars || truncated.len() + ch.len_utf8() > keep_bytes {
+                break;
+            }
+            truncated.push(ch);
+        }
+        let truncated = truncated.trim_end_matches(['.', ' ']);
+        s = if truncated.is_empty() && ext.is_empty() {
+            "download".to_string()
+        } else if truncated.is_empty() {
+            format!("download{ext}")
+        } else {
+            format!("{truncated}{ext}")
+        };
     }
     s
 }
@@ -113,13 +137,39 @@ fn strip_rfc5987_prefix(raw: &str) -> &str {
     raw
 }
 
+/// Split a Content-Disposition header on `;` while ignoring semicolons inside
+/// double-quoted parameter values (e.g. `filename="a;b.pdf"`).
+fn split_cd_params(header: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in header.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                parts.push(&header[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&header[start..]);
+    parts
+}
+
 /// Extract filename from a Content-Disposition header value.
 /// Follows RFC 6266 §4.3: `filename*` takes precedence over `filename`.
 pub fn from_content_disposition(header: &str) -> Option<String> {
     let mut ext_name: Option<String> = None;
     let mut plain_name: Option<String> = None;
 
-    for part in header.split(';') {
+    for part in split_cd_params(header) {
         let p = part.trim();
         let Some((raw_key, raw_val)) = p.split_once('=') else {
             continue;
@@ -391,5 +441,39 @@ mod tests {
         // Using to_ascii_lowercase() preserves byte offsets so slicing val never panics.
         let url = "https://example.com/dl?meta=%C4%B0prefix;filename=safe.zip";
         assert_eq!(from_url(url).as_deref(), Some("safe.zip"));
+    }
+
+    #[test]
+    fn sanitize_caps_cjk_utf8_byte_length_under_posix_limit() {
+        // 100 CJK chars = 300 UTF-8 bytes (> 255 NAME_MAX on Linux/macOS).
+        let long_cjk = format!("{}.mp4", "测".repeat(100));
+        let out = sanitize(&long_cjk);
+        assert!(
+            out.len() <= 200,
+            "byte len {} exceeds safe NAME_MAX cap",
+            out.len()
+        );
+        assert!(out.ends_with(".mp4"), "{out}");
+    }
+
+    #[test]
+    fn content_disposition_preserves_semicolon_inside_quotes() {
+        let header = r#"attachment; filename="part1;part2.pdf""#;
+        assert_eq!(
+            from_content_disposition(header).as_deref(),
+            Some("part1;part2.pdf")
+        );
+    }
+
+    #[test]
+    fn sanitize_handles_extended_windows_reserved_and_all_dots_truncation() {
+        assert_eq!(sanitize("COM0.log"), "_COM0.log");
+        assert_eq!(sanitize("LPT0"), "_LPT0");
+        assert_eq!(sanitize("CONIN$.txt"), "_CONIN$.txt");
+        assert_eq!(sanitize("CONOUT$"), "_CONOUT$");
+        assert_eq!(sanitize("CON .txt"), "_CON .txt");
+        assert_eq!(sanitize("..."), "download");
+        let dots_long = format!("{}.zip", ".".repeat(200));
+        assert_eq!(sanitize(&dots_long), "download.zip");
     }
 }

@@ -214,27 +214,38 @@ impl DownloadManager {
         {
             let save_path = plan.item.save_path.clone();
             let file_name = plan.item.file_name.clone();
+            let expected_size = plan.item.total_size;
             crate::engine::file_io::migrate_legacy_temp(id, &save_path);
             let temp = crate::engine::file_io::temp_path(id);
-            if std::path::Path::new(&temp).exists() {
-                match crate::engine::file_io::finalize_file(id, &save_path).await {
-                    Ok(()) => {
-                        self.ledger.on_completed(id);
-                        self.bus
-                            .emit(CoreEvent::DownloadCompleted { id, file_name });
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        let _ = self.ledger.on_paused(id);
-                        return Err(PdmError::Io(e));
+            if let Ok(meta) = std::fs::metadata(&temp) {
+                if meta.len() >= expected_size {
+                    match crate::engine::file_io::finalize_file(id, &save_path).await {
+                        Ok(()) => {
+                            self.ledger.on_completed(id);
+                            self.bus
+                                .emit(CoreEvent::DownloadCompleted { id, file_name });
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            let _ = self.ledger.on_paused(id);
+                            return Err(PdmError::Io(e));
+                        }
                     }
                 }
+                let _ = self.ledger.on_paused(id);
+                return Err(PdmError::Incomplete(format!(
+                    "partial file truncated on disk: {}/{} bytes",
+                    meta.len(),
+                    expected_size
+                )));
             }
-            if std::path::Path::new(&save_path).exists() {
-                self.ledger.on_completed(id);
-                self.bus
-                    .emit(CoreEvent::DownloadCompleted { id, file_name });
-                return Ok(());
+            if let Ok(meta) = std::fs::metadata(&save_path) {
+                if meta.len() == expected_size {
+                    self.ledger.on_completed(id);
+                    self.bus
+                        .emit(CoreEvent::DownloadCompleted { id, file_name });
+                    return Ok(());
+                }
             }
             let _ = self.ledger.on_paused(id);
             return Err(PdmError::Io(format!(
@@ -368,9 +379,11 @@ impl DownloadManager {
                 .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
                 .map(|(_, v)| v.as_str())
                 .unwrap_or(&settings.user_agent);
+            let playlist_headers =
+                crate::headers::strip_cross_origin_credentials(&headers, &url, &info.final_url);
             if let Ok(text) = crate::engine::hls::fetch_text(
                 info.final_url.as_str(),
-                &headers,
+                &playlist_headers,
                 proxy_url.as_deref(),
                 pool.as_ref(),
                 ua,
@@ -583,10 +596,13 @@ impl DownloadManager {
             &user_agents,
         )
         .await?;
-        self.ledger.refresh_source(
+        let effective_headers =
+            crate::headers::strip_cross_origin_credentials(&headers, &new_url, &probed.final_url);
+        self.ledger.refresh_source_with_final_url(
             id,
             new_url,
-            headers,
+            probed.final_url,
+            effective_headers,
             probed.etag,
             probed.last_modified,
             probed.content_type,
@@ -647,7 +663,7 @@ impl DownloadManager {
                 } else {
                     spec.file_name.clone()
                 };
-                let is_hls = spec.url.to_ascii_lowercase().contains(".m3u8")
+                let is_hls = crate::probe::url_path_is_hls(&spec.url)
                     || raw_name.to_ascii_lowercase().ends_with(".m3u8");
                 crate::probe::ProbeOutcome {
                     file_name: crate::filename::sanitize(&raw_name),
@@ -708,6 +724,11 @@ impl DownloadManager {
             if let Some(dup) = self.ledger.find_active_duplicate(&spec.url, "")? {
                 return Err(PdmError::DuplicateDownload(dup));
             }
+            if !outcome.final_url.is_empty() && outcome.final_url != spec.url {
+                if let Some(dup) = self.ledger.find_active_duplicate(&outcome.final_url, "")? {
+                    return Err(PdmError::DuplicateDownload(dup));
+                }
+            }
 
             let reserved = self.ledger.reserved_save_paths()?;
             let full_path = apply_conflict_policy_with_reserved(
@@ -734,9 +755,20 @@ impl DownloadManager {
             );
             log::debug!("[startup] planning={}ms", planning.elapsed().as_millis());
 
+            let effective_final_url = if outcome.final_url.is_empty() {
+                spec.url.clone()
+            } else {
+                outcome.final_url
+            };
+            let effective_headers = crate::headers::strip_cross_origin_credentials(
+                &headers,
+                &spec.url,
+                &effective_final_url,
+            );
+
             let item = DownloadItem {
                 id,
-                url: spec.url.clone(),
+                url: spec.url,
                 file_name: resolved_file_name,
                 save_path: full_path,
                 total_size: file_size,
@@ -758,12 +790,8 @@ impl DownloadManager {
                 resumable: Some(supports_range),
                 created_at: now_str(),
                 last_try: String::new(),
-                headers,
-                final_url: if outcome.final_url.is_empty() {
-                    spec.url
-                } else {
-                    outcome.final_url
-                },
+                headers: effective_headers,
+                final_url: effective_final_url,
                 content_type: if outcome.is_hls
                     && !outcome
                         .content_type
@@ -906,7 +934,7 @@ pub fn apply_conflict_policy_with_reserved(
     let dir_path = std::path::Path::new(dir);
     let candidate = dir_path.join(filename);
     let candidate_str = candidate.to_string_lossy().to_string();
-    let taken = candidate.exists() || reserved.contains(&candidate_str);
+    let taken = candidate.symlink_metadata().is_ok() || reserved.contains(&candidate_str);
     if !taken {
         return Ok(candidate_str);
     }
@@ -942,18 +970,18 @@ pub fn unique_filename_with_reserved(
     let dir = std::path::Path::new(dir);
     let candidate = dir.join(filename);
     let candidate_str = candidate.to_string_lossy().to_string();
-    if !candidate.exists() && !reserved.contains(&candidate_str) {
+    if candidate.symlink_metadata().is_err() && !reserved.contains(&candidate_str) {
         return candidate_str;
     }
     let (stem, ext) = match filename.rfind('.') {
-        Some(dot) => (&filename[..dot], &filename[dot..]),
-        None => (filename, ""),
+        Some(dot) if dot > 0 => (&filename[..dot], &filename[dot..]),
+        _ => (filename, ""),
     };
     let mut n = 1;
     loop {
         let candidate = dir.join(format!("{}.{}{}", stem, n, ext));
         let candidate_str = candidate.to_string_lossy().to_string();
-        if !candidate.exists() && !reserved.contains(&candidate_str) {
+        if candidate.symlink_metadata().is_err() && !reserved.contains(&candidate_str) {
             return candidate_str;
         }
         n += 1;
@@ -1072,6 +1100,40 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, PdmError::FileExists(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_filename_preserves_dotfile_prefix() {
+        let dir = std::env::temp_dir().join(format!("pdm_test_dotfile_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join(".env"), b"x").unwrap();
+        let result = unique_filename(dir.to_str().unwrap(), ".env");
+        assert!(
+            result.ends_with(".env.1"),
+            "dotfile rename should append suffix, got {result}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conflict_policy_detects_dangling_symlink() {
+        let dir = std::env::temp_dir().join(format!("pdm_test_symlink_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("dangling.zip");
+        std::os::unix::fs::symlink(dir.join("nonexistent_target.zip"), &link).unwrap();
+        let renamed = apply_conflict_policy(
+            dir.to_str().unwrap(),
+            "dangling.zip",
+            crate::types::FileConflictPolicy::Rename,
+        )
+        .unwrap();
+        assert!(
+            renamed.ends_with("dangling.1.zip"),
+            "dangling symlink must be treated as occupied, got {renamed}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

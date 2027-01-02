@@ -34,8 +34,8 @@ pub fn ceiling_for(file_size: u64) -> u32 {
     if file_size == 0 {
         return 8.max(initial);
     }
-    let by_size = (file_size / MIN_BYTES_PER_CONNECTION).max(1) as u32;
-    by_size.min(64).max(initial)
+    let by_size = (file_size / MIN_BYTES_PER_CONNECTION).clamp(1, 64) as u32;
+    by_size.max(initial)
 }
 
 #[derive(Clone, Debug)]
@@ -129,6 +129,9 @@ impl AdaptiveController {
     /// Feed one measurement window. Returns `Some(level)` when the target
     /// should change, `None` when the current level stands.
     pub fn observe(&mut self, now: Instant, bps: f64, errors: u64) -> Option<u32> {
+        if !bps.is_finite() || bps < 0.0 {
+            return None;
+        }
         if let Some(p) = self.pending.take() {
             let new_errors = errors.saturating_sub(p.from_errors);
             let improved = p.from_bps > 0.0 && bps >= p.from_bps * (1.0 + self.cfg.upshift_gain);
@@ -143,6 +146,7 @@ impl AdaptiveController {
                 self.level = p.target;
                 self.baseline_bps = bps;
                 self.failed_at_level = 0;
+                self.last_errors = errors;
                 // One more window is measured before the next probe.
                 self.cooldown_until = now;
                 return None;
@@ -159,6 +163,7 @@ impl AdaptiveController {
             );
             self.level = p.from;
             self.failed_at_level += 1;
+            self.last_errors = errors;
             if self.failed_at_level >= self.cfg.max_failed_upshifts {
                 log::info!(
                     "[auto] stop growing at connections={} for this download",
@@ -335,6 +340,26 @@ mod tests {
         assert_eq!(ceiling_for(16 * 1024 * 1024), 8);
         assert_eq!(ceiling_for(128 * 1024 * 1024), 64);
         assert_eq!(ceiling_for(5 * 1024 * 1024 * 1024), 64);
+        assert_eq!(ceiling_for(u64::MAX), 64);
+    }
+
+    #[test]
+    fn error_revert_updates_last_errors_so_cooldown_is_not_doubled() {
+        let mut c = ctrl(4, 64);
+        let t0 = Instant::now();
+        // Probe 4 -> 8 with 0 errors.
+        assert_eq!(c.observe(t0, 100.0 * 1_048_576.0, 0), Some(8));
+        // Revert because 1 error occurred during the probe.
+        assert_eq!(
+            c.observe(t0 + Duration::from_secs(3), 200.0 * 1_048_576.0, 1),
+            Some(4)
+        );
+        // After cooldown expires, a clean window (still errors == 1) must be
+        // allowed to probe again instead of double-counting the old error.
+        assert_eq!(
+            c.observe(t0 + Duration::from_secs(20), 100.0 * 1_048_576.0, 1),
+            Some(8)
+        );
     }
 
     #[test]
@@ -345,5 +370,27 @@ mod tests {
         assert_eq!(next_step(64), 64);
         assert_eq!(next_step(4), 8);
         assert_eq!(next_step(3), 4);
+    }
+
+    #[test]
+    fn non_finite_or_negative_speed_is_ignored_without_poisoning_state() {
+        let mut c = ctrl(4, 64);
+        let t0 = Instant::now();
+        assert_eq!(c.observe(t0, f64::NAN, 0), None);
+        assert_eq!(c.observe(t0, f64::INFINITY, 0), None);
+        assert_eq!(c.observe(t0, f64::NEG_INFINITY, 0), None);
+        assert_eq!(c.observe(t0, -500.0, 0), None);
+        assert_eq!(c.level(), 4);
+        // Valid observation afterwards still probes normally.
+        assert_eq!(c.observe(t0, 100.0 * 1_048_576.0, 0), Some(8));
+        // Non-finite observation during pending exploration does not revert or poison.
+        assert_eq!(c.observe(t0 + Duration::from_secs(2), f64::NAN, 0), None);
+        assert_eq!(c.level(), 8);
+        // Subsequent valid gain keeps the explored level.
+        assert_eq!(
+            c.observe(t0 + Duration::from_secs(3), 130.0 * 1_048_576.0, 0),
+            None
+        );
+        assert_eq!(c.level(), 8);
     }
 }

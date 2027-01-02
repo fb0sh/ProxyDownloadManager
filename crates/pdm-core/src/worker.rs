@@ -155,13 +155,16 @@ impl WorkerPool {
         id: u64,
         hooks: EngineHooks,
     ) -> PdmResult<Admission> {
-        {
-            let pending = self.pending.lock().await;
-            if pending.iter().any(|p| p.id == id) {
-                return Ok(Admission::Queued);
-            }
+        // Lock order: pending -> active -> slots (consistent with dispatch_pending).
+        // Holding `pending` across `try_acquire_slot` eliminates the lost-wakeup race
+        // with a finishing task, and holding `active` across `launch` + `insert`
+        // guarantees a fast-failing task always sees its own entry on cleanup.
+        let mut pending = self.pending.lock().await;
+        if pending.iter().any(|p| p.id == id) {
+            return Ok(Admission::Queued);
         }
-        if self.active.lock().await.contains_key(&id) {
+        let mut active_map = self.active.lock().await;
+        if active_map.contains_key(&id) {
             return Err(crate::types::PdmError::Other(format!(
                 "Download {} is already running",
                 id
@@ -169,16 +172,15 @@ impl WorkerPool {
         }
         match Self::try_acquire_slot(&self.slots) {
             Ok(permit) => {
+                drop(pending);
                 let active = Self::launch(self.ctx(), cfg, permit, id, hooks);
-                self.active.lock().await.insert(id, active);
+                active_map.insert(id, active);
                 Ok(Admission::Started)
             }
             Err(()) => {
+                drop(active_map);
                 log::info!("[ProxyDM] id={} queued (all slots busy)", id);
-                self.pending
-                    .lock()
-                    .await
-                    .push_back(PendingDownload { cfg, id, hooks });
+                pending.push_back(PendingDownload { cfg, id, hooks });
                 Ok(Admission::Queued)
             }
         }
@@ -304,19 +306,26 @@ impl WorkerPool {
     /// download finishes and when the limit changes.
     async fn dispatch_pending(ctx: &SpawnCtx) {
         loop {
+            // Lock order: pending -> active -> slots.
+            // Holding `pending` while transferring into `active` closes both the
+            // lost-wakeup race with `add_with_id` and the cancel gap between
+            // popping from `pending` and inserting into `active`.
+            let mut pending = ctx.pending.lock().await;
+            if pending.is_empty() {
+                return;
+            }
             let permit = match Self::try_acquire_slot(&ctx.slots) {
                 Ok(p) => p,
                 Err(()) => return,
             };
-            let next = ctx.pending.lock().await.pop_front();
-            let Some(p) = next else {
+            let Some(p) = pending.pop_front() else {
                 drop(permit);
                 return;
             };
+            let mut active_map = ctx.active.lock().await;
             log::info!("[ProxyDM] slot handoff → queued id={}", p.id);
-            let next_ctx = ctx.clone();
-            let active = Self::launch(next_ctx.clone(), p.cfg, permit, p.id, p.hooks);
-            next_ctx.active.lock().await.insert(p.id, active);
+            let active = Self::launch(ctx.clone(), p.cfg, permit, p.id, p.hooks);
+            active_map.insert(p.id, active);
         }
     }
 
@@ -903,5 +912,65 @@ mod tests {
 
         pool.cancel_and_wait(id1).await;
         pool.cancel_and_wait(id2).await;
+    }
+
+    #[tokio::test]
+    async fn fast_failing_download_emits_error_and_leaves_no_stale_active_entry() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let pool = WorkerPool::new(4, tx, false, 1, 0);
+
+        for _ in 0..8 {
+            let mut cfg = test_config();
+            // Invalid proxy URL fails synchronously inside engine setup before any I/O.
+            cfg.proxy_url = "://invalid-proxy".to_string();
+            let id = pool.next_id();
+            assert_eq!(
+                pool.add_with_id(cfg, id, hooks()).await.unwrap(),
+                Admission::Started
+            );
+            // Wait for the spawned task to finish cleanup.
+            for _ in 0..100 {
+                if !pool.active.lock().await.contains_key(&id) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(
+                !pool.active.lock().await.contains_key(&id),
+                "fast-failing task leaked a dead entry in active map for id={id}"
+            );
+            let mut saw_error = false;
+            while let Ok(ev) = rx.try_recv() {
+                if ev.download_id == id
+                    && matches!(ev.kind, crate::types::EventKind::DownloadErrored(_))
+                {
+                    saw_error = true;
+                }
+            }
+            assert!(saw_error, "DownloadErrored was swallowed for id={id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_add_with_same_id_never_double_launches() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let pool = Arc::new(WorkerPool::new(4, tx, false, 1, 0));
+        let slow_url = spawn_slow_server().await;
+        let id = pool.next_id();
+
+        let mut cfg1 = test_config();
+        cfg1.url = slow_url.clone();
+        let mut cfg2 = test_config();
+        cfg2.url = slow_url;
+
+        let p1 = pool.clone();
+        let p2 = pool.clone();
+        let (r1, r2) = tokio::join!(
+            p1.add_with_id(cfg1, id, hooks()),
+            p2.add_with_id(cfg2, id, hooks()),
+        );
+        let ok_count = [r1.is_ok(), r2.is_ok()].into_iter().filter(|&b| b).count();
+        assert_eq!(ok_count, 1, "exactly one concurrent add_with_id must win");
+        pool.cancel_and_wait(id).await;
     }
 }

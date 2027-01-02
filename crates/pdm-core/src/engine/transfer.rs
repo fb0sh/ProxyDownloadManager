@@ -240,6 +240,33 @@ impl Transfer {
         buffers: &mut TransferBuffers,
         on_write: &(dyn Fn(u64, u64) + Sync),
     ) -> Attempt {
+        self.attempt_leased_buffered_with_base(
+            url,
+            file,
+            want,
+            expected_total,
+            lease,
+            0,
+            None,
+            buffers,
+            on_write,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn attempt_leased_buffered_with_base(
+        &self,
+        url: &str,
+        file: &Arc<std::fs::File>,
+        want: &Want,
+        expected_total: u64,
+        lease: Option<&SpanLease>,
+        write_base: u64,
+        mut fell_back_to_whole: Option<&mut bool>,
+        buffers: &mut TransferBuffers,
+        on_write: &(dyn Fn(u64, u64) + Sync),
+    ) -> Attempt {
         let (task, range) = match want {
             Want::Whole => (
                 Task {
@@ -252,7 +279,10 @@ impl Transfer {
                 let end = if task.length == 0 {
                     String::new()
                 } else {
-                    (task.offset + task.length - 1).to_string()
+                    task.offset
+                        .saturating_add(task.length)
+                        .saturating_sub(1)
+                        .to_string()
                 };
                 (task.clone(), Some(format!("bytes={}-{}", task.offset, end)))
             }
@@ -341,13 +371,19 @@ impl Transfer {
             // anything else must not be written at this offset.
             if task.length == 0 {
                 at = 0;
+                if let Some(flag) = fell_back_to_whole.as_deref_mut() {
+                    *flag = true;
+                }
             } else {
                 let content_len = resp
                     .headers()
                     .get(reqwest::header::CONTENT_LENGTH)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.parse::<u64>().ok());
-                if task.offset > 0 || matches!(content_len, Some(n) if n > task.length) {
+                if task.offset > 0
+                    || (expected_total > 0 && task.length < expected_total)
+                    || matches!(content_len, Some(n) if n > task.length)
+                {
                     log::warn!(
                         "[ProxyDM] server ignored Range header (HTTP 200), offset={}",
                         task.offset
@@ -373,7 +409,7 @@ impl Transfer {
             let requested_end = if task.length == 0 {
                 u64::MAX
             } else {
-                task.offset + task.length - 1
+                task.offset.saturating_add(task.length).saturating_sub(1)
             };
             if !validate_content_range(
                 task.offset,
@@ -391,7 +427,9 @@ impl Transfer {
             }
             // A short Content-Range caps the body early; the unread tail of a
             // bounded request is handed back as the remainder.
-            let sent = end - start + 1;
+            let Some(sent) = (end - start).checked_add(1) else {
+                return Attempt::RangeLost;
+            };
             cap = if task.length == 0 {
                 sent
             } else {
@@ -420,7 +458,7 @@ impl Transfer {
         let mut pending_limit_bytes = 0u64;
 
         let target_cap = if cap > 0 {
-            (cap as usize).min(WRITE_BUFFER)
+            cap.min(WRITE_BUFFER as u64) as usize
         } else {
             WRITE_BUFFER
         };
@@ -428,9 +466,14 @@ impl Transfer {
         if buffers.active.capacity() < target_cap {
             buffers
                 .active
-                .reserve(target_cap - buffers.active.capacity());
+                .reserve_exact(target_cap - buffers.active.capacity());
         }
         buffers.spare.clear();
+        if (cap == 0 || cap > WRITE_BUFFER as u64) && buffers.spare.capacity() < target_cap {
+            buffers
+                .spare
+                .reserve_exact(target_cap - buffers.spare.capacity());
+        }
 
         // Single pinned timer reused for the entire body loop — zero per-chunk
         // timer allocations and zero per-chunk Instant::now() syscalls.
@@ -482,7 +525,7 @@ impl Transfer {
                 }
                 now = tokio::time::Instant::now();
                 if got_data_since_tick {
-                    idle_deadline = now + self.idle - (tick_interval / 2);
+                    idle_deadline = now + self.idle.saturating_sub(tick_interval / 2);
                     got_data_since_tick = false;
                 } else if now >= idle_deadline {
                     log::debug!(
@@ -513,6 +556,7 @@ impl Transfer {
                         &mut buffers.spare,
                         &mut pending_write,
                         at,
+                        write_base,
                         &mut committed,
                         lease,
                         on_write,
@@ -585,6 +629,32 @@ impl Transfer {
                 pending_limit_bytes = 0;
             }
 
+            // Flush before extending if this chunk would push `buffers.active`
+            // past `WRITE_BUFFER`, avoiding Vec's 2 MiB -> 4 MiB doubling realloc.
+            if !buffers.active.is_empty() && buffers.active.len() + chunk.len() > WRITE_BUFFER {
+                match submit_write(
+                    file,
+                    &mut buffers.active,
+                    &mut buffers.spare,
+                    &mut pending_write,
+                    at,
+                    write_base,
+                    &mut committed,
+                    lease,
+                    on_write,
+                )
+                .await
+                {
+                    Ok(true) => break BodyEnd::Ended,
+                    Ok(false) => {}
+                    Err(e) => break BodyEnd::WriteFailed(e),
+                }
+                now = tokio::time::Instant::now();
+                flush_due = now + PROGRESS_FLUSH;
+                idle_deadline = now + self.idle;
+                got_data_since_tick = false;
+            }
+
             buffers.active.extend_from_slice(&chunk);
 
             // Bound the write to what was asked for (and any dynamically shrunk
@@ -615,6 +685,7 @@ impl Transfer {
                     &mut buffers.spare,
                     &mut pending_write,
                     at,
+                    write_base,
                     &mut committed,
                     lease,
                     on_write,
@@ -670,6 +741,7 @@ impl Transfer {
                 &mut buffers.spare,
                 &mut pending_write,
                 at,
+                write_base,
                 &mut committed,
                 lease,
                 on_write,
@@ -708,17 +780,24 @@ impl Transfer {
                 return Attempt::Complete;
             }
             Task {
-                offset: at + written,
+                offset: at.saturating_add(written),
                 length: 0,
             }
         } else if written < target_length {
             Task {
-                offset: at + written,
+                offset: at.saturating_add(written),
                 length: target_length - written,
             }
         } else {
             return Attempt::Complete;
         };
+        // Local disk I/O errors must always surface as `Attempt::Failed(Io)`
+        // rather than `Attempt::Partial`, so callers spend retry budget instead
+        // of resetting it on a full disk (in concurrent mode `lease.finish()`
+        // still preserves every committed byte).
+        if let BodyEnd::WriteFailed(e) = end {
+            return Attempt::Failed(PdmError::Io(format!("write_at error: {e}")));
+        }
         // Bytes that reached the file are never fetched twice: the rest is
         // handed back even when this request ended in an error.
         if written > 0 || self.stopped() {
@@ -774,9 +853,66 @@ impl Transfer {
         on_write: &(dyn Fn(u64, u64) + Sync),
         on_phase: &(dyn Fn(Phase) + Sync),
     ) -> Fetched {
+        self.fetch_buffered_with_base(
+            url,
+            file,
+            want,
+            expected_total,
+            0,
+            buffers,
+            on_write,
+            on_phase,
+        )
+        .await
+    }
+
+    /// Fetch a byte range into a dedicated per-segment file starting at file
+    /// offset `0` (subtracting the initial range offset on write). Prevents
+    /// multi-GB sparse/zero-filled holes when downloading HLS `#EXT-X-BYTERANGE`
+    /// segments on non-sparse filesystems (Windows NTFS, FAT32, exFAT, HFS+).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn fetch_buffered_zero_based(
+        &self,
+        url: &str,
+        file: &Arc<std::fs::File>,
+        want: Want,
+        expected_total: u64,
+        buffers: &mut TransferBuffers,
+        on_write: &(dyn Fn(u64, u64) + Sync),
+        on_phase: &(dyn Fn(Phase) + Sync),
+    ) -> Fetched {
+        let write_base = match &want {
+            Want::Range(task) => task.offset,
+            Want::Whole => 0,
+        };
+        self.fetch_buffered_with_base(
+            url,
+            file,
+            want,
+            expected_total,
+            write_base,
+            buffers,
+            on_write,
+            on_phase,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_buffered_with_base(
+        &self,
+        url: &str,
+        file: &Arc<std::fs::File>,
+        want: Want,
+        expected_total: u64,
+        write_base: u64,
+        buffers: &mut TransferBuffers,
+        on_write: &(dyn Fn(u64, u64) + Sync),
+        on_phase: &(dyn Fn(Phase) + Sync),
+    ) -> Fetched {
         // A server asked for the whole object has not shown it honors Range,
         // so a broken body starts over instead of asking for the tail.
-        let whole = want == Want::Whole;
+        let mut whole = want == Want::Whole;
         let mut want = want;
         let mut budget = self.retry_budget();
         // Furthest byte any attempt reached: only passing it is progress, so
@@ -786,10 +922,30 @@ impl Transfer {
             Want::Whole => 0,
         };
         loop {
-            let failure = match self
-                .attempt_leased_buffered(url, file, &want, expected_total, None, buffers, on_write)
-                .await
-            {
+            let mut fell_back = false;
+            let outcome = self
+                .attempt_leased_buffered_with_base(
+                    url,
+                    file,
+                    &want,
+                    expected_total,
+                    None,
+                    write_base,
+                    Some(&mut fell_back),
+                    buffers,
+                    on_write,
+                )
+                .await;
+            if fell_back && !whole {
+                // Server ignored our open-ended Range (HTTP 200) and truncated
+                // the partial file to byte 0. Switch to Whole mode and reset
+                // `reached` so retries never request a stale Range offset into
+                // a truncated file and forward progress from 0 refills budget.
+                whole = true;
+                want = Want::Whole;
+                reached = 0;
+            }
+            let failure = match outcome {
                 Attempt::Complete => return Fetched::Complete,
                 Attempt::RangeLost => return Fetched::RangeLost,
                 Attempt::Refused(code) => return Fetched::Failed(PdmError::Http(code)),
@@ -876,6 +1032,7 @@ async fn submit_write(
     spare: &mut Vec<u8>,
     pending: &mut Option<PendingWrite>,
     at: u64,
+    write_base: u64,
     committed: &mut u64,
     lease: Option<&SpanLease>,
     on_write: &(dyn Fn(u64, u64) + Sync),
@@ -891,7 +1048,7 @@ async fn submit_write(
     if buf.is_empty() {
         return Ok(lease.is_some_and(|l| l.limit_end() <= at + *committed));
     }
-    let (write_off, allow) = if let Some(lease) = lease {
+    let (logical_off, allow) = if let Some(lease) = lease {
         let (off, allow) = lease.begin_write(buf.len());
         if allow == 0 {
             buf.clear();
@@ -901,6 +1058,7 @@ async fn submit_write(
     } else {
         (at + *committed, buf.len())
     };
+    let disk_off = logical_off.saturating_sub(write_base);
 
     let to_write = std::mem::take(buf);
     *buf = std::mem::take(spare);
@@ -908,12 +1066,12 @@ async fn submit_write(
 
     let f = Arc::clone(file);
     let handle = tokio::task::spawn_blocking(move || {
-        let res = write_at(&f, &to_write[..allow], write_off);
+        let res = write_at(&f, &to_write[..allow], disk_off);
         (res, to_write)
     });
     *pending = Some(PendingWrite {
         handle,
-        offset: write_off,
+        offset: logical_off,
         len: allow as u64,
     });
     Ok(false)
@@ -931,8 +1089,21 @@ enum BodyEnd {
 }
 
 /// `Content-Range: bytes start-end/total` (`total` may be `*`).
+/// RFC 9110 §14.4: range unit `bytes` is case-insensitive.
 fn parse_content_range(header: &str) -> Option<(u64, u64, Option<u64>)> {
-    let rest = header.trim().strip_prefix("bytes ")?;
+    let trimmed = header.trim();
+    if trimmed.len() < 6 || !trimmed[..5].eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let after_unit = &trimmed[5..];
+    if !after_unit
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_whitespace)
+    {
+        return None;
+    }
+    let rest = after_unit.trim_start();
     let (range, total) = rest.split_once('/')?;
     let (start, end) = range.split_once('-')?;
     let start: u64 = start.trim().parse().ok()?;
@@ -957,11 +1128,16 @@ fn validate_content_range(
     if actual_start != requested_start || actual_end < actual_start || actual_end > requested_end {
         return false;
     }
-    if expected_total > 0 {
-        if let Some(total) = actual_total {
-            if total != expected_total {
-                return false;
-            }
+    if (actual_end - actual_start).checked_add(1).is_none() {
+        return false;
+    }
+    if let Some(total) = actual_total {
+        // RFC 9110 §14.4: last-pos must be strictly less than complete-length.
+        if actual_end >= total {
+            return false;
+        }
+        if expected_total > 0 && total != expected_total {
+            return false;
         }
     }
     true
@@ -1094,6 +1270,12 @@ mod tests {
             parse_content_range("bytes 8-15/100"),
             Some((8, 15, Some(100)))
         );
+        assert_eq!(
+            parse_content_range("Bytes  8-15/100"),
+            Some((8, 15, Some(100)))
+        );
+        assert_eq!(parse_content_range("BYTES 0-9/*"), Some((0, 9, None)));
+        assert_eq!(parse_content_range("bytes0-9/10"), None);
         assert_eq!(parse_content_range("not-a-range"), None);
     }
 
@@ -1731,5 +1913,95 @@ mod tests {
             .await
             .expect("until_stopped must not lose wakeup")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_buffered_zero_based_writes_byterange_at_offset_zero() {
+        let total = 8000u64;
+        let (url, hits) = origin(total, vec![Step::Slice(1000), Step::Range]).await;
+        let bench = Bench::new(BODY_IDLE, 0, 1);
+        let file = Arc::new(bench.file.try_clone().unwrap());
+        let mut buffers = TransferBuffers::new();
+        let res = bench
+            .transfer
+            .fetch_buffered_zero_based(
+                &url,
+                &file,
+                Want::Range(Task {
+                    offset: 5000,
+                    length: 2500,
+                }),
+                0,
+                &mut buffers,
+                &bench.on_write(),
+                &|_| {},
+            )
+            .await;
+        assert_eq!(res, Fetched::Complete);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        let on_disk = bench.on_disk();
+        assert_eq!(
+            on_disk.len(),
+            2500,
+            "zero-based range write must not leave a 5000-byte leading hole"
+        );
+        assert_eq!(on_disk, object(total)[5000..7500]);
+    }
+
+    #[test]
+    fn content_range_rejects_end_ge_total_and_u64_max_span() {
+        assert!(!validate_content_range(0, 99, 0, 99, Some(50), 0));
+        assert!(!validate_content_range(0, 99, 0, 99, Some(99), 0));
+        assert!(!validate_content_range(0, 0, 0, 0, Some(0), 0));
+        assert!(!validate_content_range(0, u64::MAX, 0, u64::MAX, None, 0));
+    }
+
+    #[tokio::test]
+    async fn ignored_tail_that_drops_switches_to_whole_without_corrupting_file() {
+        // Resume asks for bytes=1000-. Server ignores Range (200 OK) and drops
+        // after 400 bytes (having truncated the partial file to 0). The retry
+        // must switch to Whole (no Range header!) and reset `reached` to 0 so
+        // it succeeds cleanly even with max_retries = 0 and even if the next
+        // server node honors Range.
+        let total = 4000u64;
+        let (url, hits) = origin(total, vec![Step::Cut(400), Step::Range]).await;
+        let bench = Bench::new(BODY_IDLE, 0, 0);
+        write_at(&bench.file, &object(total)[..1000], 0).unwrap();
+
+        let res = bench.fetch(&url, tail(1000), total).await;
+        assert_eq!(res, Fetched::Complete);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        // If retry #2 had sent `Range: bytes=400-` or `bytes=1000-`, Step::Range
+        // would have sent 206; instead Whole got 206/200 from byte 0 -> exact object.
+        assert_eq!(bench.on_disk(), object(total));
+    }
+
+    #[tokio::test]
+    async fn bounded_range_at_offset_zero_rejects_chunked_200_when_smaller_than_total() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = read_http(&mut stream).await;
+            // Chunked 200 OK with NO Content-Length header
+            let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nABCD\r\n0\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+        let url = format!("http://127.0.0.1:{port}/chunked.bin");
+        let bench = Bench::new(BODY_IDLE, 0, 0);
+        // Asking for [0..1000) of a 4000-byte file: a 200 OK must be RangeLost.
+        let res = bench
+            .attempt(
+                &url,
+                Want::Range(Task {
+                    offset: 0,
+                    length: 1000,
+                }),
+                4000,
+            )
+            .await;
+        assert_eq!(res, Attempt::RangeLost);
     }
 }

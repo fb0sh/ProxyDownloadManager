@@ -113,8 +113,18 @@ impl MultiLimiter {
     }
 
     pub async fn wait_n(&self, n: u64) {
-        self.global.wait_n(n).await;
-        self.per_download.wait_n(n).await;
+        let g = self.global.bps() > 0;
+        let d = self.per_download.bps() > 0;
+        match (g, d) {
+            (false, false) => {}
+            (true, false) => self.global.wait_n(n).await,
+            (false, true) => self.per_download.wait_n(n).await,
+            // Wait concurrently so both buckets replenish in parallel instead of
+            // stacking sequentially (which previously halved effective speed).
+            (true, true) => {
+                tokio::join!(self.global.wait_n(n), self.per_download.wait_n(n));
+            }
+        }
     }
 }
 
@@ -172,6 +182,21 @@ mod tests {
         assert!(
             elapsed >= Duration::from_millis(350),
             "expected throttle, got {:?}",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_limiter_concurrent_buckets_do_not_halve_speed() {
+        // Both global and per-download set to 80 KB/s: waiting for 40 KB should
+        // take ~500ms (single effective 80 KB/s rate), NOT ~875ms+ from stacking.
+        let limiter = MultiLimiter::new(80_000, 80_000);
+        let start = Instant::now();
+        limiter.wait_n(40_000).await;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(350) && elapsed < Duration::from_millis(750),
+            "dual 80 KB/s limits should throttle to ~500ms, got {:?}",
             elapsed
         );
     }

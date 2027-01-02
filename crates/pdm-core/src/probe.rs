@@ -36,6 +36,15 @@ fn effective_user_agents(headers: &HashMap<String, String>, user_agents: &[Strin
     out
 }
 
+/// Return true when a URL's path (ignoring query string and fragment) ends
+/// with `.m3u8` (case-insensitive). Avoids false positives on regular files
+/// whose query string mentions `.m3u8` (e.g. `?ref=index.m3u8`).
+pub(crate) fn url_path_is_hls(url: &str) -> bool {
+    let before_frag = url.split('#').next().unwrap_or(url);
+    let before_query = before_frag.split('?').next().unwrap_or(before_frag);
+    before_query.len() >= 5 && before_query[before_query.len() - 5..].eq_ignore_ascii_case(".m3u8")
+}
+
 fn parse_empty_416_total(resp: &reqwest::Response) -> Option<u64> {
     resp.headers()
         .get("content-range")
@@ -209,9 +218,8 @@ pub async fn probe(
             .map(|s| s.to_string());
         let final_url = resp.url().to_string();
         let ct_lower = content_type.to_ascii_lowercase();
-        let is_hls = ct_lower.contains("mpegurl")
-            || final_url.to_ascii_lowercase().contains(".m3u8")
-            || url.to_ascii_lowercase().contains(".m3u8");
+        let is_hls =
+            ct_lower.contains("mpegurl") || url_path_is_hls(&final_url) || url_path_is_hls(url);
         let content_length = resp
             .headers()
             .get(reqwest::header::CONTENT_LENGTH)
@@ -250,7 +258,14 @@ pub async fn probe(
         if supports_range {
             match content_length {
                 Some(n) if n <= MAX_DRAIN_BYTES => {
-                    let drained = resp.bytes().await.map(|b| b.len()).unwrap_or(0);
+                    // Bound the reuse drain so a server that stalls after 206
+                    // headers cannot hang probe startup for the full 30s timeout.
+                    let drained = tokio::time::timeout(Duration::from_millis(500), resp.bytes())
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .map(|b| b.len())
+                        .unwrap_or(0);
                     log::debug!(
                         "[net] probe drained {} byte(s) for connection reuse",
                         drained
@@ -309,6 +324,11 @@ pub async fn probe_then_default_proxy(
     pool: &NetworkPool,
     user_agents: &[String],
 ) -> PdmResult<ProbeResult> {
+    // No distinct fallback route: avoid aborting a slow >3s handshake only to
+    // restart the exact same probe from scratch.
+    if primary_proxy == fallback_proxy {
+        return probe(url, headers, primary_proxy, pool, user_agents).await;
+    }
     let first = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         probe(url, headers, primary_proxy, pool, user_agents),
@@ -316,14 +336,7 @@ pub async fn probe_then_default_proxy(
     .await;
     match first {
         Ok(Ok(result)) => Ok(result),
-        other => {
-            let same = primary_proxy == fallback_proxy;
-            if same {
-                return match other {
-                    Ok(r) => r,
-                    Err(_) => probe(url, headers, primary_proxy, pool, user_agents).await,
-                };
-            }
+        _ => {
             log::info!(
                 "[ProxyDM] probe missed 3s budget or failed; retrying via fallback proxy={:?}",
                 fallback_proxy
@@ -334,6 +347,7 @@ pub async fn probe_then_default_proxy(
 }
 
 const PROBE_TTL: Duration = Duration::from_secs(20);
+const MAX_PROBE_CACHE_ENTRIES: usize = 256;
 
 /// Largest probe response body that may be drained to return a connection to
 /// the pool. A `bytes=0-0` 206 is 1 byte; this only bounds a misbehaving
@@ -372,6 +386,13 @@ impl ProbeCache {
     pub fn put(&self, key: String, result: ProbeResult) {
         if let Ok(mut map) = self.inner.lock() {
             map.retain(|_, entry| entry.at.elapsed() < PROBE_TTL);
+            if map.len() >= MAX_PROBE_CACHE_ENTRIES && !map.contains_key(&key) {
+                if let Some(oldest_key) =
+                    map.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
+            }
             map.insert(
                 key,
                 ProbeCacheEntry {
@@ -402,7 +423,12 @@ pub fn probe_cache_key(
     headers: &HashMap<String, String>,
     user_agents: &[String],
 ) -> String {
-    let ua = user_agents.first().map(String::as_str).unwrap_or("");
+    let header_ua = header_value(headers, &["user-agent"]);
+    let ua = if !header_ua.is_empty() {
+        header_ua.as_str()
+    } else {
+        user_agents.first().map(String::as_str).unwrap_or("")
+    };
     format!(
         "{url}\n{}\n{ua}\n{}\n{}\n{}\n{}",
         proxy.unwrap_or(""),
@@ -936,5 +962,28 @@ mod tests {
         assert!(matches!(err, PdmError::Http(403)));
         // 1 Range attempt + 1 plain-GET fallback attempt = 2 requests total (not 10).
         assert_eq!(hits.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn url_path_is_hls_ignores_query_and_matches_path_suffix() {
+        assert!(url_path_is_hls("https://cdn.example/live/master.m3u8"));
+        assert!(url_path_is_hls("https://cdn.example/live/INDEX.M3U8?sig=1"));
+        assert!(!url_path_is_hls(
+            "https://cdn.example/archive.zip?ref=https://site/master.m3u8"
+        ));
+        assert!(!url_path_is_hls("https://cdn.example/video.mp4#foo.m3u8"));
+    }
+
+    #[test]
+    fn probe_cache_key_distinguishes_explicit_header_user_agent() {
+        let uas = vec!["DefaultUA".to_string()];
+        let mut h1 = HashMap::new();
+        h1.insert("User-Agent".into(), "Chrome/130".into());
+        let mut h2 = HashMap::new();
+        h2.insert("User-Agent".into(), "Firefox/131".into());
+        assert_ne!(
+            probe_cache_key("https://example.com/a.bin", None, &h1, &uas),
+            probe_cache_key("https://example.com/a.bin", None, &h2, &uas)
+        );
     }
 }
