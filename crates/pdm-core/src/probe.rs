@@ -211,15 +211,14 @@ pub async fn probe(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let cd_owned = resp
+        let cd = resp
             .headers()
             .get("content-disposition")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
+            .and_then(|v| v.to_str().ok());
         let final_url = resp.url().to_string();
-        let ct_lower = content_type.to_ascii_lowercase();
-        let is_hls =
-            ct_lower.contains("mpegurl") || url_path_is_hls(&final_url) || url_path_is_hls(url);
+        let is_hls = contains_ascii_ci(&content_type, b"mpegurl")
+            || url_path_is_hls(&final_url)
+            || url_path_is_hls(url);
         let content_length = resp
             .headers()
             .get(reqwest::header::CONTENT_LENGTH)
@@ -227,8 +226,7 @@ pub async fn probe(
             .and_then(|s| s.parse::<u64>().ok());
 
         // Prefer Content-Disposition, then redirected `final_url` path, then original `url`.
-        let file_name = cd_owned
-            .as_deref()
+        let file_name = cd
             .and_then(crate::filename::from_content_disposition)
             .or_else(|| crate::filename::from_url(&final_url))
             .or_else(|| crate::filename::from_url(url))
@@ -373,19 +371,21 @@ impl ProbeCache {
 
     pub fn get(&self, key: &str) -> Option<ProbeResult> {
         let mut map = self.inner.lock().ok()?;
-        let fresh = map
-            .get(key)
-            .is_some_and(|entry| entry.at.elapsed() < PROBE_TTL);
-        if fresh {
-            return map.get(key).map(|entry| entry.result.clone());
+        let fresh = match map.get(key) {
+            Some(entry) if entry.at.elapsed() < PROBE_TTL => return Some(entry.result.clone()),
+            Some(_) => false,
+            None => return None,
+        };
+        if !fresh {
+            map.remove(key);
         }
-        map.remove(key);
         None
     }
 
     pub fn put(&self, key: String, result: ProbeResult) {
         if let Ok(mut map) = self.inner.lock() {
-            map.retain(|_, entry| entry.at.elapsed() < PROBE_TTL);
+            let now = Instant::now();
+            map.retain(|_, entry| now.duration_since(entry.at) < PROBE_TTL);
             if map.len() >= MAX_PROBE_CACHE_ENTRIES && !map.contains_key(&key) {
                 if let Some(oldest_key) =
                     map.iter().min_by_key(|(_, e)| e.at).map(|(k, _)| k.clone())
@@ -393,27 +393,35 @@ impl ProbeCache {
                     map.remove(&oldest_key);
                 }
             }
-            map.insert(
-                key,
-                ProbeCacheEntry {
-                    at: Instant::now(),
-                    result,
-                },
-            );
+            map.insert(key, ProbeCacheEntry { at: now, result });
         }
     }
 }
 
-fn header_value(headers: &HashMap<String, String>, names: &[&str]) -> String {
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hay = haystack.as_bytes();
+    if needle_lower.is_empty() || hay.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    hay.windows(needle_lower.len()).any(|w| {
+        w[0].to_ascii_lowercase() == first
+            && w.iter()
+                .zip(needle_lower)
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
+}
+
+fn header_value<'a>(headers: &'a HashMap<String, String>, names: &[&str]) -> &'a str {
     for name in names {
         if let Some((_, value)) = headers
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
         {
-            return value.clone();
+            return value.as_str();
         }
     }
-    String::new()
+    ""
 }
 
 /// Identity of a probe. A different URL, proxy, user-agent, or auth header misses.
@@ -425,7 +433,7 @@ pub fn probe_cache_key(
 ) -> String {
     let header_ua = header_value(headers, &["user-agent"]);
     let ua = if !header_ua.is_empty() {
-        header_ua.as_str()
+        header_ua
     } else {
         user_agents.first().map(String::as_str).unwrap_or("")
     };

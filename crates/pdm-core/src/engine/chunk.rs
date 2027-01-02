@@ -1,6 +1,6 @@
 use crate::types::{DownloadPart, PartStatus, PdmError, PdmResult, Task};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -288,11 +288,22 @@ struct LeaseInner {
     activated_at: Option<Instant>,
 }
 
+/// Cache-line aligned hot atomics read per TCP chunk / steal-check without
+/// colliding with `LeaseInner`'s mutex cache line.
+#[repr(align(64))]
+#[derive(Default)]
+struct LeaseHotAtomics {
+    limit_end: AtomicU64,
+    inflight_end: AtomicU64,
+    active: AtomicBool,
+}
+
 #[derive(Default)]
 pub struct SpanLease {
     inner: Mutex<LeaseInner>,
-    /// Lock-free mirror of `inner.limit_end` for hot-path per-chunk bounds checks.
-    limit_end_atomic: AtomicU64,
+    /// Lock-free mirrors of `inner` bounds for hot-path checks and fast-reject
+    /// steal polling without locking every worker's mutex.
+    hot: LeaseHotAtomics,
 }
 
 impl SpanLease {
@@ -302,18 +313,35 @@ impl SpanLease {
 
     pub fn activate(&self, start: u64, end: u64) {
         let limit = end.max(start);
+        let active = end > start;
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.committed_end = start;
         g.inflight_end = start;
         g.limit_end = limit;
-        g.active = end > start;
-        g.activated_at = if g.active { Some(Instant::now()) } else { None };
-        self.limit_end_atomic.store(limit, Ordering::Release);
+        g.active = active;
+        g.activated_at = if active { Some(Instant::now()) } else { None };
+        self.hot.inflight_end.store(start, Ordering::Release);
+        self.hot.limit_end.store(limit, Ordering::Release);
+        self.hot.active.store(active, Ordering::Release);
     }
 
     #[inline]
     pub fn limit_end(&self) -> u64 {
-        self.limit_end_atomic.load(Ordering::Acquire)
+        self.hot.limit_end.load(Ordering::Acquire)
+    }
+
+    /// Lock-free upper-bound estimate of uncommitted tail bytes used to skip
+    /// acquiring `inner` mutexes on inactive or small leases during polling.
+    /// Uses `Acquire` on `active` to synchronize-with `activate()`'s `Release`
+    /// store on weakly-ordered CPUs (ARM64).
+    #[inline]
+    fn fast_remaining(&self) -> u64 {
+        if !self.hot.active.load(Ordering::Acquire) {
+            return 0;
+        }
+        let limit = self.hot.limit_end.load(Ordering::Acquire);
+        let inflight = self.hot.inflight_end.load(Ordering::Relaxed);
+        limit.saturating_sub(inflight)
     }
 
     /// Reserve up to `want_len` bytes starting at `committed_end` for an
@@ -324,6 +352,9 @@ impl SpanLease {
         let allow = (want_len as u64).min(avail) as usize;
         let at = g.committed_end;
         g.inflight_end = g.committed_end + allow as u64;
+        self.hot
+            .inflight_end
+            .store(g.inflight_end, Ordering::Relaxed);
         (at, allow)
     }
 
@@ -339,6 +370,9 @@ impl SpanLease {
     pub fn rollback_write(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.inflight_end = g.committed_end;
+        self.hot
+            .inflight_end
+            .store(g.inflight_end, Ordering::Relaxed);
     }
 
     /// Deactivate the lease and return any uncommitted `[committed_end .. limit_end)`.
@@ -347,6 +381,10 @@ impl SpanLease {
         g.active = false;
         g.activated_at = None;
         g.inflight_end = g.committed_end;
+        self.hot.active.store(false, Ordering::Release);
+        self.hot
+            .inflight_end
+            .store(g.inflight_end, Ordering::Relaxed);
         let rem = g.limit_end.saturating_sub(g.committed_end);
         if rem > 0 {
             Some(Task {
@@ -413,7 +451,7 @@ impl SpanLease {
             length: g.limit_end - split_at,
         };
         g.limit_end = split_at;
-        self.limit_end_atomic.store(split_at, Ordering::Release);
+        self.hot.limit_end.store(split_at, Ordering::Release);
         Some(stolen)
     }
 }
@@ -469,16 +507,23 @@ impl LeasePool {
         min_split: u64,
         grace: Duration,
     ) -> StealOutcome {
+        let threshold = min_split.saturating_mul(2);
         let snapshot: Vec<Arc<SpanLease>> = {
             let mut list = self.leases.lock().unwrap_or_else(|e| e.into_inner());
             list.retain(|l| Arc::strong_count(l) > 1);
-            list.clone()
+            list.iter()
+                .filter(|l| l.fast_remaining() >= threshold)
+                .cloned()
+                .collect()
         };
-        let mut candidates: Vec<(u64, Arc<SpanLease>)> = Vec::new();
+        if snapshot.is_empty() {
+            return StealOutcome::None;
+        }
+        let mut candidates: Vec<(u64, Arc<SpanLease>)> = Vec::with_capacity(snapshot.len());
         let mut shortest_grace: Option<Duration> = None;
         for lease in snapshot {
             let (rem, wait) = lease.stealable_status(min_split, grace);
-            if rem >= min_split * 2 {
+            if rem >= threshold {
                 candidates.push((rem, lease));
             } else if let Some(w) = wait {
                 shortest_grace = Some(match shortest_grace {
@@ -500,15 +545,22 @@ impl LeasePool {
     }
 
     pub(crate) fn steal_largest_with_grace(&self, min_split: u64, grace: Duration) -> Option<Task> {
+        let threshold = min_split.saturating_mul(2);
         let snapshot: Vec<Arc<SpanLease>> = {
             let mut list = self.leases.lock().unwrap_or_else(|e| e.into_inner());
             list.retain(|l| Arc::strong_count(l) > 1);
-            list.clone()
+            list.iter()
+                .filter(|l| l.fast_remaining() >= threshold)
+                .cloned()
+                .collect()
         };
+        if snapshot.is_empty() {
+            return None;
+        }
         let mut candidates: Vec<(u64, Arc<SpanLease>)> = snapshot
             .into_iter()
             .map(|l| (l.stealable_with_grace(grace), l))
-            .filter(|(rem, _)| *rem >= min_split * 2)
+            .filter(|(rem, _)| *rem >= threshold)
             .collect();
         candidates.sort_by(|a, b| b.0.cmp(&a.0));
         for (_, lease) in candidates {
@@ -522,14 +574,18 @@ impl LeasePool {
     /// True if any active lease currently has enough uncommitted tail bytes
     /// (past the grace window) to be worth spawning/keeping another worker for.
     pub fn has_stealable(&self, min_split: u64) -> bool {
+        let threshold = min_split.saturating_mul(2);
         let snapshot: Vec<Arc<SpanLease>> = {
             let mut list = self.leases.lock().unwrap_or_else(|e| e.into_inner());
             list.retain(|l| Arc::strong_count(l) > 1);
-            list.clone()
+            list.iter()
+                .filter(|l| l.fast_remaining() >= threshold)
+                .cloned()
+                .collect()
         };
         snapshot
             .iter()
-            .any(|l| l.stealable_with_grace(STEAL_GRACE_WINDOW) >= min_split * 2)
+            .any(|l| l.stealable_with_grace(STEAL_GRACE_WINDOW) >= threshold)
     }
 
     pub fn any_active(&self) -> bool {

@@ -26,11 +26,12 @@ const H2_MAX_FRAME_SIZE: u32 = 65_536;
 const MAX_CLIENT_LANES: usize = 4;
 const WORKERS_PER_LANE: usize = 4;
 
-/// One `reqwest::Client` per network path (Direct, or one proxy URL), shared by
-/// probe, every download worker and every retry of that path. Cloning a client
-/// is cheap and shares the same hyper connection pool.
+/// One `reqwest::Client` per (network path, lane), shared by probe, every
+/// download worker and every retry of that path. Stored in a fixed per-path
+/// lane array so cache hits on lanes `0..MAX_CLIENT_LANES` perform zero heap
+/// allocations under a shared read lock.
 pub struct NetworkPool {
-    clients: RwLock<HashMap<String, reqwest::Client>>,
+    clients: RwLock<HashMap<String, [Option<reqwest::Client>; MAX_CLIENT_LANES]>>,
     danger_accept_invalid_certs: AtomicBool,
     client_creations: AtomicUsize,
     /// Bumped on every `clear()` / TLS flag change so an in-flight build that
@@ -78,23 +79,16 @@ impl NetworkPool {
     fn get_or_build(&self, proxy_url: Option<&str>, lane: usize) -> PdmResult<reqwest::Client> {
         let proxy_url = proxy_url.filter(|s| !s.is_empty());
         let base = proxy_url.unwrap_or("direct");
-        // Fast path: zero-allocation lookup for lane 0 under a shared read lock.
-        if lane == 0 {
+        let lane = lane.min(MAX_CLIENT_LANES - 1);
+        // Fast path: zero-allocation lookup for ANY lane under a shared read lock.
+        {
             let map = self.clients.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(client) = map.get(base) {
-                return Ok(client.clone());
+            if let Some(lanes) = map.get(base) {
+                if let Some(client) = &lanes[lane] {
+                    return Ok(client.clone());
+                }
             }
         }
-        let key = if lane == 0 {
-            base.to_string()
-        } else {
-            let k = format!("{base}#lane{lane}");
-            let map = self.clients.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(client) = map.get(&k) {
-                return Ok(client.clone());
-            }
-            k
-        };
 
         // Snapshot generation + TLS setting before building outside the lock.
         let build_gen = self.generation.load(Ordering::Acquire);
@@ -144,9 +138,11 @@ impl NetworkPool {
             self.client_creations.fetch_add(1, Ordering::Relaxed);
             return Ok(built);
         }
-        let client = map
-            .entry(key)
-            .or_insert_with(|| {
+        let lanes = map
+            .entry(base.to_string())
+            .or_insert_with(|| std::array::from_fn(|_| None));
+        let client = lanes[lane]
+            .get_or_insert_with(|| {
                 self.client_creations.fetch_add(1, Ordering::Relaxed);
                 built
             })
@@ -160,9 +156,15 @@ impl NetworkPool {
         self.client_creations.load(Ordering::Relaxed)
     }
 
-    /// Number of cached clients (one per distinct network path).
+    /// Number of cached clients (one per distinct network path and lane).
     pub fn cached_client_count(&self) -> usize {
-        self.clients.read().unwrap_or_else(|e| e.into_inner()).len()
+        self.clients
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .flat_map(|lanes| lanes.iter())
+            .filter(|c| c.is_some())
+            .count()
     }
 
     /// Clear cached clients so next get_client() rebuilds with current settings
@@ -170,7 +172,11 @@ impl NetworkPool {
     pub fn clear(&self) {
         let mut map = self.clients.write().unwrap_or_else(|e| e.into_inner());
         self.generation.fetch_add(1, Ordering::AcqRel);
-        let count = map.len();
+        let count: usize = map
+            .values()
+            .flat_map(|lanes| lanes.iter())
+            .filter(|c| c.is_some())
+            .count();
         map.clear();
         log::info!("[ProxyDM] pool cleared {} cached client(s)", count);
     }
@@ -205,5 +211,21 @@ mod tests {
         pool.set_danger_accept_invalid_certs(true);
         assert!(pool.danger_accept_invalid_certs());
         assert_eq!(pool.cached_client_count(), 0);
+    }
+
+    #[test]
+    fn lane_clients_reuse_cached_entries_across_all_lanes() {
+        let pool = NetworkPool::new(false);
+        let _l0a = pool.get_lane_client(None, 0).unwrap();
+        let _l0b = pool.get_lane_client(None, 3).unwrap();
+        assert_eq!(pool.client_creation_count(), 1);
+        assert_eq!(pool.cached_client_count(), 1);
+
+        let _l1a = pool.get_lane_client(None, 4).unwrap();
+        let _l1b = pool.get_lane_client(None, 7).unwrap();
+        let _l3a = pool.get_lane_client(None, 63).unwrap();
+        let _l3b = pool.get_lane_client(None, 16).unwrap();
+        assert_eq!(pool.client_creation_count(), 3);
+        assert_eq!(pool.cached_client_count(), 3);
     }
 }

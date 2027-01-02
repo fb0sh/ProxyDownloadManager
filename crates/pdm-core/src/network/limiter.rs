@@ -7,29 +7,35 @@ struct Bucket {
     allowance: f64,
 }
 
+/// Cache-line aligned wrapper separating hot lockless `bps` reads from
+/// contended `Mutex<Bucket>` writes when a rate limit is active.
+#[repr(align(64))]
+struct PaddedBucket(Mutex<Bucket>);
+
 pub struct RateLimiter {
     bps: AtomicU64,
-    bucket: Mutex<Bucket>,
+    bucket: PaddedBucket,
 }
 
 impl RateLimiter {
     pub fn new(bps: u64) -> Self {
         Self {
             bps: AtomicU64::new(bps),
-            bucket: Mutex::new(Bucket {
+            bucket: PaddedBucket(Mutex::new(Bucket {
                 last_check: Instant::now(),
                 allowance: 0.0,
-            }),
+            })),
         }
     }
 
     pub fn set_bps(&self, bps: u64) {
         self.bps.store(bps, Ordering::Relaxed);
-        let mut b = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = self.bucket.0.lock().unwrap_or_else(|e| e.into_inner());
         b.allowance = 0.0;
         b.last_check = Instant::now();
     }
 
+    #[inline]
     pub fn bps(&self) -> u64 {
         self.bps.load(Ordering::Relaxed)
     }
@@ -42,7 +48,7 @@ impl RateLimiter {
                 return;
             }
             let sleep_secs = {
-                let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+                let mut bucket = self.bucket.0.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
                 let elapsed = now.duration_since(bucket.last_check).as_secs_f64();
                 bucket.last_check = now;
@@ -94,7 +100,7 @@ impl MultiLimiter {
 
     #[inline]
     pub fn is_unlimited(&self) -> bool {
-        self.global.bps() == 0 && self.per_download.bps() == 0
+        (self.global.bps() | self.per_download.bps()) == 0
     }
 
     /// Recommended token acquisition batch size to reduce `Mutex<Bucket>`
@@ -104,8 +110,10 @@ impl MultiLimiter {
     pub fn batch_bytes(&self) -> u64 {
         let g = self.global.bps();
         let d = self.per_download.bps();
+        if (g | d) == 0 {
+            return 0;
+        }
         let effective = match (g, d) {
-            (0, 0) => return 0,
             (0, x) | (x, 0) => x,
             (a, b) => a.min(b),
         };
@@ -199,5 +207,24 @@ mod tests {
             "dual 80 KB/s limits should throttle to ~500ms, got {:?}",
             elapsed
         );
+    }
+
+    #[test]
+    fn multi_limiter_unlimited_fast_path_and_batch_sizing() {
+        let limiter = MultiLimiter::new(0, 0);
+        assert!(limiter.is_unlimited());
+        assert_eq!(limiter.batch_bytes(), 0);
+
+        limiter.set_global_bps(1_048_576);
+        assert!(!limiter.is_unlimited());
+        assert_eq!(limiter.batch_bytes(), 65_536);
+
+        limiter.set_download_bps(16_384);
+        assert_eq!(limiter.batch_bytes(), 4 * 1024);
+
+        limiter.set_global_bps(0);
+        limiter.set_download_bps(0);
+        assert!(limiter.is_unlimited());
+        assert_eq!(limiter.batch_bytes(), 0);
     }
 }

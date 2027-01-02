@@ -191,22 +191,20 @@ impl ConcurrentDownloader {
         let progress_parts = parts_tracker.clone();
         let reporter_handle = tokio::spawn(async move {
             let mut last_bytes = u64::MAX;
-            let mut last_parts: u64 = u64::MAX;
+            let mut last_parts_ver = u64::MAX;
             loop {
                 if progress_cancel.load(Ordering::Relaxed) {
                     break;
                 }
                 let size = progress_bytes.load(Ordering::Relaxed);
-                let part_snap = progress_parts.snapshot();
-                let parts_hash = part_snap
-                    .iter()
-                    .fold(0u64, |acc, n| acc.wrapping_mul(31).wrapping_add(*n));
-                if size != last_bytes || parts_hash != last_parts {
+                let parts_ver = progress_parts.version();
+                if size != last_bytes || parts_ver != last_parts_ver {
                     if size > 0 && (last_bytes == 0 || last_bytes == u64::MAX) {
                         log::debug!("[startup] first-progress id={} bytes={}", download_id, size);
                     }
                     last_bytes = size;
-                    last_parts = parts_hash;
+                    last_parts_ver = parts_ver;
+                    let part_snap = progress_parts.snapshot();
                     let _ = progress_tx.send(Event {
                         kind: EventKind::DownloadProgress {
                             downloaded: size,

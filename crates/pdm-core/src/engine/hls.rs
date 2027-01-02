@@ -10,8 +10,13 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::sync::{mpsc, Notify};
 use url::Url;
+
+/// Minimum interval between intermediate HLS `SegmentProgress` events so
+/// multi-hundred-segment cached resumes or high-FPS streams never flood the UI.
+const SEGMENT_PROGRESS_THROTTLE_MS: u64 = 100;
 
 #[derive(Debug, Clone)]
 pub struct HlsInitMap {
@@ -84,13 +89,11 @@ pub fn parse_playlist(text: &str, base: &str) -> PdmResult<HlsPlaylist> {
             continue;
         }
         if line.starts_with("#EXT-X-KEY") || line.starts_with("#EXT-X-SESSION-KEY") {
-            let method = attr(line, "METHOD")
-                .unwrap_or_default()
-                .to_ascii_uppercase();
+            let method = attr(line, "METHOD").unwrap_or("");
             // RFC 8216 §4.3.2.4: METHOD=NONE explicitly means segments are NOT encrypted.
-            if !method.is_empty() && method != "NONE" {
+            if !method.is_empty() && !method.eq_ignore_ascii_case("NONE") {
                 encrypted = true;
-                if method.contains("SAMPLE-AES")
+                if contains_ascii_ci(method, b"sample-aes")
                     || line.contains("com.apple.streamingkeydelivery")
                     || line.contains("urn:uuid:")
                 {
@@ -102,9 +105,9 @@ pub fn parse_playlist(text: &str, base: &str) -> PdmResult<HlsPlaylist> {
         if line.starts_with("#EXT-X-MAP") {
             if init_map.is_none() {
                 if let Some(raw_uri) = attr(line, "URI").filter(|u| !u.is_empty()) {
-                    let byte_range = attr(line, "BYTERANGE").and_then(|b| parse_byterange(&b, 0));
+                    let byte_range = attr(line, "BYTERANGE").and_then(|b| parse_byterange(b, 0));
                     init_map = Some(HlsInitMap {
-                        uri: resolve(&base_url, &raw_uri),
+                        uri: resolve(&base_url, raw_uri),
                         byte_range,
                     });
                 }
@@ -123,8 +126,8 @@ pub fn parse_playlist(text: &str, base: &str) -> PdmResult<HlsPlaylist> {
             let bw = attr(line, "BANDWIDTH")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
-            let res = attr(line, "RESOLUTION").unwrap_or_default();
-            let codecs = attr(line, "CODECS").unwrap_or_default();
+            let res = attr(line, "RESOLUTION").unwrap_or("").to_string();
+            let codecs = attr(line, "CODECS").unwrap_or("").to_string();
             pending_stream = Some((bw, res, codecs));
             continue;
         }
@@ -168,10 +171,24 @@ pub fn parse_playlist(text: &str, base: &str) -> PdmResult<HlsPlaylist> {
     })
 }
 
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hay = haystack.as_bytes();
+    if needle_lower.is_empty() || hay.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    hay.windows(needle_lower.len()).any(|w| {
+        w[0].to_ascii_lowercase() == first
+            && w.iter()
+                .zip(needle_lower)
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    })
+}
+
 /// Parse an RFC 8216 attribute list (`#TAG:KEY=VAL,KEY2="VAL,2"`) matching
 /// `key` by exact attribute name while ignoring `key=` inside quoted values or
 /// hyphenated prefixes (e.g. `AVERAGE-BANDWIDTH` must not match `BANDWIDTH`).
-fn attr(line: &str, key: &str) -> Option<String> {
+fn attr<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let mut rest = line.split_once(':')?.1;
     while !rest.is_empty() {
         rest = rest.trim_start_matches(|c: char| c == ',' || c.is_ascii_whitespace());
@@ -193,7 +210,7 @@ fn attr(line: &str, key: &str) -> Option<String> {
             }
         };
         if name.eq_ignore_ascii_case(key) {
-            return Some(val.to_string());
+            return Some(val);
         }
         rest = next;
     }
@@ -359,6 +376,7 @@ impl HlsDownloader {
         }
 
         let part_dir = crate::engine::file_io::hls_part_dir(cfg.id);
+        let dir_existed = tokio::fs::try_exists(&part_dir).await.unwrap_or(false);
         tokio::fs::create_dir_all(&part_dir)
             .await
             .map_err(|e| PdmError::Io(e.to_string()))?;
@@ -398,18 +416,24 @@ impl HlsDownloader {
             .with_stop_notify(stop_notify.clone()),
         );
 
-        // Fetch fMP4 `#EXT-X-MAP` initialization segment first if present.
+        // Fetch fMP4 `#EXT-X-MAP` initialization segment first if present, and
+        // hand its `TransferBuffers` to worker 0 so the allocation is reused.
+        let mut init_buffers: Option<TransferBuffers> = None;
         let init_map = media.init_map.clone();
         if let Some(ref map) = init_map {
             let init_final = part_dir.join("init.part");
             let expected_init_len = map.byte_range.as_ref().map(|r| r.length);
-            let already_ok = tokio::fs::metadata(&init_final)
-                .await
-                .map(|m| match expected_init_len {
-                    Some(expected) => m.len() == expected,
-                    None => m.len() > 0,
-                })
-                .unwrap_or(false);
+            let already_ok = if dir_existed {
+                tokio::fs::metadata(&init_final)
+                    .await
+                    .map(|m| match expected_init_len {
+                        Some(expected) => m.len() == expected,
+                        None => m.len() > 0,
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             if !already_ok {
                 let init_tmp = part_dir.join("init.part.tmp");
                 let tmp_for_open = init_tmp.clone();
@@ -441,6 +465,7 @@ impl HlsDownloader {
                         tokio::fs::rename(&init_tmp, &init_final)
                             .await
                             .map_err(|e| PdmError::Io(e.to_string()))?;
+                        init_buffers = Some(buffers);
                     }
                     Fetched::Stopped => {
                         let _ = tokio::fs::remove_file(&init_tmp).await;
@@ -480,6 +505,11 @@ impl HlsDownloader {
         let segments = Arc::new(media.segments);
         let cursor = Arc::new(AtomicUsize::new(0));
         let done_count = Arc::new(AtomicU64::new(0));
+        let last_emit_ms = Arc::new(AtomicU64::new(u64::MAX));
+        // Serializes actual (<= 10 Hz) SegmentProgress sends so channel arrival
+        // order is strictly monotonic even when two workers race on done==1 / done==total.
+        let last_emitted_done = Arc::new(Mutex::new(0u64));
+        let started_at = Instant::now();
         let abort_err: Arc<Mutex<Option<PdmError>>> = Arc::new(Mutex::new(None));
         let mut workers = Vec::with_capacity(conns);
 
@@ -487,6 +517,8 @@ impl HlsDownloader {
             let segments = segments.clone();
             let cursor = cursor.clone();
             let done_count = done_count.clone();
+            let last_emit_ms = last_emit_ms.clone();
+            let last_emitted_done = last_emitted_done.clone();
             let part_dir = part_dir.clone();
             // Stripe HLS workers across NetworkPool lanes so shaped CDNs don't
             // bottleneck all 8-16 workers onto a single TCP/H2 connection.
@@ -499,9 +531,9 @@ impl HlsDownloader {
             let abort_err = abort_err.clone();
             let event_tx = self.event_tx.clone();
             let download_id = cfg.id;
+            let mut buffers = init_buffers.take().unwrap_or_else(TransferBuffers::new);
 
             workers.push(tokio::spawn(async move {
-                let mut buffers = TransferBuffers::new();
                 loop {
                     if stop.load(Ordering::Relaxed) {
                         return;
@@ -511,40 +543,47 @@ impl HlsDownloader {
                         return;
                     }
                     let final_path = part_dir.join(format!("{i:06}.part"));
+                    let tmp_path = part_dir.join(format!("{i:06}.part.tmp"));
                     let expected_seg_len = segments[i].byte_range.as_ref().map(|r| r.length);
-                    let cached = tokio::fs::metadata(&final_path)
-                        .await
-                        .map(|m| match expected_seg_len {
-                            Some(expected) => m.len() == expected,
-                            None => m.len() > 0,
-                        })
-                        .unwrap_or(false);
-                    if !cached {
-                        let tmp_path = part_dir.join(format!("{i:06}.part.tmp"));
-                        let tmp_for_open = tmp_path.clone();
-                        let file = match tokio::task::spawn_blocking(move || {
-                            std::fs::File::create(&tmp_for_open)
-                        })
-                        .await
-                        {
-                            Ok(Ok(f)) => Arc::new(f),
-                            Ok(Err(e)) => {
-                                if let Ok(mut g) = abort_err.lock() {
-                                    g.get_or_insert(PdmError::Io(e.to_string()));
-                                }
-                                stop.store(true, Ordering::Release);
-                                stop_notify.notify_waiters();
-                                return;
+                    let final_for_check = final_path.clone();
+                    let tmp_for_open = tmp_path.clone();
+                    // Combine cache-hit check + temp file creation into a single
+                    // blocking pool dispatch (and skip stat altogether on a fresh dir).
+                    let file_opt = match tokio::task::spawn_blocking(move || {
+                        if dir_existed {
+                            let cached = std::fs::metadata(&final_for_check)
+                                .map(|m| match expected_seg_len {
+                                    Some(expected) => m.len() == expected,
+                                    None => m.len() > 0,
+                                })
+                                .unwrap_or(false);
+                            if cached {
+                                return Ok(None);
                             }
-                            Err(e) => {
-                                if let Ok(mut g) = abort_err.lock() {
-                                    g.get_or_insert(PdmError::Io(e.to_string()));
-                                }
-                                stop.store(true, Ordering::Release);
-                                stop_notify.notify_waiters();
-                                return;
+                        }
+                        std::fs::File::create(&tmp_for_open).map(|f| Some(Arc::new(f)))
+                    })
+                    .await
+                    {
+                        Ok(Ok(f)) => f,
+                        Ok(Err(e)) => {
+                            if let Ok(mut g) = abort_err.lock() {
+                                g.get_or_insert(PdmError::Io(e.to_string()));
                             }
-                        };
+                            stop.store(true, Ordering::Release);
+                            stop_notify.notify_waiters();
+                            return;
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = abort_err.lock() {
+                                g.get_or_insert(PdmError::Io(e.to_string()));
+                            }
+                            stop.store(true, Ordering::Release);
+                            stop_notify.notify_waiters();
+                            return;
+                        }
+                    };
+                    if let Some(file) = file_opt {
                         let want = match segments[i].byte_range.clone() {
                             Some(range) => Want::Range(range),
                             None => Want::Whole,
@@ -599,14 +638,39 @@ impl HlsDownloader {
                     }
 
                     let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                    let _ = event_tx.send(Event {
-                        kind: EventKind::SegmentProgress {
-                            done,
-                            total,
-                            phase: Phase::Downloading,
-                        },
-                        download_id,
-                    });
+                    let should_emit = if done == 1 || done == total {
+                        last_emit_ms
+                            .store(started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        true
+                    } else {
+                        let now_ms = started_at.elapsed().as_millis() as u64;
+                        let prev = last_emit_ms.load(Ordering::Relaxed);
+                        (prev == u64::MAX
+                            || now_ms.saturating_sub(prev) >= SEGMENT_PROGRESS_THROTTLE_MS)
+                            && last_emit_ms
+                                .compare_exchange(
+                                    prev,
+                                    now_ms,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                )
+                                .is_ok()
+                    };
+                    if should_emit {
+                        let mut guard = last_emitted_done.lock().unwrap_or_else(|e| e.into_inner());
+                        let latest = done_count.load(Ordering::Relaxed).max(done);
+                        if latest > *guard {
+                            *guard = latest;
+                            let _ = event_tx.send(Event {
+                                kind: EventKind::SegmentProgress {
+                                    done: latest,
+                                    total,
+                                    phase: Phase::Downloading,
+                                },
+                                download_id,
+                            });
+                        }
+                    }
                 }
             }));
         }

@@ -17,33 +17,72 @@ impl PartRange {
     }
 }
 
+/// Cache-line padded atomic counter preventing cross-core false sharing when
+/// up to 64 concurrent workers update adjacent parts simultaneously.
+#[repr(align(64))]
+struct CachePaddedAtomicU64(AtomicU64);
+
+impl CachePaddedAtomicU64 {
+    #[inline]
+    const fn new(v: u64) -> Self {
+        Self(AtomicU64::new(v))
+    }
+}
+
 /// Thread-safe tracker: each write is attributed to fixed part ranges by offset.
 pub struct PartProgressTracker {
     ranges: Vec<PartRange>,
-    downloaded: Vec<AtomicU64>,
+    downloaded: Vec<CachePaddedAtomicU64>,
+    version: CachePaddedAtomicU64,
     sorted: bool,
 }
 
 impl PartProgressTracker {
     pub fn new(ranges: Vec<PartRange>) -> Arc<Self> {
         let sorted = ranges.windows(2).all(|w| w[0].end <= w[1].start);
-        let downloaded = ranges.iter().map(|_| AtomicU64::new(0)).collect();
+        let downloaded = ranges
+            .iter()
+            .map(|_| CachePaddedAtomicU64::new(0))
+            .collect();
         Arc::new(Self {
             ranges,
             downloaded,
+            version: CachePaddedAtomicU64::new(0),
             sorted,
         })
     }
 
     /// Seed each part's downloaded bytes (e.g. from DB after pause). Caps at part length.
     pub fn seed_from_parts(self: &Arc<Self>, part_downloaded: &[u64]) {
+        let mut changed = false;
         for (i, range) in self.ranges.iter().enumerate() {
             let done = part_downloaded
                 .get(i)
                 .copied()
                 .unwrap_or(0)
                 .min(range.len());
-            self.downloaded[i].store(done, Ordering::Relaxed);
+            if self.downloaded[i].0.swap(done, Ordering::Relaxed) != done {
+                changed = true;
+            }
+        }
+        if changed {
+            self.version.0.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn add_capped(&self, idx: usize, add: u64, cap: u64) -> bool {
+        let slot = &self.downloaded[idx].0;
+        let mut cur = slot.load(Ordering::Relaxed);
+        loop {
+            if cur >= cap {
+                return false;
+            }
+            let next = cur.saturating_add(add).min(cap);
+            match slot.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
         }
     }
 
@@ -54,6 +93,7 @@ impl PartProgressTracker {
             return;
         }
         let write_end = offset.saturating_add(len);
+        let mut changed = false;
         if self.sorted {
             let start_idx = self.ranges.partition_point(|r| r.end <= offset);
             for i in start_idx..self.ranges.len() {
@@ -63,49 +103,44 @@ impl PartProgressTracker {
                 }
                 let overlap_start = offset.max(range.start);
                 let overlap_end = write_end.min(range.end);
-                if overlap_end > overlap_start {
-                    let add = overlap_end - overlap_start;
-                    let cap = range.len();
-                    loop {
-                        let cur = self.downloaded[i].load(Ordering::Relaxed);
-                        let next = cur.saturating_add(add).min(cap);
-                        if self.downloaded[i]
-                            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
-                            .is_ok()
-                        {
-                            break;
-                        }
-                    }
+                if overlap_end > overlap_start
+                    && self.add_capped(i, overlap_end - overlap_start, range.len())
+                {
+                    changed = true;
                 }
             }
-            return;
+        } else {
+            for (i, range) in self.ranges.iter().enumerate() {
+                let overlap_start = offset.max(range.start);
+                let overlap_end = write_end.min(range.end);
+                if overlap_end > overlap_start
+                    && self.add_capped(i, overlap_end - overlap_start, range.len())
+                {
+                    changed = true;
+                }
+            }
         }
-
-        for (i, range) in self.ranges.iter().enumerate() {
-            let overlap_start = offset.max(range.start);
-            let overlap_end = write_end.min(range.end);
-            if overlap_end > overlap_start {
-                let add = overlap_end - overlap_start;
-                let cap = range.len();
-                loop {
-                    let cur = self.downloaded[i].load(Ordering::Relaxed);
-                    let next = cur.saturating_add(add).min(cap);
-                    if self.downloaded[i]
-                        .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
-                        .is_ok()
-                    {
-                        break;
-                    }
-                }
-            }
+        if changed {
+            self.version.0.fetch_add(1, Ordering::Release);
         }
     }
 
+    /// Monotonic revision bumped whenever any part counter changes. Allows
+    /// progress reporters to skip snapshot allocations while idle/stalled.
+    #[inline]
+    pub fn version(&self) -> u64 {
+        self.version.0.load(Ordering::Acquire)
+    }
+
     pub fn snapshot(&self) -> Vec<u64> {
-        self.downloaded
-            .iter()
-            .map(|a| a.load(Ordering::Relaxed))
-            .collect()
+        let mut out = Vec::with_capacity(self.downloaded.len());
+        self.snapshot_into(&mut out);
+        out
+    }
+
+    pub fn snapshot_into(&self, out: &mut Vec<u64>) {
+        out.clear();
+        out.extend(self.downloaded.iter().map(|a| a.0.load(Ordering::Relaxed)));
     }
 
     pub fn ranges(&self) -> &[PartRange] {
@@ -327,5 +362,34 @@ mod tests {
             apply_write_to_parts(&ranges, &mut expected, offset, len);
         }
         assert_eq!(tracker.snapshot(), expected);
+    }
+
+    #[test]
+    fn tracker_version_advances_only_on_real_progress_and_snapshot_into_reuses_vec() {
+        let tracker = PartProgressTracker::new(vec![
+            PartRange { start: 0, end: 100 },
+            PartRange {
+                start: 100,
+                end: 200,
+            },
+        ]);
+        assert_eq!(tracker.version(), 0);
+        // Zero-length write and out-of-range write must not bump version.
+        tracker.record_write(0, 0);
+        tracker.record_write(500, 50);
+        assert_eq!(tracker.version(), 0);
+
+        tracker.record_write(0, 100);
+        let v1 = tracker.version();
+        assert!(v1 > 0);
+        // Writing again into an already-saturated part must not bump version.
+        tracker.record_write(0, 100);
+        assert_eq!(tracker.version(), v1);
+
+        let mut buf = Vec::with_capacity(8);
+        let ptr = buf.as_ptr();
+        tracker.snapshot_into(&mut buf);
+        assert_eq!(buf, vec![100, 0]);
+        assert_eq!(buf.as_ptr(), ptr);
     }
 }

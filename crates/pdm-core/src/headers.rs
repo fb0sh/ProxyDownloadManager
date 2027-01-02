@@ -12,23 +12,38 @@ use std::collections::HashMap;
 /// chunk's Range is two of them.
 
 /// Hop-by-hop, framing, pseudo and engine-owned headers.
+/// First-byte dispatch avoids running 16 case-insensitive scans for common
+/// allowed headers (`Authorization`, `Cookie`, `Referer`, `User-Agent`, `X-*`).
+#[inline]
 fn is_blocked(name: &str) -> bool {
-    name.starts_with(':')
-        || name.eq_ignore_ascii_case("host")
-        || name.eq_ignore_ascii_case("connection")
-        || name.eq_ignore_ascii_case("keep-alive")
-        || name.eq_ignore_ascii_case("proxy-connection")
-        || name.eq_ignore_ascii_case("proxy-authenticate")
-        || name.eq_ignore_ascii_case("proxy-authorization")
-        || name.eq_ignore_ascii_case("te")
-        || name.eq_ignore_ascii_case("trailer")
-        || name.eq_ignore_ascii_case("transfer-encoding")
-        || name.eq_ignore_ascii_case("upgrade")
-        || name.eq_ignore_ascii_case("content-length")
-        || name.eq_ignore_ascii_case("content-encoding")
-        || name.eq_ignore_ascii_case("expect")
-        || name.eq_ignore_ascii_case("range")
-        || name.eq_ignore_ascii_case("if-range")
+    let Some(&first) = name.as_bytes().first() else {
+        return false;
+    };
+    match first.to_ascii_lowercase() {
+        b':' => true,
+        b'h' => name.eq_ignore_ascii_case("host"),
+        b'c' => {
+            name.eq_ignore_ascii_case("connection")
+                || name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("content-encoding")
+        }
+        b'k' => name.eq_ignore_ascii_case("keep-alive"),
+        b'p' => {
+            name.eq_ignore_ascii_case("proxy-connection")
+                || name.eq_ignore_ascii_case("proxy-authenticate")
+                || name.eq_ignore_ascii_case("proxy-authorization")
+        }
+        b't' => {
+            name.eq_ignore_ascii_case("te")
+                || name.eq_ignore_ascii_case("trailer")
+                || name.eq_ignore_ascii_case("transfer-encoding")
+        }
+        b'u' => name.eq_ignore_ascii_case("upgrade"),
+        b'e' => name.eq_ignore_ascii_case("expect"),
+        b'r' => name.eq_ignore_ascii_case("range"),
+        b'i' => name.eq_ignore_ascii_case("if-range"),
+        _ => false,
+    }
 }
 
 /// Keep only headers a download engine should replay.
@@ -145,6 +160,12 @@ pub fn apply_headers(
     headers: &HashMap<String, String>,
     user_agent: &str,
 ) -> reqwest::RequestBuilder {
+    if headers.is_empty() {
+        if !user_agent.is_empty() {
+            req = req.header("User-Agent", user_agent);
+        }
+        return req;
+    }
     let mut has_ua = false;
     for (k, v) in headers {
         // Old rows may still store these. reqwest appends headers, so they

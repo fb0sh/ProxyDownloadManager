@@ -180,26 +180,43 @@ pub enum PartStatus {
 
 impl Serialize for PartStatus {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let v = match self {
-            PartStatus::Pending => "pending".to_string(),
-            PartStatus::Downloading => "downloading".to_string(),
-            PartStatus::Completed => "completed".to_string(),
-            PartStatus::Failed(msg) => format!("failed:{}", msg),
-        };
-        s.serialize_str(&v)
+        match self {
+            PartStatus::Pending => s.serialize_str("pending"),
+            PartStatus::Downloading => s.serialize_str("downloading"),
+            PartStatus::Completed => s.serialize_str("completed"),
+            PartStatus::Failed(msg) => {
+                let v = format!("failed:{}", msg);
+                s.serialize_str(&v)
+            }
+        }
     }
 }
 
 impl<'de> Deserialize<'de> for PartStatus {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let v = String::deserialize(d)?;
-        Ok(match v.as_str() {
-            "pending" => PartStatus::Pending,
-            "downloading" => PartStatus::Downloading,
-            "completed" => PartStatus::Completed,
-            s if s.starts_with("failed:") => PartStatus::Failed(s[7..].to_string()),
-            _ => PartStatus::Pending,
-        })
+        use serde::de;
+
+        struct PartStatusVisitor;
+
+        impl<'de> de::Visitor<'de> for PartStatusVisitor {
+            type Value = PartStatus;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a part status string")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(match v {
+                    "pending" => PartStatus::Pending,
+                    "downloading" => PartStatus::Downloading,
+                    "completed" => PartStatus::Completed,
+                    s if s.starts_with("failed:") => PartStatus::Failed(s[7..].to_string()),
+                    _ => PartStatus::Pending,
+                })
+            }
+        }
+
+        d.deserialize_str(PartStatusVisitor)
     }
 }
 

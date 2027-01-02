@@ -37,6 +37,37 @@ impl TransferBuffers {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Ensure `active` (and optionally `spare`) hold at least `target_cap` bytes
+    /// without shrinking or discarding existing allocations from prior chunks.
+    pub(crate) fn prepare(&mut self, target_cap: usize, need_spare: bool) {
+        if self.active.capacity() < self.spare.capacity() {
+            std::mem::swap(&mut self.active, &mut self.spare);
+        }
+        self.active.clear();
+        if self.active.capacity() < target_cap {
+            self.active.reserve_exact(target_cap);
+        }
+        self.spare.clear();
+        if need_spare && self.spare.capacity() < target_cap {
+            self.spare.reserve_exact(target_cap);
+        }
+    }
+
+    /// After a blocking write recycles a larger buffer into `spare`, hand it
+    /// back to `active` when `active` is empty so subsequent chunks avoid
+    /// growing a 0-capacity vector from scratch.
+    #[inline]
+    fn reclaim_larger_spare(&mut self) {
+        if self.active.is_empty() && self.active.capacity() < self.spare.capacity() {
+            std::mem::swap(&mut self.active, &mut self.spare);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacities(&self) -> (usize, usize) {
+        (self.active.capacity(), self.spare.capacity())
+    }
 }
 
 /// What to ask the server for, and where the answer goes in the file.
@@ -267,7 +298,8 @@ impl Transfer {
         buffers: &mut TransferBuffers,
         on_write: &(dyn Fn(u64, u64) + Sync),
     ) -> Attempt {
-        let (task, range) = match want {
+        let mut range_buf = [0u8; 64];
+        let (task, range): (Task, Option<&str>) = match want {
             Want::Whole => (
                 Task {
                     offset: 0,
@@ -276,23 +308,21 @@ impl Transfer {
                 None,
             ),
             Want::Range(task) => {
-                let end = if task.length == 0 {
-                    String::new()
-                } else {
-                    task.offset
-                        .saturating_add(task.length)
-                        .saturating_sub(1)
-                        .to_string()
+                let len = {
+                    use std::io::Write;
+                    let mut cur = std::io::Cursor::new(&mut range_buf[..]);
+                    if task.length == 0 {
+                        let _ = write!(cur, "bytes={}-", task.offset);
+                    } else {
+                        let end = task.offset.saturating_add(task.length).saturating_sub(1);
+                        let _ = write!(cur, "bytes={}-{}", task.offset, end);
+                    }
+                    cur.position() as usize
                 };
-                (task.clone(), Some(format!("bytes={}-{}", task.offset, end)))
+                (task.clone(), std::str::from_utf8(&range_buf[..len]).ok())
             }
         };
-        let req = prepare_request(
-            self.client.get(url),
-            &self.headers,
-            &self.user_agent,
-            range.as_deref(),
-        );
+        let req = prepare_request(self.client.get(url), &self.headers, &self.user_agent, range);
         log::debug!(
             "[ProxyDM] transfer offset={} range={:?}",
             task.offset,
@@ -364,6 +394,12 @@ impl Transfer {
                 Attempt::Failed(PdmError::Http(code))
             };
         }
+        let resp_content_length = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+
         if range.is_some() && status == reqwest::StatusCode::OK {
             // The server ignored the range. An open-ended request takes the
             // whole object from byte 0 instead. A bounded one may only keep a
@@ -374,31 +410,23 @@ impl Transfer {
                 if let Some(flag) = fell_back_to_whole.as_deref_mut() {
                     *flag = true;
                 }
-            } else {
-                let content_len = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok());
-                if task.offset > 0
-                    || (expected_total > 0 && task.length < expected_total)
-                    || matches!(content_len, Some(n) if n > task.length)
-                {
-                    log::warn!(
-                        "[ProxyDM] server ignored Range header (HTTP 200), offset={}",
-                        task.offset
-                    );
-                    return Attempt::RangeLost;
-                }
+            } else if task.offset > 0
+                || (expected_total > 0 && task.length < expected_total)
+                || matches!(resp_content_length, Some(n) if n > task.length)
+            {
+                log::warn!(
+                    "[ProxyDM] server ignored Range header (HTTP 200), offset={}",
+                    task.offset
+                );
+                return Attempt::RangeLost;
             }
         }
         if range.is_some() && status == reqwest::StatusCode::PARTIAL_CONTENT {
             let header = resp
                 .headers()
                 .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            let Some((start, end, total)) = header.as_deref().and_then(parse_content_range) else {
+                .and_then(|v| v.to_str().ok());
+            let Some((start, end, total)) = header.and_then(parse_content_range) else {
                 log::warn!(
                     "[ProxyDM] 206 with missing or bad Content-Range {:?} offset={}",
                     header,
@@ -457,23 +485,26 @@ impl Transfer {
         let mut noted_body = false;
         let mut pending_limit_bytes = 0u64;
 
-        let target_cap = if cap > 0 {
-            cap.min(WRITE_BUFFER as u64) as usize
+        // Size buffers from known byte cap or response Content-Length so small
+        // files and HLS segments don't eagerly allocate 4 MiB per worker while
+        // reusing existing worker capacity across subsequent chunks/retries.
+        let (target_cap, need_spare) = if cap > 0 {
+            (
+                cap.min(WRITE_BUFFER as u64) as usize,
+                cap > WRITE_BUFFER as u64,
+            )
+        } else if let Some(cl) = resp_content_length {
+            (
+                cl.min(WRITE_BUFFER as u64) as usize,
+                cl > WRITE_BUFFER as u64,
+            )
         } else {
-            WRITE_BUFFER
+            (WRITE_BUFFER, true)
         };
-        buffers.active.clear();
-        if buffers.active.capacity() < target_cap {
-            buffers
-                .active
-                .reserve_exact(target_cap - buffers.active.capacity());
-        }
-        buffers.spare.clear();
-        if (cap == 0 || cap > WRITE_BUFFER as u64) && buffers.spare.capacity() < target_cap {
-            buffers
-                .spare
-                .reserve_exact(target_cap - buffers.spare.capacity());
-        }
+        buffers.prepare(target_cap, need_spare);
+
+        let has_lease_cap = lease.is_some() && task.length > 0;
+        let bounded = cap > 0 || has_lease_cap;
 
         // Single pinned timer reused for the entire body loop — zero per-chunk
         // timer allocations and zero per-chunk Instant::now() syscalls.
@@ -575,6 +606,7 @@ impl Transfer {
                             {
                                 Ok((n, reached_limit)) => {
                                     committed += n;
+                                    buffers.reclaim_larger_spare();
                                     if reached_limit {
                                         break BodyEnd::Ended;
                                     }
@@ -659,18 +691,16 @@ impl Transfer {
 
             // Bound the write to what was asked for (and any dynamically shrunk
             // lease upper bound via lock-free AtomicU64 load).
-            let effective_cap = match lease {
-                Some(l) if task.length > 0 => {
-                    let lease_cap = l.limit_end().saturating_sub(at);
-                    if cap > 0 {
-                        cap.min(lease_cap)
-                    } else {
-                        lease_cap
-                    }
+            let effective_cap = if has_lease_cap {
+                let lease_cap = lease.unwrap().limit_end().saturating_sub(at);
+                if cap > 0 {
+                    cap.min(lease_cap)
+                } else {
+                    lease_cap
                 }
-                _ => cap,
+            } else {
+                cap
             };
-            let bounded = cap > 0 || (lease.is_some() && task.length > 0);
             let inflight_len = pending_write.as_ref().map(|p| p.len).unwrap_or(0);
             let queued = committed + inflight_len + buffers.active.len() as u64;
             if bounded && queued >= effective_cap {
@@ -765,6 +795,7 @@ impl Transfer {
                 Err(e) => end = BodyEnd::WriteFailed(e),
             }
         }
+        buffers.reclaim_larger_spare();
 
         let written = committed;
         let target_length = match lease {
@@ -2003,5 +2034,71 @@ mod tests {
             )
             .await;
         assert_eq!(res, Attempt::RangeLost);
+    }
+
+    #[test]
+    fn transfer_buffers_prepare_grows_exact_and_reclaims_spare() {
+        let mut buffers = TransferBuffers::new();
+        // Start with a 512 KiB chunk (no spare needed).
+        buffers.prepare(512 * 1024, false);
+        assert!(buffers.capacities().0 >= 512 * 1024);
+        assert_eq!(buffers.capacities().1, 0);
+
+        // Grow to full 2 MiB + spare (would previously under-reserve to 1.5 MiB!).
+        buffers.prepare(WRITE_BUFFER, true);
+        let (cap_a, cap_s) = buffers.capacities();
+        assert!(
+            cap_a >= WRITE_BUFFER,
+            "active capacity {cap_a} must reach WRITE_BUFFER ({WRITE_BUFFER})"
+        );
+        assert!(
+            cap_s >= WRITE_BUFFER,
+            "spare capacity {cap_s} must reach WRITE_BUFFER ({WRITE_BUFFER})"
+        );
+
+        // Reusing for a smaller chunk must preserve both capacities with zero churn.
+        let ptr_a = buffers.active.as_ptr();
+        let ptr_s = buffers.spare.as_ptr();
+        buffers.prepare(64 * 1024, false);
+        assert_eq!(buffers.active.as_ptr(), ptr_a);
+        assert_eq!(buffers.spare.as_ptr(), ptr_s);
+
+        // Simulate post-timer-flush where active was swapped with a 0-cap spare.
+        buffers.active = Vec::new();
+        buffers.reclaim_larger_spare();
+        assert!(buffers.capacities().0 >= WRITE_BUFFER);
+    }
+
+    #[tokio::test]
+    async fn transfer_buffers_size_from_content_length_and_reuse_across_chunks() {
+        let total = 128 * 1024u64;
+        let (url, _hits) = origin(total, vec![Step::Whole, Step::Whole]).await;
+        let bench = Bench::new(BODY_IDLE, 0, 0);
+        let file = Arc::new(bench.file.try_clone().unwrap());
+        let mut buffers = TransferBuffers::new();
+
+        let r1 = bench
+            .transfer
+            .attempt_leased_buffered(&url, &file, &Want::Whole, 0, None, &mut buffers, &|_, _| {})
+            .await;
+        assert_eq!(r1, Attempt::Complete);
+        let (cap_after_first, spare_after_first) = buffers.capacities();
+        assert!(
+            cap_after_first >= total as usize && cap_after_first < WRITE_BUFFER,
+            "128 KiB Whole transfer should size from Content-Length, got active={cap_after_first}"
+        );
+        assert_eq!(
+            spare_after_first, 0,
+            "<= 2 MiB transfer should not eagerly allocate 2 MiB spare"
+        );
+        let ptr_after_first = buffers.active.as_ptr();
+
+        // Second chunk reuses the exact same backing allocation.
+        let r2 = bench
+            .transfer
+            .attempt_leased_buffered(&url, &file, &Want::Whole, 0, None, &mut buffers, &|_, _| {})
+            .await;
+        assert_eq!(r2, Attempt::Complete);
+        assert_eq!(buffers.active.as_ptr(), ptr_after_first);
     }
 }

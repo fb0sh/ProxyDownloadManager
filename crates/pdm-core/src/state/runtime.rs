@@ -1,6 +1,6 @@
 use crate::types::{DownloadItem, DownloadPart, PartStatus, Phase};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// In-memory runtime state for active downloads.
 /// Updates are cheap (no DB). Flushed to DB periodically by a background task.
@@ -29,8 +29,9 @@ pub struct DownloadRuntime {
     restart_pending: bool,
     /// Cached known total size (0 = unknown), avoiding SQLite SELECT on every HLS segment.
     total_size: u64,
-    /// Cached immutable part `(start, end)` ranges so 1s flushes avoid SQLite SELECT + JSON parse.
-    part_ranges: Vec<(u64, u64)>,
+    /// Cached immutable part `(start, end)` ranges so 1s flushes avoid SQLite SELECT + JSON parse
+    /// and share ranges via `Arc` without copying a `Vec` on every flush tick.
+    part_ranges: Arc<[(u64, u64)]>,
     /// Cached last phase, avoiding SQLite SELECT/UPDATE on unchanged phases.
     last_phase: Option<Phase>,
     /// Generation bumped on `register` / `arm_restart` to guard async batch flushes.
@@ -99,7 +100,7 @@ impl DownloadManagerState {
                 single_reset: false,
                 restart_pending: false,
                 total_size,
-                part_ranges,
+                part_ranges: Arc::from(part_ranges),
                 last_phase: phase,
                 generation: next_gen,
             },
@@ -155,8 +156,9 @@ impl DownloadManagerState {
         let mut map = recover_lock(self.inner.lock());
         if let Some(rt) = map.get_mut(&id) {
             rt.downloaded = 0;
-            rt.part_downloaded = vec![0];
-            rt.part_ranges = vec![(0, rt.total_size)];
+            rt.part_downloaded.clear();
+            rt.part_downloaded.push(0);
+            rt.part_ranges = Arc::from([(0, rt.total_size)]);
             rt.parts_dirty = true;
             rt.single_reset = true;
             rt.restart_pending = true;
@@ -173,6 +175,18 @@ impl DownloadManagerState {
         id: u64,
         downloaded: u64,
         part_downloaded: Option<Vec<u64>>,
+        is_reset_event: bool,
+    ) -> ApplyOutcome {
+        self.apply_progress_slice(id, downloaded, part_downloaded.as_deref(), is_reset_event)
+    }
+
+    /// Zero-allocation slice variant of [`apply_progress`]: copies into the
+    /// existing `Vec` buffer and skips marking `parts_dirty` when unchanged.
+    pub(crate) fn apply_progress_slice(
+        &self,
+        id: u64,
+        downloaded: u64,
+        part_downloaded: Option<&[u64]>,
         is_reset_event: bool,
     ) -> ApplyOutcome {
         let mut map = recover_lock(self.inner.lock());
@@ -196,13 +210,16 @@ impl DownloadManagerState {
         if is_reset_event {
             rt.single_reset = true;
             if first_single_reset {
-                rt.part_ranges = vec![(0, rt.total_size)];
+                rt.part_ranges = Arc::from([(0, rt.total_size)]);
             }
         }
         rt.downloaded = downloaded;
         if let Some(parts) = part_downloaded {
-            rt.part_downloaded = parts;
-            rt.parts_dirty = true;
+            if rt.part_downloaded.as_slice() != parts {
+                rt.part_downloaded.clear();
+                rt.part_downloaded.extend_from_slice(parts);
+                rt.parts_dirty = true;
+            }
         }
         ApplyOutcome {
             applied: true,
@@ -223,12 +240,29 @@ impl DownloadManagerState {
     }
 
     /// Overlay live runtime progress onto all items under a single lock.
+    /// Uses `[min_id, max_id]` range filtering and early exit so overlaying a
+    /// handful of active downloads onto 5,000+ historical rows avoids hashing
+    /// every inactive row ID.
     pub(crate) fn overlay_items(&self, items: &mut [DownloadItem]) {
         let map = recover_lock(self.inner.lock());
         if map.is_empty() {
             return;
         }
+        let mut min_id = u64::MAX;
+        let mut max_id = 0u64;
+        for &id in map.keys() {
+            if id < min_id {
+                min_id = id;
+            }
+            if id > max_id {
+                max_id = id;
+            }
+        }
+        let mut remaining = map.len();
         for item in items.iter_mut() {
+            if item.id < min_id || item.id > max_id {
+                continue;
+            }
             let Some(rt) = map.get(&item.id) else {
                 continue;
             };
@@ -252,6 +286,10 @@ impl DownloadManagerState {
                     }
                 }
             }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
         }
     }
 
@@ -268,7 +306,7 @@ impl DownloadManagerState {
         let _gate = recover_lock(self.flush_gate.lock());
 
         #[allow(clippy::type_complexity)]
-        let mut batch: Vec<(u64, u64, Option<Vec<u64>>, Option<Vec<(u64, u64)>>)> = Vec::new();
+        let mut batch: Vec<(u64, u64, Option<Vec<u64>>, Option<Arc<[(u64, u64)]>>)> = Vec::new();
         let mut meta: Vec<(u64, u64, u64, bool)> = Vec::new();
         {
             let map = recover_lock(self.inner.lock());
@@ -285,7 +323,7 @@ impl DownloadManagerState {
                     .as_ref()
                     .is_some_and(|p| !rt.part_ranges.is_empty() && rt.part_ranges.len() == p.len())
                 {
-                    Some(rt.part_ranges.clone())
+                    Some(Arc::clone(&rt.part_ranges))
                 } else {
                     None
                 };
@@ -450,5 +488,98 @@ mod tests {
         // Verify DB has the final value
         let item = db.get_by_id(1).unwrap().unwrap();
         assert_eq!(item.downloaded, 800);
+    }
+
+    #[test]
+    fn apply_progress_slice_reuses_vec_and_skips_dirty_when_unchanged() {
+        let state = test_state();
+        state.register_with_parts(7, 400, Some(Phase::Downloading), vec![(0, 200), (200, 400)]);
+
+        let first = state.apply_progress_slice(7, 150, Some(&[100, 50]), false);
+        assert!(first.applied);
+        let (ptr1, cap1) = {
+            let map = state.inner.lock().unwrap();
+            let rt = map.get(&7).unwrap();
+            assert!(rt.parts_dirty);
+            (rt.part_downloaded.as_ptr(), rt.part_downloaded.capacity())
+        };
+
+        // Mark clean to test whether identical parts avoid flipping dirty.
+        {
+            let mut map = state.inner.lock().unwrap();
+            map.get_mut(&7).unwrap().parts_dirty = false;
+        }
+        state.apply_progress_slice(7, 150, Some(&[100, 50]), false);
+        {
+            let map = state.inner.lock().unwrap();
+            let rt = map.get(&7).unwrap();
+            assert!(!rt.parts_dirty, "unchanged parts must not mark parts_dirty");
+        }
+
+        // Next real update reuses the same backing buffer without reallocating.
+        state.apply_progress_slice(7, 250, Some(&[150, 100]), false);
+        {
+            let map = state.inner.lock().unwrap();
+            let rt = map.get(&7).unwrap();
+            assert!(rt.parts_dirty);
+            assert_eq!(rt.part_downloaded.as_ptr(), ptr1);
+            assert_eq!(rt.part_downloaded.capacity(), cap1);
+            assert_eq!(rt.part_downloaded, vec![150, 100]);
+        }
+    }
+
+    #[test]
+    fn overlay_items_updates_active_rows_across_large_history() {
+        let state = test_state();
+        state.register_with_parts(
+            4998,
+            1000,
+            Some(Phase::Downloading),
+            vec![(0, 500), (500, 1000)],
+        );
+        state.apply_progress_slice(4998, 700, Some(&[400, 300]), false);
+        state.register(2);
+        state.apply_progress_slice(2, 250, Some(&[250]), false);
+
+        let mut items: Vec<DownloadItem> = (1..=5000)
+            .map(|id| DownloadItem {
+                id,
+                total_size: 1000,
+                downloaded: 0,
+                parts: if id == 4998 {
+                    vec![
+                        DownloadPart {
+                            index: 0,
+                            start: 0,
+                            end: 500,
+                            downloaded: 0,
+                            temp_path: String::new(),
+                            status: PartStatus::Pending,
+                            retries: 0,
+                        },
+                        DownloadPart {
+                            index: 1,
+                            start: 500,
+                            end: 1000,
+                            downloaded: 0,
+                            temp_path: String::new(),
+                            status: PartStatus::Pending,
+                            retries: 0,
+                        },
+                    ]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            })
+            .collect();
+
+        state.overlay_items(&mut items);
+        assert_eq!(items[1].downloaded, 250);
+        assert_eq!(items[4997].downloaded, 700);
+        assert_eq!(items[4997].parts[0].downloaded, 400);
+        assert_eq!(items[4997].parts[1].downloaded, 300);
+        assert_eq!(items[0].downloaded, 0);
+        assert_eq!(items[4999].downloaded, 0);
     }
 }

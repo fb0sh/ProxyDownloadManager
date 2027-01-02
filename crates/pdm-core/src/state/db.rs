@@ -1,8 +1,9 @@
 use crate::types::*;
-use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashSet;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const SELECT_ALL_SQL: &str =
     "SELECT id, url, file_name, save_path, total_size, downloaded, status, last_try, \
@@ -74,21 +75,69 @@ const UPDATE_RATE_LIMIT_SQL: &str = "UPDATE downloads SET rate_limit_bps=?1 WHER
 const UPDATE_PROXY_NAME_SQL: &str = "UPDATE downloads SET proxy_name=?1 WHERE id=?2";
 const UPDATE_SOURCE_SQL: &str = "UPDATE downloads SET url=?1, final_url=?2, headers=?3, \
      etag=?4, last_modified=?5, content_type=?6 WHERE id=?7";
+const MARK_QUEUED_SQL: &str = "UPDATE downloads SET status='queued' \
+     WHERE id=?1 AND status IN ('downloading','connecting')";
+const MARK_DOWNLOADING_SQL: &str = "UPDATE downloads SET status='downloading', last_try=?1 \
+     WHERE id=?2 AND status IN ('queued','connecting','retrying')";
+const SELECT_URL_AND_FILENAME_SQL: &str = "SELECT url, file_name FROM downloads WHERE id=?1";
 
 const DELETE_SQL: &str = "DELETE FROM downloads WHERE id=?1";
 
 const MAX_ID_SQL: &str = "SELECT COALESCE(MAX(id), 0) FROM downloads";
 
+#[inline]
 fn row_get_str(row: &rusqlite::Row, idx: usize) -> String {
-    row.get::<_, String>(idx).unwrap_or_default()
+    match row.get_ref(idx) {
+        Ok(rusqlite::types::ValueRef::Text(bytes)) if !bytes.is_empty() => {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+        _ => String::new(),
+    }
+}
+
+#[inline]
+fn serialize_parts_cow(parts: &[DownloadPart]) -> PdmResult<Cow<'static, str>> {
+    if parts.is_empty() {
+        Ok(Cow::Borrowed("[]"))
+    } else {
+        serde_json::to_string(parts)
+            .map(Cow::Owned)
+            .map_err(PdmError::from)
+    }
+}
+
+#[inline]
+fn serialize_headers_cow(headers: &HashMap<String, String>) -> Cow<'static, str> {
+    if headers.is_empty() {
+        Cow::Borrowed("{}")
+    } else {
+        serde_json::to_string(headers)
+            .map(Cow::Owned)
+            .unwrap_or_else(|_| Cow::Borrowed("{}"))
+    }
 }
 
 fn row_to_item(row: &rusqlite::Row) -> rusqlite::Result<DownloadItem> {
-    let status_str: String = row.get(6)?;
-    let parts_str: String = row.get(11)?;
+    let status_str = row.get_ref(6)?.as_str()?;
+    let parts_str = row.get_ref(11)?.as_str()?;
     let resumable: Option<i32> = row.get(12)?;
-    let headers_str: String = row.get(13).unwrap_or_else(|_| "{}".into());
+    let headers_str = row
+        .get_ref(13)
+        .ok()
+        .and_then(|v| v.as_str().ok())
+        .unwrap_or("");
     let http_status: Option<i64> = row.get::<_, Option<i64>>(21).unwrap_or(None);
+
+    let parts = if parts_str.is_empty() || parts_str == "[]" {
+        Vec::new()
+    } else {
+        serde_json::from_str(parts_str).unwrap_or_default()
+    };
+    let headers = if headers_str.is_empty() || headers_str == "{}" {
+        HashMap::new()
+    } else {
+        serde_json::from_str(headers_str).unwrap_or_default()
+    };
 
     Ok(DownloadItem {
         id: row.get(0)?,
@@ -97,14 +146,14 @@ fn row_to_item(row: &rusqlite::Row) -> rusqlite::Result<DownloadItem> {
         save_path: row.get(3)?,
         total_size: row.get(4)?,
         downloaded: row.get(5)?,
-        status: parse_status(&status_str),
-        last_try: row.get(7)?,
+        status: parse_status(status_str),
+        last_try: row_get_str(row, 7),
         created_at: row.get(8)?,
-        proxy_name: row.get(9)?,
+        proxy_name: row_get_str(row, 9),
         connections: row.get(10)?,
-        parts: serde_json::from_str(&parts_str).unwrap_or_default(),
+        parts,
         resumable: resumable.map(|v| v != 0),
-        headers: serde_json::from_str(&headers_str).unwrap_or_default(),
+        headers,
         final_url: row_get_str(row, 14),
         content_type: row_get_str(row, 15),
         etag: row_get_str(row, 16),
@@ -118,34 +167,62 @@ fn row_to_item(row: &rusqlite::Row) -> rusqlite::Result<DownloadItem> {
     })
 }
 
-fn build_parts_from_ranges(
-    ranges: &[(u64, u64)],
-    part_downloaded: &[u64],
-) -> Vec<crate::types::DownloadPart> {
-    ranges
-        .iter()
-        .zip(part_downloaded.iter())
-        .enumerate()
-        .map(|(i, (&(start, end), &d))| {
-            let len = end.saturating_sub(start);
-            let status = if d >= len && len > 0 {
-                crate::types::PartStatus::Completed
+/// Zero-intermediate-`Vec` serializer producing byte-identical JSON to
+/// `Vec<DownloadPart>` directly from cached `(start, end)` ranges and per-part
+/// downloaded counts.
+#[derive(serde::Serialize)]
+struct DownloadPartRef {
+    index: u32,
+    start: u64,
+    end: u64,
+    downloaded: u64,
+    temp_path: &'static str,
+    status: &'static str,
+    retries: u32,
+}
+
+struct PartsFromRanges<'a> {
+    ranges: &'a [(u64, u64)],
+    downloaded: &'a [u64],
+}
+
+impl serde::Serialize for PartsFromRanges<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let len = self.ranges.len().min(self.downloaded.len());
+        let mut seq = serializer.serialize_seq(Some(len))?;
+        for (i, (&(start, end), &d)) in self.ranges.iter().zip(self.downloaded.iter()).enumerate() {
+            let part_len = end.saturating_sub(start);
+            let status = if d >= part_len && part_len > 0 {
+                "completed"
             } else if d > 0 {
-                crate::types::PartStatus::Downloading
+                "downloading"
             } else {
-                crate::types::PartStatus::Pending
+                "pending"
             };
-            crate::types::DownloadPart {
+            seq.serialize_element(&DownloadPartRef {
                 index: i as u32,
                 start,
                 end,
                 downloaded: d,
-                temp_path: String::new(),
+                temp_path: "",
                 status,
                 retries: 0,
-            }
-        })
-        .collect()
+            })?;
+        }
+        seq.end()
+    }
+}
+
+fn serialize_parts_from_ranges(
+    ranges: &[(u64, u64)],
+    part_downloaded: &[u64],
+) -> PdmResult<String> {
+    serde_json::to_string(&PartsFromRanges {
+        ranges,
+        downloaded: part_downloaded,
+    })
+    .map_err(PdmError::from)
 }
 
 fn flush_one_progress(
@@ -163,12 +240,12 @@ fn flush_one_progress(
             .map_err(PdmError::from)?;
         return Ok(());
     };
-    // Fast path: when runtime already cached the immutable part ranges, build
-    // the JSON directly in memory — zero SQLite SELECT and zero JSON parse.
-    let parts = if let Some(ranges) =
+    // Fast path: when runtime already cached the immutable part ranges, serialize
+    // the JSON directly in memory — zero SQLite SELECT, zero JSON parse, zero Vec<DownloadPart>.
+    let parts_str = if let Some(ranges) =
         cached_ranges.filter(|r| !r.is_empty() && r.len() == part_downloaded.len())
     {
-        build_parts_from_ranges(ranges, part_downloaded)
+        serialize_parts_from_ranges(ranges, part_downloaded)?
     } else {
         let row: Option<(String, u64)> = {
             let mut stmt = conn
@@ -178,11 +255,15 @@ fn flush_one_progress(
                 .optional()
                 .map_err(PdmError::from)?
         };
-        let Some((parts_str, total_size)) = row else {
+        let Some((parts_json, total_size)) = row else {
             return Ok(());
         };
         let mut parts: Vec<crate::types::DownloadPart> =
-            serde_json::from_str(&parts_str).unwrap_or_default();
+            if parts_json.is_empty() || parts_json == "[]" {
+                Vec::new()
+            } else {
+                serde_json::from_str(&parts_json).unwrap_or_default()
+            };
         if parts.is_empty() && !part_downloaded.is_empty() {
             parts = vec![crate::types::DownloadPart {
                 index: 0,
@@ -206,9 +287,8 @@ fn flush_one_progress(
                 }
             }
         }
-        parts
+        serde_json::to_string(&parts).map_err(PdmError::from)?
     };
-    let parts_str = serde_json::to_string(&parts).map_err(PdmError::from)?;
     let mut stmt = conn
         .prepare_cached(FLUSH_PARTS_SQL)
         .map_err(PdmError::from)?;
@@ -219,6 +299,9 @@ fn flush_one_progress(
 
 pub struct Db {
     conn: Mutex<Connection>,
+    /// Dedicated WAL read-only connection so UI queries (`list_downloads`,
+    /// `get_by_id`) never block behind background `flush_progress_batch` writes.
+    read_conn: Option<Mutex<Connection>>,
 }
 
 impl Db {
@@ -241,19 +324,43 @@ impl Db {
             std::fs::create_dir_all(parent).map_err(PdmError::from)?;
         }
         let conn = Connection::open(path).map_err(PdmError::from)?;
-        let db = Db {
-            conn: Mutex::new(conn),
+        let wal_active = Self::init_conn(&conn)?;
+        let read_conn = if wal_active && path != std::path::Path::new(":memory:") {
+            Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .ok()
+            .and_then(|rc| {
+                rc.execute_batch(
+                    "PRAGMA busy_timeout=5000;
+                     PRAGMA query_only=ON;
+                     PRAGMA temp_store=MEMORY;
+                     PRAGMA cache_size=-16000;
+                     PRAGMA mmap_size=67108864;",
+                )
+                .ok()
+                .map(|()| Mutex::new(rc))
+            })
+        } else {
+            None
         };
-        db.init()?;
-        Ok(db)
+        Ok(Db {
+            conn: Mutex::new(conn),
+            read_conn,
+        })
     }
 
-    fn init(&self) -> PdmResult<()> {
-        let conn = self.conn.lock().map_err(PdmError::from)?;
+    fn init_conn(conn: &Connection) -> PdmResult<bool> {
+        // Set busy_timeout BEFORE switching journal_mode so concurrent startup
+        // opens wait instead of failing immediately with SQLITE_BUSY.
+        conn.busy_timeout(std::time::Duration::from_millis(5000))
+            .map_err(PdmError::from)?;
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
+            .unwrap_or_default();
         conn.execute_batch(
-            "PRAGMA busy_timeout=5000;
-             PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
+            "PRAGMA synchronous=NORMAL;
              PRAGMA temp_store=MEMORY;
              PRAGMA cache_size=-16000;
              PRAGMA mmap_size=67108864;
@@ -275,14 +382,22 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_downloads_status ON downloads(status);",
         )
         .map_err(PdmError::from)?;
-        migrate_columns(&conn)?;
-        Ok(())
+        migrate_columns(conn)?;
+        Ok(journal_mode.eq_ignore_ascii_case("wal"))
+    }
+
+    #[inline]
+    fn read_conn(&self) -> PdmResult<std::sync::MutexGuard<'_, Connection>> {
+        match self.read_conn {
+            Some(ref rc) => rc.lock().map_err(PdmError::from),
+            None => self.conn.lock().map_err(PdmError::from),
+        }
     }
 
     /// Return the maximum download ID in the database, or 0 if empty.
     /// Used to initialize the worker pool's ID counter across restarts.
     pub fn max_id(&self) -> PdmResult<u64> {
-        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn.prepare_cached(MAX_ID_SQL).map_err(PdmError::from)?;
         let max: u64 = stmt
             .query_row([], |row| row.get(0))
@@ -291,7 +406,7 @@ impl Db {
     }
 
     pub fn list_downloads(&self) -> PdmResult<Vec<DownloadItem>> {
-        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn
             .prepare_cached(SELECT_ALL_SQL)
             .map_err(PdmError::from)?;
@@ -308,7 +423,7 @@ impl Db {
     /// Targeted query for startup recovery: only live rows instead of scanning
     /// the entire historical table.
     pub fn list_live_downloads(&self) -> PdmResult<Vec<DownloadItem>> {
-        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn
             .prepare_cached(SELECT_LIVE_SQL)
             .map_err(PdmError::from)?;
@@ -322,7 +437,7 @@ impl Db {
 
     /// Targeted query for active/queued/paused duplicate URL detection.
     pub fn find_active_duplicate_url(&self, url: &str) -> PdmResult<Option<u64>> {
-        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn
             .prepare_cached(SELECT_ACTIVE_DUPLICATE_URL_SQL)
             .map_err(PdmError::from)?;
@@ -333,7 +448,7 @@ impl Db {
 
     /// Return all `save_path`s currently claimed by live, queued, or paused downloads.
     pub fn list_reserved_save_paths(&self) -> PdmResult<HashSet<String>> {
-        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn
             .prepare_cached(SELECT_RESERVED_PATHS_SQL)
             .map_err(PdmError::from)?;
@@ -347,10 +462,23 @@ impl Db {
         Ok(set)
     }
 
+    /// Lightweight metadata lookup for completion/error events without
+    /// deserializing `parts` or `headers` JSON.
+    pub(crate) fn get_url_and_filename(&self, id: u64) -> PdmResult<Option<(String, String)>> {
+        let conn = self.read_conn()?;
+        let mut stmt = conn
+            .prepare_cached(SELECT_URL_AND_FILENAME_SQL)
+            .map_err(PdmError::from)?;
+        stmt.query_row(params![id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(PdmError::from)
+    }
+
     pub fn insert_download(&self, item: &DownloadItem) -> PdmResult<()> {
+        let parts_str = serialize_parts_cow(&item.parts)?;
+        let headers_str = serialize_headers_cow(&item.headers);
+        let status = status_to_string(&item.status);
         let conn = self.conn.lock().map_err(PdmError::from)?;
-        let parts_str = serde_json::to_string(&item.parts).map_err(PdmError::from)?;
-        let headers_str = serde_json::to_string(&item.headers).unwrap_or_else(|_| "{}".into());
         let mut stmt = conn.prepare_cached(INSERT_SQL).map_err(PdmError::from)?;
         stmt.execute(params![
             item.id,
@@ -359,14 +487,14 @@ impl Db {
             item.save_path,
             item.total_size,
             item.downloaded,
-            status_to_string(&item.status),
+            status.as_ref(),
             item.last_try,
             item.created_at,
             item.proxy_name,
             item.connections,
-            parts_str,
+            parts_str.as_ref(),
             item.resumable.map(|v| if v { 1 } else { 0 }),
-            headers_str,
+            headers_str.as_ref(),
             item.final_url,
             item.content_type,
             item.etag,
@@ -383,7 +511,7 @@ impl Db {
     }
 
     pub fn get_by_id(&self, id: u64) -> PdmResult<Option<DownloadItem>> {
-        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let conn = self.read_conn()?;
         let mut stmt = conn
             .prepare_cached(SELECT_BY_ID_SQL)
             .map_err(PdmError::from)?;
@@ -426,24 +554,111 @@ impl Db {
     }
 
     /// Flush a batch of active downloads with runtime-cached part ranges so
-    /// SQLite only executes `UPDATE` (skipping `SELECT` + JSON parse per row).
+    /// SQLite only executes `UPDATE` (skipping `SELECT` + JSON parse per row)
+    /// and JSON serialization happens OUTSIDE the SQLite write lock/transaction.
     #[allow(clippy::type_complexity)]
     pub(crate) fn flush_progress_batch_with_ranges(
         &self,
-        entries: &[(u64, u64, Option<Vec<u64>>, Option<Vec<(u64, u64)>>)],
+        entries: &[(u64, u64, Option<Vec<u64>>, Option<Arc<[(u64, u64)]>>)],
     ) -> PdmResult<usize> {
         if entries.is_empty() {
             return Ok(0);
         }
+        enum PreparedFlush<'a> {
+            DownloadedOnly {
+                id: u64,
+                downloaded: u64,
+            },
+            PreSerialized {
+                id: u64,
+                downloaded: u64,
+                parts_json: String,
+            },
+            FallbackSelect {
+                id: u64,
+                downloaded: u64,
+                parts: &'a [u64],
+            },
+        }
+        let mut prepared = Vec::with_capacity(entries.len());
+        for (id, downloaded, parts, ranges) in entries {
+            match (parts.as_deref(), ranges.as_deref()) {
+                (None, _) => prepared.push(PreparedFlush::DownloadedOnly {
+                    id: *id,
+                    downloaded: *downloaded,
+                }),
+                (Some(p), Some(r)) if !r.is_empty() && r.len() == p.len() => {
+                    let parts_json = serialize_parts_from_ranges(r, p)?;
+                    prepared.push(PreparedFlush::PreSerialized {
+                        id: *id,
+                        downloaded: *downloaded,
+                        parts_json,
+                    });
+                }
+                (Some(p), _) => prepared.push(PreparedFlush::FallbackSelect {
+                    id: *id,
+                    downloaded: *downloaded,
+                    parts: p,
+                }),
+            }
+        }
+
         let mut conn = self.conn.lock().map_err(PdmError::from)?;
         let tx = conn.transaction().map_err(PdmError::from)?;
         let mut flushed = 0usize;
-        for (id, downloaded, parts, ranges) in entries {
-            flush_one_progress(&tx, *id, *downloaded, parts.as_deref(), ranges.as_deref())?;
+        for entry in prepared {
+            match entry {
+                PreparedFlush::DownloadedOnly { id, downloaded } => {
+                    let mut stmt = tx
+                        .prepare_cached(FLUSH_DOWNLOADED_SQL)
+                        .map_err(PdmError::from)?;
+                    stmt.execute(params![downloaded, id])
+                        .map_err(PdmError::from)?;
+                }
+                PreparedFlush::PreSerialized {
+                    id,
+                    downloaded,
+                    parts_json,
+                } => {
+                    let mut stmt = tx.prepare_cached(FLUSH_PARTS_SQL).map_err(PdmError::from)?;
+                    stmt.execute(params![downloaded, parts_json, id])
+                        .map_err(PdmError::from)?;
+                }
+                PreparedFlush::FallbackSelect {
+                    id,
+                    downloaded,
+                    parts,
+                } => {
+                    flush_one_progress(&tx, id, downloaded, Some(parts), None)?;
+                }
+            }
             flushed += 1;
         }
         tx.commit().map_err(PdmError::from)?;
         Ok(flushed)
+    }
+
+    /// Targeted transition from `downloading`/`connecting` → `queued` without
+    /// deserializing or re-serializing `parts`/`headers`.
+    pub(crate) fn mark_queued_if_starting(&self, id: u64) -> PdmResult<()> {
+        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let mut stmt = conn
+            .prepare_cached(MARK_QUEUED_SQL)
+            .map_err(PdmError::from)?;
+        stmt.execute(params![id]).map_err(PdmError::from)?;
+        Ok(())
+    }
+
+    /// Targeted transition from `queued`/`connecting`/`retrying` → `downloading`
+    /// with `last_try` updated, avoiding full-row JSON roundtrip.
+    pub(crate) fn mark_downloading_if_starting(&self, id: u64, last_try: &str) -> PdmResult<()> {
+        let conn = self.conn.lock().map_err(PdmError::from)?;
+        let mut stmt = conn
+            .prepare_cached(MARK_DOWNLOADING_SQL)
+            .map_err(PdmError::from)?;
+        stmt.execute(params![last_try, id])
+            .map_err(PdmError::from)?;
+        Ok(())
     }
 
     /// Targeted single-column update (avoids full-row JSON roundtrip and never
@@ -505,8 +720,8 @@ impl Db {
         last_modified: &str,
         content_type: &str,
     ) -> PdmResult<()> {
+        let headers_str = serialize_headers_cow(headers);
         let conn = self.conn.lock().map_err(PdmError::from)?;
-        let headers_str = serde_json::to_string(headers).unwrap_or_else(|_| "{}".into());
         let mut stmt = conn
             .prepare_cached(UPDATE_SOURCE_SQL)
             .map_err(PdmError::from)?;
@@ -514,7 +729,7 @@ impl Db {
             .execute(params![
                 url,
                 final_url,
-                headers_str,
+                headers_str.as_ref(),
                 etag,
                 last_modified,
                 content_type,
@@ -542,11 +757,12 @@ impl Db {
 
     /// Targeted status update for phase changes on live rows without deserializing parts/headers.
     pub fn update_status_if_live(&self, id: u64, status: &DownloadStatus) -> PdmResult<()> {
+        let status_str = status_to_string(status);
         let conn = self.conn.lock().map_err(PdmError::from)?;
         let mut stmt = conn
             .prepare_cached(UPDATE_STATUS_IF_LIVE_SQL)
             .map_err(PdmError::from)?;
-        stmt.execute(params![status_to_string(status), id])
+        stmt.execute(params![status_str.as_ref(), id])
             .map_err(PdmError::from)?;
         Ok(())
     }
@@ -595,9 +811,10 @@ impl Db {
     }
 
     pub fn update_download(&self, item: &DownloadItem) -> PdmResult<()> {
+        let parts_str = serialize_parts_cow(&item.parts)?;
+        let headers_str = serialize_headers_cow(&item.headers);
+        let status = status_to_string(&item.status);
         let conn = self.conn.lock().map_err(PdmError::from)?;
-        let parts_str = serde_json::to_string(&item.parts).map_err(PdmError::from)?;
-        let headers_str = serde_json::to_string(&item.headers).unwrap_or_else(|_| "{}".into());
         let mut stmt = conn.prepare_cached(UPDATE_SQL).map_err(PdmError::from)?;
         stmt.execute(params![
             item.url,
@@ -605,14 +822,14 @@ impl Db {
             item.save_path,
             item.total_size,
             item.downloaded,
-            status_to_string(&item.status),
+            status.as_ref(),
             item.last_try,
             item.created_at,
             item.proxy_name,
             item.connections,
-            parts_str,
+            parts_str.as_ref(),
             item.resumable.map(|v| if v { 1 } else { 0 }),
-            headers_str,
+            headers_str.as_ref(),
             item.final_url,
             item.content_type,
             item.etag,
@@ -653,16 +870,16 @@ fn parse_status(s: &str) -> DownloadStatus {
     }
 }
 
-fn status_to_string(s: &DownloadStatus) -> String {
+fn status_to_string(s: &DownloadStatus) -> Cow<'static, str> {
     match s {
-        DownloadStatus::Downloading => "downloading".to_string(),
-        DownloadStatus::Paused => "paused".to_string(),
-        DownloadStatus::Completed => "completed".to_string(),
-        DownloadStatus::Failed(msg) => format!("failed:{}", msg),
-        DownloadStatus::Queued => "queued".to_string(),
-        DownloadStatus::Connecting => "connecting".to_string(),
-        DownloadStatus::Retrying => "retrying".to_string(),
-        DownloadStatus::Merging => "merging".to_string(),
+        DownloadStatus::Downloading => Cow::Borrowed("downloading"),
+        DownloadStatus::Paused => Cow::Borrowed("paused"),
+        DownloadStatus::Completed => Cow::Borrowed("completed"),
+        DownloadStatus::Failed(msg) => Cow::Owned(format!("failed:{}", msg)),
+        DownloadStatus::Queued => Cow::Borrowed("queued"),
+        DownloadStatus::Connecting => Cow::Borrowed("connecting"),
+        DownloadStatus::Retrying => Cow::Borrowed("retrying"),
+        DownloadStatus::Merging => Cow::Borrowed("merging"),
     }
 }
 
@@ -898,8 +1115,9 @@ mod tests {
         assert_eq!(got.parts[0].downloaded, 450);
 
         // Cached-range batch flush writes exact parts without SELECT/parse.
+        let ranges: Arc<[(u64, u64)]> = Arc::from([(0, 1000)]);
         let flushed2 = db
-            .flush_progress_batch_with_ranges(&[(1, 900, Some(vec![900]), Some(vec![(0, 1000)]))])
+            .flush_progress_batch_with_ranges(&[(1, 900, Some(vec![900]), Some(ranges))])
             .unwrap();
         assert_eq!(flushed2, 1);
         let got2 = db.get_by_id(1).unwrap().unwrap();
@@ -939,5 +1157,135 @@ mod tests {
             db.update_proxy_name(999, "p"),
             Err(PdmError::NotFound(999))
         ));
+    }
+
+    #[test]
+    fn parts_from_ranges_json_matches_download_part_vec_byte_for_byte() {
+        let ranges = [(0u64, 500u64), (500, 1000), (1000, 1500)];
+        let downloaded = [500u64, 250, 0];
+        let expected: Vec<DownloadPart> = vec![
+            DownloadPart {
+                index: 0,
+                start: 0,
+                end: 500,
+                downloaded: 500,
+                temp_path: String::new(),
+                status: PartStatus::Completed,
+                retries: 0,
+            },
+            DownloadPart {
+                index: 1,
+                start: 500,
+                end: 1000,
+                downloaded: 250,
+                temp_path: String::new(),
+                status: PartStatus::Downloading,
+                retries: 0,
+            },
+            DownloadPart {
+                index: 2,
+                start: 1000,
+                end: 1500,
+                downloaded: 0,
+                temp_path: String::new(),
+                status: PartStatus::Pending,
+                retries: 0,
+            },
+        ];
+        assert_eq!(
+            serialize_parts_from_ranges(&ranges, &downloaded).unwrap(),
+            serde_json::to_string(&expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn large_history_5000_rows_list_and_concurrent_wal_reads_during_flush() {
+        let db = Arc::new(test_db());
+        assert!(
+            db.read_conn.is_some(),
+            "file-backed WAL db should open a dedicated read-only connection"
+        );
+        {
+            let mut conn = db.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            let mut stmt = tx.prepare_cached(INSERT_SQL).unwrap();
+            for id in 1..=5000u64 {
+                let status = if id == 5000 {
+                    "downloading"
+                } else {
+                    "completed"
+                };
+                let parts = if id == 5000 {
+                    r#"[{"index":0,"start":0,"end":1000,"downloaded":0,"temp_path":"","status":"pending","retries":0}]"#
+                } else {
+                    "[]"
+                };
+                stmt.execute(params![
+                    id,
+                    format!("https://example.com/file{id}.bin"),
+                    format!("file{id}.bin"),
+                    format!("/tmp/file{id}.bin"),
+                    1000u64,
+                    if id == 5000 { 0u64 } else { 1000u64 },
+                    status,
+                    "",
+                    "1700000000",
+                    "",
+                    4u32,
+                    parts,
+                    Some(1i32),
+                    "{}",
+                    "",
+                    "",
+                    "",
+                    "",
+                    0u64,
+                    "",
+                    "",
+                    Option::<i64>::None,
+                    0u32,
+                    "",
+                ])
+                .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+
+        let db_writer = Arc::clone(&db);
+        let writer = std::thread::spawn(move || {
+            let ranges: Arc<[(u64, u64)]> = Arc::from([(0, 1000)]);
+            for step in 1..=40u64 {
+                let d = step * 25;
+                db_writer
+                    .flush_progress_batch_with_ranges(&[(
+                        5000,
+                        d,
+                        Some(vec![d]),
+                        Some(Arc::clone(&ranges)),
+                    )])
+                    .unwrap();
+            }
+        });
+
+        // Concurrent readers query full 5,000-row table and single-row lookups
+        // while the writer flushes batches in WAL mode.
+        let started = std::time::Instant::now();
+        let rows = db.list_downloads().unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(rows.len(), 5000);
+        assert!(rows[0].parts.is_empty());
+        assert!(rows[0].headers.is_empty());
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "5,000-row list_downloads took too long: {elapsed:?}"
+        );
+        let meta = db.get_url_and_filename(5000).unwrap().unwrap();
+        assert_eq!(meta.1, "file5000.bin");
+
+        writer.join().unwrap();
+        let final_item = db.get_by_id(5000).unwrap().unwrap();
+        assert_eq!(final_item.downloaded, 1000);
+        assert!(matches!(final_item.parts[0].status, PartStatus::Completed));
     }
 }

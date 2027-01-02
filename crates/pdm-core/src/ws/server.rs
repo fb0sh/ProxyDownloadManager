@@ -18,115 +18,100 @@ use crate::types::{DownloadAck, Event, PendingDownloadRequest};
 /// 3. Direct `PendingDownloadRequest` JSON
 /// 4. Raw URL text
 pub fn parse_message(text: &str) -> PendingDownloadRequest {
-    if let Ok(mut req) = serde_json::from_str::<PendingDownloadRequest>(text) {
-        // Explicit protocol actions (add / claim / ping) must keep their parsed
-        // action even when url is empty so empty-URL `add` / `claim` frames are
-        // rejected instead of falling back to treating raw JSON as a URL.
-        if !req.url.is_empty()
-            || req.action.eq_ignore_ascii_case("add")
-            || req.action.eq_ignore_ascii_case("claim")
-            || req.action.eq_ignore_ascii_case("ping")
-        {
-            if !req.url.is_empty() {
-                req.headers = filter_headers(&req.headers);
-            }
-            if req.connections == 0 && text.contains("\"connections\"") {
-                // explicit 0 = Auto; keep it
-            }
-            return req;
+    // Fast path: raw URL text never starts with '{', avoiding two failed JSON
+    // deserialization attempts per plain-URL message.
+    if text.trim_start().starts_with('{') {
+        #[derive(serde::Deserialize)]
+        struct Incoming {
+            #[serde(default)]
+            protocol_version: u32,
+            #[serde(default)]
+            request_id: String,
+            #[serde(default)]
+            action: String,
+            #[serde(default)]
+            url: String,
+            #[serde(default)]
+            final_url: String,
+            #[serde(default)]
+            filename: String,
+            #[serde(default)]
+            method: String,
+            #[serde(default)]
+            referrer: String,
+            #[serde(default)]
+            user_agent: String,
+            #[serde(default)]
+            cookies: String,
+            #[serde(default)]
+            headers: HashMap<String, String>,
+            #[serde(default)]
+            tab_url: String,
+            #[serde(default)]
+            content_type: String,
+            #[serde(default)]
+            content_length: u64,
+            #[serde(default)]
+            proxy_name: String,
+            #[serde(default)]
+            connections: Option<u32>,
         }
-    }
 
-    #[derive(serde::Deserialize)]
-    struct Incoming {
-        #[serde(default)]
-        protocol_version: u32,
-        #[serde(default)]
-        request_id: String,
-        #[serde(default)]
-        action: String,
-        #[serde(default)]
-        url: String,
-        #[serde(default)]
-        final_url: String,
-        #[serde(default)]
-        filename: String,
-        #[serde(default)]
-        method: String,
-        #[serde(default)]
-        referrer: String,
-        #[serde(default)]
-        user_agent: String,
-        #[serde(default)]
-        cookies: String,
-        #[serde(default)]
-        headers: std::collections::HashMap<String, String>,
-        #[serde(default)]
-        tab_url: String,
-        #[serde(default)]
-        content_type: String,
-        #[serde(default)]
-        content_length: u64,
-        #[serde(default)]
-        proxy_name: String,
-        connections: Option<u32>,
-    }
-
-    serde_json::from_str::<Incoming>(text)
-        .ok()
-        .filter(|i| {
-            !i.url.is_empty()
+        if let Ok(i) = serde_json::from_str::<Incoming>(text) {
+            // Explicit protocol actions (add / claim / ping) must keep their parsed
+            // action even when url is empty so empty-URL `add` / `claim` frames are
+            // rejected instead of falling back to treating raw JSON as a URL.
+            if !i.url.is_empty()
                 || i.action.eq_ignore_ascii_case("add")
                 || i.action.eq_ignore_ascii_case("claim")
                 || i.action.eq_ignore_ascii_case("ping")
-        })
-        .map(|i| PendingDownloadRequest {
-            protocol_version: if i.protocol_version == 0 {
-                1
-            } else {
-                i.protocol_version
-            },
-            request_id: i.request_id,
-            action: i.action,
-            headers: if !i.url.is_empty() {
-                filter_headers(&i.headers)
-            } else {
-                HashMap::new()
-            },
-            url: i.url,
-            final_url: i.final_url,
-            filename: i.filename,
-            method: i.method,
-            referrer: i.referrer,
-            user_agent: i.user_agent,
-            cookies: i.cookies,
-            tab_url: i.tab_url,
-            content_type: i.content_type,
-            content_length: i.content_length,
-            proxy_name: i.proxy_name,
-            connections: i.connections.unwrap_or(0),
-        })
-        .unwrap_or_else(|| {
-            let filename = crate::filename::from_url(text)
-                .unwrap_or_else(|| text.rsplit('/').next().unwrap_or("").to_string());
-            PendingDownloadRequest {
-                protocol_version: 0,
-                url: text.to_string(),
-                filename,
-                connections: 0,
-                ..Default::default()
+            {
+                let headers = if !i.url.is_empty() && !i.headers.is_empty() {
+                    filter_headers(&i.headers)
+                } else {
+                    HashMap::new()
+                };
+                return PendingDownloadRequest {
+                    protocol_version: i.protocol_version,
+                    request_id: i.request_id,
+                    action: i.action,
+                    headers,
+                    url: i.url,
+                    final_url: i.final_url,
+                    filename: i.filename,
+                    method: i.method,
+                    referrer: i.referrer,
+                    user_agent: i.user_agent,
+                    cookies: i.cookies,
+                    tab_url: i.tab_url,
+                    content_type: i.content_type,
+                    content_length: i.content_length,
+                    proxy_name: i.proxy_name,
+                    connections: i.connections.unwrap_or(0),
+                };
             }
-        })
+        }
+    }
+
+    let filename = crate::filename::from_url(text)
+        .unwrap_or_else(|| text.rsplit('/').next().unwrap_or("").to_string());
+    PendingDownloadRequest {
+        protocol_version: 0,
+        url: text.to_string(),
+        filename,
+        connections: 0,
+        ..Default::default()
+    }
 }
 
 /// First frame after the socket is up. The extension shows `version` and
 /// must not treat this frame as a download ACK.
 pub fn desktop_hello() -> String {
-    serde_json::json!({
-        "type": "hello",
-        "version": env!("CARGO_PKG_VERSION"),
-        "protocol_version": 1,
-    })
+    concat!(
+        r#"{"protocol_version":1,"type":"hello","version":""#,
+        env!("CARGO_PKG_VERSION"),
+        r#""}"#
+    )
     .to_string()
 }
 
@@ -216,17 +201,21 @@ fn add_should_forward(request_id: &str) -> bool {
     }
     let mut seen = ADD_SEEN.lock().unwrap_or_else(|poison| poison.into_inner());
     let now = Instant::now();
-    seen.retain(|_, at| now.duration_since(*at) < ADD_SEEN_TTL);
-    if seen.contains_key(request_id) {
-        return false;
+    if let Some(&at) = seen.get(request_id) {
+        if now.duration_since(at) < ADD_SEEN_TTL {
+            return false;
+        }
     }
     if seen.len() >= ADD_SEEN_MAX {
-        if let Some(oldest) = seen
-            .iter()
-            .min_by_key(|(_, at)| *at)
-            .map(|(k, _)| k.clone())
-        {
-            seen.remove(&oldest);
+        seen.retain(|_, at| now.duration_since(*at) < ADD_SEEN_TTL);
+        if seen.len() >= ADD_SEEN_MAX {
+            if let Some(oldest) = seen
+                .iter()
+                .min_by_key(|(_, at)| *at)
+                .map(|(k, _)| k.clone())
+            {
+                seen.remove(&oldest);
+            }
         }
     }
     seen.insert(request_id.to_string(), now);
@@ -340,7 +329,9 @@ impl WsServer {
         let peer = stream.peer_addr().ok();
         log::info!("[WS] New connection from {:?}", peer);
 
-        // Bound handshake so a silent TCP peer cannot leak a worker thread forever.
+        // Disable Nagle's algorithm so small ACK/pong frames never stall on
+        // loopback delayed-ACK timers, and bound handshake/write timeouts.
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(WS_HANDSHAKE_TIMEOUT));
         let _ = stream.set_write_timeout(Some(WS_WRITE_TIMEOUT));
 

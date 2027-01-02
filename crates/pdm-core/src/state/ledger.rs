@@ -183,6 +183,10 @@ impl ProgressLedger {
         self.db.get_by_id(id)
     }
 
+    pub(crate) fn get_url_and_filename(&self, id: u64) -> PdmResult<Option<(String, String)>> {
+        self.db.get_url_and_filename(id)
+    }
+
     /// List rows with live runtime progress overlaid under a single lock, so the
     /// Progress Map and the table stay current between flushes.
     pub fn list_items(&self) -> PdmResult<Vec<DownloadItem>> {
@@ -206,7 +210,7 @@ impl ProgressLedger {
                 downloaded,
                 parts,
                 reset_to_single,
-            } => self.record_progress(id, *downloaded, Some(parts.clone()), *reset_to_single),
+            } => self.record_progress(id, *downloaded, Some(parts.as_slice()), *reset_to_single),
             EventKind::SegmentProgress { done, total, phase } => {
                 self.set_total_if_unknown(id, *total);
                 self.note_phase(id, *phase);
@@ -230,15 +234,7 @@ impl ProgressLedger {
         if self.runtime.is_registered(id) {
             return;
         }
-        if let Ok(Some(mut item)) = self.db.get_by_id(id) {
-            if matches!(
-                item.status,
-                DownloadStatus::Downloading | DownloadStatus::Connecting
-            ) {
-                item.status = DownloadStatus::Queued;
-                let _ = self.db.update_download(&item);
-            }
-        }
+        let _ = self.db.mark_queued_if_starting(id);
     }
 
     /// Initialize runtime for a started download, seeded from the reconciled
@@ -247,7 +243,7 @@ impl ProgressLedger {
     /// actually starting IS the Queued → Downloading transition.
     fn on_started(&self, id: u64) {
         let _guard = self.status_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(Some(mut item)) = self.db.get_by_id(id) {
+        if let Ok(Some(item)) = self.db.get_by_id(id) {
             let part_ranges: Vec<(u64, u64)> = if item.parts.is_empty() {
                 if item.total_size > 0 {
                     vec![(0, item.total_size)]
@@ -267,9 +263,8 @@ impl ProgressLedger {
                 item.status,
                 DownloadStatus::Queued | DownloadStatus::Connecting | DownloadStatus::Retrying
             ) {
-                item.status = DownloadStatus::Downloading;
-                item.last_try = now_str();
-                let _ = self.db.update_download(&item);
+                let last_try = now_str();
+                let _ = self.db.mark_downloading_if_starting(id, &last_try);
             }
             let saved = gob::load_state(id).ok().flatten();
             let basis = reconcile(&item, saved.as_ref());
@@ -290,11 +285,12 @@ impl ProgressLedger {
         &self,
         id: u64,
         downloaded: u64,
-        part_downloaded: Option<Vec<u64>>,
+        part_downloaded: Option<&[u64]>,
         reset_to_single: bool,
     ) {
+        let single_buf = [downloaded];
         let parts = if reset_to_single {
-            Some(part_downloaded.unwrap_or_else(|| vec![downloaded]))
+            Some(part_downloaded.unwrap_or(&single_buf))
         } else {
             part_downloaded
         };
@@ -302,7 +298,7 @@ impl ProgressLedger {
         // single-reset bookkeeping and the value write under one lock.
         let outcome = self
             .runtime
-            .apply_progress(id, downloaded, parts, reset_to_single);
+            .apply_progress_slice(id, downloaded, parts, reset_to_single);
         if outcome.first_single_reset {
             let _ = self.db.reset_parts_to_single(id, downloaded);
             // The Single engine truncated the file and restarted — any prior
@@ -1272,7 +1268,7 @@ mod tests {
         ledger.insert_item(&item).unwrap();
 
         ledger.on_started(70);
-        ledger.record_progress(70, 600, Some(vec![300, 300]), false);
+        ledger.record_progress(70, 600, Some(&[300, 300]), false);
         assert_eq!(ledger.runtime.get_downloaded(70), Some(600));
 
         // Degrade: records invalidated before the truncate.
@@ -1280,15 +1276,15 @@ mod tests {
         assert_eq!(ledger.runtime.get_downloaded(70), Some(0));
 
         // A stale pre-restart event must be dropped, not resurrect 600.
-        ledger.record_progress(70, 600, Some(vec![300, 300]), false);
+        ledger.record_progress(70, 600, Some(&[300, 300]), false);
         assert_eq!(ledger.runtime.get_downloaded(70), Some(0));
 
         // The restart's own reset event clears the gate…
-        ledger.record_progress(70, 0, Some(vec![0]), true);
+        ledger.record_progress(70, 0, Some(&[0]), true);
         assert_eq!(ledger.runtime.get_downloaded(70), Some(0));
 
         // …and the Single engine's real progress flows again.
-        ledger.record_progress(70, 100, Some(vec![100]), true);
+        ledger.record_progress(70, 100, Some(&[100]), true);
         assert_eq!(ledger.runtime.get_downloaded(70), Some(100));
 
         ledger.on_deleted(70).unwrap();
@@ -1336,7 +1332,7 @@ mod tests {
         std::fs::write(&item.save_path, vec![0xABu8; 4321]).unwrap();
         ledger.insert_item(&item).unwrap();
         ledger.on_started(91);
-        ledger.record_progress(91, 4321, Some(vec![4321]), true);
+        ledger.record_progress(91, 4321, Some(&[4321]), true);
 
         ledger.on_completed(91);
         let got = ledger.get_item(91).unwrap().unwrap();

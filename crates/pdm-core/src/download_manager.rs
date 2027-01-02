@@ -86,18 +86,23 @@ impl DownloadManager {
                 CoreEvent::DownloadStarted(id)
             }
             EventKind::DownloadCompleted => {
-                let item = self.ledger.get_item(id).ok().flatten();
-                let url_info = item
+                let meta = self.ledger.get_url_and_filename(id).ok().flatten();
+                let url_info = meta
                     .as_ref()
-                    .map(|i| format!(" url={}", i.url))
+                    .map(|(url, _)| format!(" url={}", url))
                     .unwrap_or_default();
                 self.log_info(&format!("Event: DownloadCompleted id={}{}", id, url_info));
-                let file_name = item.map(|item| item.file_name).unwrap_or_default();
+                let file_name = meta.map(|(_, name)| name).unwrap_or_default();
                 CoreEvent::DownloadCompleted { id, file_name }
             }
             EventKind::DownloadErrored(error) => {
-                let item = self.ledger.get_item(id).ok().flatten();
-                let url = item.map(|item| item.url).unwrap_or_default();
+                let url = self
+                    .ledger
+                    .get_url_and_filename(id)
+                    .ok()
+                    .flatten()
+                    .map(|(url, _)| url)
+                    .unwrap_or_default();
                 self.log_info(&format!(
                     "Event: DownloadErrored id={} url={} err={}",
                     id, url, error
