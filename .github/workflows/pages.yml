@@ -11,6 +11,7 @@ on:
   push:
     branches: [main]
     paths:
+      - "Cargo.toml"
       - "docs/site/**"
       - "docs/screenshots/**"
       - "public/privacy.html"
@@ -48,6 +49,30 @@ jobs:
           cp -r docs/site/. _site/
           cp docs/screenshots/*.png _site/screenshots/
           cp public/privacy.html _site/privacy.html
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          cargo_text = pathlib.Path("Cargo.toml").read_text("utf-8")
+          try:
+              import tomllib
+              version = tomllib.loads(cargo_text)["workspace"]["package"]["version"]
+          except Exception:
+              match = re.search(r'(?ms)^\[workspace\.package\]\s.*?^version\s*=\s*"([^"]+)"', cargo_text)
+              if not match:
+                  sys.exit("Failed to read [workspace.package].version from Cargo.toml")
+              version = match.group(1)
+
+          tag = f"v{version}"
+          html_path = pathlib.Path("_site/index.html")
+          html = html_path.read_text("utf-8")
+          for elem_id in ("header-version", "release-tag-label"):
+              pattern = rf'(<[^>]*\bid="{elem_id}"[^>]*>)([^<]*)(</[^>]+>)'
+              html, count = re.subn(pattern, rf"\g<1>{tag}\g<3>", html, count=1)
+              if count != 1:
+                  sys.exit(f"Failed to inject fallback version into #{elem_id}")
+          html_path.write_text(html, "utf-8")
+          print(f"Injected fallback version {tag} into _site/index.html")
+          PY
           touch _site/.nojekyll
 
       - name: Upload Pages artifact

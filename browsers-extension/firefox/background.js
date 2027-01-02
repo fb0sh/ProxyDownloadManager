@@ -34,16 +34,23 @@ const CLAIM_TIMEOUT_MS = 800;
 const ADD_TIMEOUT_MS = 3000;
 const WS_PING_MS = 20000;
 const WAKE_CONNECT_MS = 450;
+const RECONNECT_BASE_MS = 1500;
+const RECONNECT_MAX_MS = 20000;
 
 let ws = null;
 let reconnectTimer = null;
+let reconnectAttempt = 0;
 let pingTimer = null;
+let awaitingPong = false;
 let sessionSaveTimer = null;
+let statusBroadcastTimer = null;
+let menuGeneration = 0;
 let lastNotRunningNotificationAt = 0;
 let connected = false;
 let downloaderVersion = "";
 const pendingRequests = new Map();
 const openWaiters = new Set();
+const pendingTabPushes = new Map();
 
 const startedAt = Date.now();
 let browserStartedAt = startedAt;
@@ -83,6 +90,16 @@ const sentHeaders = new Map();
 // Entries are read long after the response, when the user clicks Download, so
 // the map is bounded rather than cleaned per request.
 const REQUEST_CTX_MAX = 500;
+const SENT_HEADERS_MAX = 500;
+const SKIP_REQUEST_TYPES = new Set([
+  "stylesheet",
+  "font",
+  "image",
+  "imageset",
+  "ping",
+  "csp_report",
+  "script",
+]);
 const bypassTabs = new Set();
 const passthroughUntil = new Map();
 
@@ -106,13 +123,25 @@ function getSettings() {
   return runtimeSettings;
 }
 
+function safeCall(fn) {
+  try {
+    const res = fn();
+    if (res && typeof res.then === "function") res.catch(() => {});
+  } catch {
+    /* ignore transient extension API errors */
+  }
+}
+
 async function setEnabled(enabled) {
-  runtimeEnabled = !!enabled;
-  await chrome.storage.local.set({ [STORAGE_KEY]: enabled });
-  updateIcon(enabled);
+  await runtimeReady;
+  const next = !!enabled;
+  runtimeEnabled = next;
+  await chrome.storage.local.set({ [STORAGE_KEY]: next });
+  updateIcon(next);
   broadcastStatus();
-  if (enabled) {
+  if (next) {
     createContextMenus();
+    reconnectAttempt = 0;
     connect();
   } else {
     destroyContextMenus();
@@ -122,27 +151,31 @@ async function setEnabled(enabled) {
 
 function updateIcon(enabled) {
   const suffix = enabled ? "" : "_off";
-  chrome.action.setIcon({
-    path: {
-      16: `icons/icon16${suffix}.png`,
-      48: `icons/icon48${suffix}.png`,
-      128: `icons/icon128${suffix}.png`,
-    },
-  });
+  safeCall(() =>
+    chrome.action.setIcon({
+      path: {
+        16: `icons/icon16${suffix}.png`,
+        48: `icons/icon48${suffix}.png`,
+        128: `icons/icon128${suffix}.png`,
+      },
+    }),
+  );
   const title = connected
     ? t("actionConnected")
     : enabled
       ? t("actionOffline")
       : t("actionDisabled");
-  chrome.action.setTitle({ title });
+  safeCall(() => chrome.action.setTitle({ title }));
   if (!enabled) {
-    chrome.action.setBadgeText({ text: "✕" });
-    chrome.action.setBadgeBackgroundColor({ color: "#cf222e" });
+    safeCall(() => chrome.action.setBadgeText({ text: "✕" }));
+    safeCall(() => chrome.action.setBadgeBackgroundColor({ color: "#C2373A" }));
+    safeCall(() => chrome.action.setBadgeTextColor?.({ color: "#FFFFFF" }));
   } else if (!connected) {
-    chrome.action.setBadgeText({ text: "!" });
-    chrome.action.setBadgeBackgroundColor({ color: "#bf8700" });
+    safeCall(() => chrome.action.setBadgeText({ text: "!" }));
+    safeCall(() => chrome.action.setBadgeBackgroundColor({ color: "#9A6200" }));
+    safeCall(() => chrome.action.setBadgeTextColor?.({ color: "#FFFFFF" }));
   } else {
-    chrome.action.setBadgeText({ text: "" });
+    safeCall(() => chrome.action.setBadgeText({ text: "" }));
   }
 }
 
@@ -153,13 +186,20 @@ function settleOpenWaiters(ok) {
 
 function startPing() {
   stopPing();
+  awaitingPong = false;
   pingTimer = setInterval(() => {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      try {
-        ws.send(JSON.stringify({ action: "ping" }));
-      } catch {
-        /* closed between check and send */
-      }
+    const socket = ws;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    if (awaitingPong) {
+      debug("ws ping timeout; reconnecting");
+      handleSocketClosed(socket, true);
+      return;
+    }
+    awaitingPong = true;
+    try {
+      socket.send(JSON.stringify({ action: "ping" }));
+    } catch {
+      handleSocketClosed(socket, true);
     }
   }, WS_PING_MS);
 }
@@ -169,6 +209,7 @@ function stopPing() {
     clearInterval(pingTimer);
     pingTimer = null;
   }
+  awaitingPong = false;
 }
 
 function ensureConnected(timeoutMs = WAKE_CONNECT_MS) {
@@ -176,6 +217,7 @@ function ensureConnected(timeoutMs = WAKE_CONNECT_MS) {
     return Promise.resolve(true);
   }
   if (!runtimeEnabled) return Promise.resolve(false);
+  reconnectAttempt = 0;
   connect();
   if (connected && ws && ws.readyState === WebSocket.OPEN) {
     return Promise.resolve(true);
@@ -209,18 +251,42 @@ function scheduleSessionPersist() {
     for (const [tabId, title] of tabTitles.entries()) {
       titleObj[tabId] = title;
     }
-    chrome.storage.session
-      .set({
+    safeCall(() =>
+      chrome.storage.session.set({
         [SESSION_MEDIA_KEY]: mediaObj,
         [SESSION_TITLES_KEY]: titleObj,
-      })
-      .catch?.(() => {});
+      }),
+    );
   }, 250);
+}
+
+function handleSocketClosed(socket, forceClose = false) {
+  if (ws !== socket) return;
+  stopPing();
+  connected = false;
+  downloaderVersion = "";
+  ws = null;
+  if (forceClose) {
+    try {
+      socket.close();
+    } catch {
+      /* already closing */
+    }
+  }
+  settleOpenWaiters(false);
+  failPending();
+  updateIcon(runtimeEnabled);
+  broadcastStatus();
+  scheduleReconnect();
 }
 
 function connect() {
   if (!runtimeEnabled) return;
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   let socket;
   try {
     socket = new WebSocket(WS_URL);
@@ -233,6 +299,7 @@ function connect() {
   socket.onopen = () => {
     if (ws !== socket) return;
     connected = true;
+    reconnectAttempt = 0;
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -244,6 +311,7 @@ function connect() {
   };
   socket.onmessage = (evt) => {
     if (ws !== socket) return;
+    awaitingPong = false;
     let parsed = null;
     try {
       parsed = JSON.parse(evt.data);
@@ -258,41 +326,25 @@ function connect() {
     }
     settleAck(evt.data);
   };
-  socket.onclose = () => {
-    if (ws !== socket) return;
-    stopPing();
-    connected = false;
-    downloaderVersion = "";
-    ws = null;
-    settleOpenWaiters(false);
-    failPending();
-    updateIcon(runtimeEnabled);
-    broadcastStatus();
-    scheduleReconnect();
-  };
-  socket.onerror = () => {
-    if (ws !== socket) return;
-    stopPing();
-    connected = false;
-    downloaderVersion = "";
-    settleOpenWaiters(false);
-    failPending();
-    ws = null;
-    scheduleReconnect();
-  };
+  socket.onclose = () => handleSocketClosed(socket, false);
+  socket.onerror = () => handleSocketClosed(socket, true);
 }
 
 function scheduleReconnect() {
   if (!runtimeEnabled) return;
   if (reconnectTimer) return;
+  const base = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(2, reconnectAttempt));
+  reconnectAttempt = Math.min(reconnectAttempt + 1, 6);
+  const jitter = Math.floor(Math.random() * 250);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     connect();
-  }, 3000);
+  }, base + jitter);
 }
 
 function disconnect() {
   stopPing();
+  reconnectAttempt = 0;
   settleOpenWaiters(false);
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
@@ -366,15 +418,30 @@ function sendReliable(payload, timeoutMs = ADD_TIMEOUT_MS) {
 }
 
 function createContextMenus() {
+  const gen = ++menuGeneration;
   chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({ id: "dl-link", title: t("menuLink"), contexts: ["link", "video", "audio"] });
-    chrome.contextMenus.create({ id: "dl-page", title: t("menuPage"), contexts: ["page"] });
-    chrome.contextMenus.create({ id: "dl-sel", title: t("menuSel"), contexts: ["selection"] });
+    void chrome.runtime.lastError;
+    if (gen !== menuGeneration || !runtimeEnabled) return;
+    const swallow = () => {
+      void chrome.runtime.lastError;
+    };
+    chrome.contextMenus.create(
+      { id: "dl-link", title: t("menuLink"), contexts: ["link", "video", "audio"] },
+      swallow,
+    );
+    chrome.contextMenus.create({ id: "dl-page", title: t("menuPage"), contexts: ["page"] }, swallow);
+    chrome.contextMenus.create(
+      { id: "dl-sel", title: t("menuSel"), contexts: ["selection"] },
+      swallow,
+    );
   });
 }
 
 function destroyContextMenus() {
-  chrome.contextMenus.removeAll();
+  menuGeneration += 1;
+  chrome.contextMenus.removeAll(() => {
+    void chrome.runtime.lastError;
+  });
 }
 
 async function extractSelectedUrlsFromTab(tab, fallbackText) {
@@ -460,9 +527,19 @@ function resumeBrowserDownload(id) {
   }
 }
 
+function eraseBrowserDownload(id) {
+  try {
+    chrome.downloads.erase({ id }, () => {
+      void chrome.runtime.lastError;
+    });
+  } catch {
+    /* already erased */
+  }
+}
+
 chrome.downloads.onCreated.addListener((item) => {
   const downloadUrl = getDownloadUrl(item);
-  if (isPassthrough(downloadUrl) || isPassthrough(item.url) || isPassthrough(item.finalUrl)) {
+  if (consumePassthrough(downloadUrl, item.url, item.finalUrl)) {
     debug("passthrough", item.id);
     return;
   }
@@ -476,7 +553,7 @@ chrome.downloads.onCreated.addListener((item) => {
     filenameFromUrl(downloadUrl);
   const resolvedSize = item.fileSize > 0 ? item.fileSize : ctx?.totalSize || 0;
   const isHls =
-    /\.m3u8(\?|$)/i.test(downloadUrl) ||
+    /\.m3u8(\?|#|$)/i.test(downloadUrl) ||
     String(ctx?.contentType || "").toLowerCase().includes("mpegurl");
   // Non-Range chunked dynamic streams (`Content-Length` absent/0 AND `Accept-Ranges != bytes`)
   // gain 0% from multi-threading and risk burning one-time export tokens on re-fetch.
@@ -509,9 +586,9 @@ chrome.downloads.onCreated.addListener((item) => {
   }
 
   // MV3 Service Worker wake-up path: if we declined because the SW woke cold
-  // (either `ws` hasn't reconnected yet or `browserStartedAt` hasn't loaded from
-  // `chrome.storage.session`), pause briefly, await `runtimeReady`, re-check
-  // `restored` against the true browser session start time, and take over or resume.
+  // (either `ws` hasn't reconnected yet or `browserStartedAt`/settings haven't
+  // loaded from storage), pause briefly, await `runtimeReady`, re-evaluate the
+  // full decision with loaded settings/bypassNext/restored, and take over or resume.
   const mayNeedColdWakeCheck =
     (decision.reason === "offline" ||
       (decision.reason === "restored" &&
@@ -524,13 +601,24 @@ chrome.downloads.onCreated.addListener((item) => {
     void (async () => {
       await pauseBrowserDownload(item.id);
       await runtimeReady;
-      if (!runtimeEnabled || isRestoredDownloadEvent(item)) {
+      const freshOnce = bypassNext;
+      const freshHeld = activeTabId != null && bypassTabs.has(activeTabId);
+      const postWake = interceptDecision({
+        ...baseInput,
+        enabled: runtimeEnabled,
+        connected: true,
+        settings: runtimeSettings,
+        bypass: freshOnce || freshHeld,
+        restored: isRestoredDownloadEvent(item),
+      });
+      if (!postWake.take) {
+        if (postWake.reason === "bypass" && freshOnce) clearBypassNext();
         resumeBrowserDownload(item.id);
         return;
       }
       const woke = await ensureConnected(WAKE_CONNECT_MS);
       if (woke) {
-        await takeover(item, downloadUrl);
+        await takeover(item, downloadUrl, { wasPaused: true });
       } else {
         resumeBrowserDownload(item.id);
         notifyNotRunning({ allowStartupGrace: true });
@@ -545,22 +633,38 @@ chrome.downloads.onCreated.addListener((item) => {
 
 function clearBypassNext() {
   bypassNext = false;
-  chrome.storage.session?.set?.({ [BYPASS_NEXT_KEY]: false });
+  safeCall(() => chrome.storage.session?.set?.({ [BYPASS_NEXT_KEY]: false }));
+  broadcastStatus();
+}
+
+function prunePassthrough(now) {
+  for (const [key, until] of passthroughUntil.entries()) {
+    if (until < now) passthroughUntil.delete(key);
+  }
 }
 
 function allowPassthrough(url) {
   if (!url) return;
-  passthroughUntil.set(url, Date.now() + 15000);
+  const now = Date.now();
+  if (passthroughUntil.size > 32) prunePassthrough(now);
+  passthroughUntil.set(url, now + 15000);
 }
 
-function isPassthrough(url) {
-  if (!url || !passthroughUntil.has(url)) return false;
-  const until = passthroughUntil.get(url);
-  passthroughUntil.delete(url);
-  return Date.now() <= until;
+function consumePassthrough(...urls) {
+  if (passthroughUntil.size === 0) return false;
+  const now = Date.now();
+  let matched = false;
+  for (const url of urls) {
+    if (!url || !passthroughUntil.has(url)) continue;
+    const until = passthroughUntil.get(url);
+    passthroughUntil.delete(url);
+    if (now <= until) matched = true;
+  }
+  if (passthroughUntil.size > 32) prunePassthrough(now);
+  return matched;
 }
 
-async function takeover(item, downloadUrl) {
+async function takeover(item, downloadUrl, { wasPaused = false } = {}) {
   const started = Date.now();
   const requestId = crypto.randomUUID();
   const ctx = requestCtx.get(downloadUrl) || requestCtx.get(item.url) || {};
@@ -582,6 +686,7 @@ async function takeover(item, downloadUrl) {
   );
   if (!claimed) {
     debug(`claim failed #${item.id}`);
+    if (wasPaused) resumeBrowserDownload(item.id);
     notifyNotRunning({ allowStartupGrace: true });
     return;
   }
@@ -595,6 +700,7 @@ async function takeover(item, downloadUrl) {
   }
   if (state === "in_progress") {
     debug(`cancel did not stop #${item.id}`);
+    if (wasPaused) resumeBrowserDownload(item.id);
     return;
   }
 
@@ -609,7 +715,7 @@ async function takeover(item, downloadUrl) {
     return;
   }
   debug(`full request sent in ${Date.now() - started}ms`);
-  chrome.downloads.erase({ id: item.id });
+  eraseBrowserDownload(item.id);
 }
 
 function downloadState(id) {
@@ -661,7 +767,7 @@ function restoreBrowserDownload(item, url) {
           start(false);
           return;
         }
-        if (!err && downloadId != null) chrome.downloads.erase({ id: item.id });
+        if (!err && downloadId != null) eraseBrowserDownload(item.id);
       });
     } catch {
       /* cancelled entry stays so the user can retry it */
@@ -685,7 +791,7 @@ async function activeTab() {
 }
 
 async function buildFromTab(url, tab) {
-  const cookies = await cookiesFor(url);
+  const cookies = await cookiesFor(url, tab);
   const pageUrl = tab?.url || "";
   const headers = mediaHeaders({ url, pageUrl, cookies, userAgent: navigator.userAgent });
   return buildDownloadRequest({
@@ -701,7 +807,7 @@ async function buildFromTab(url, tab) {
 
 async function buildFromDownload(item, tab, requestId) {
   const url = getDownloadUrl(item);
-  const cookies = await cookiesFor(url);
+  const cookies = await cookiesFor(url, tab);
   const finalCtx = requestCtx.get(url);
   const originCtx = requestCtx.get(item.url);
   const crossOriginRedirect =
@@ -743,7 +849,7 @@ async function buildFromDownload(item, tab, requestId) {
     filename: resolvedName,
     method: item.method || "GET",
     referrer: headers.Referer || pageUrl,
-    tabUrl: tab?.url || "",
+    tabUrl: ctx.pageUrl || tab?.url || "",
     cookies,
     userAgent: navigator.userAgent,
     headers,
@@ -752,10 +858,26 @@ async function buildFromDownload(item, tab, requestId) {
   });
 }
 
-async function cookiesFor(url) {
+async function resolveCookieStoreId(tab) {
+  if (!tab) return undefined;
+  if (tab.cookieStoreId) return tab.cookieStoreId;
+  if (!tab.incognito || !chrome.cookies?.getAllCookieStores) return undefined;
+  try {
+    const stores = await chrome.cookies.getAllCookieStores();
+    const match = stores.find((s) => Array.isArray(s.tabIds) && s.tabIds.includes(tab.id));
+    return match?.id;
+  } catch {
+    return undefined;
+  }
+}
+
+async function cookiesFor(url, tab) {
   if (!chrome.cookies?.getAll) return "";
   try {
-    const list = await chrome.cookies.getAll({ url });
+    const query = { url };
+    const storeId = await resolveCookieStoreId(tab);
+    if (storeId) query.storeId = storeId;
+    const list = await chrome.cookies.getAll(query);
     return list.map((c) => `${c.name}=${c.value}`).join("; ");
   } catch {
     return "";
@@ -774,14 +896,13 @@ function filenameFromUrl(url) {
 
 /** Headers the browser sent for one request, filtered to what we may replay. */
 function onBeforeSendHeaders(details) {
-  if (details.type === "main_frame" && details.frameId === 0 && details.tabId >= 0) {
-    lastTabUrl.set(details.tabId, details.url);
-    if (mediaByTab.delete(details.tabId)) {
-      scheduleSessionPersist();
-      broadcastStatus();
-    }
-  }
+  if (details.method === "OPTIONS" || SKIP_REQUEST_TYPES.has(details.type)) return;
+  sentHeaders.delete(details.requestId);
   sentHeaders.set(details.requestId, filterHeaders(details.requestHeaders || []));
+  if (sentHeaders.size > SENT_HEADERS_MAX) {
+    const oldest = sentHeaders.keys().next().value;
+    if (oldest !== undefined) sentHeaders.delete(oldest);
+  }
 }
 
 /** A request is over: its headers are no longer needed. */
@@ -822,6 +943,13 @@ function upsertMediaForTab(tabId, candidate) {
         mediaDedupKey(m.url, "") === baseKey),
   );
   if (existing) {
+    const prevUrl = existing.url;
+    const prevType = existing.contentType;
+    const prevSize = existing.size || 0;
+    const prevBadge = existing.badge;
+    const prevName = existing.displayName;
+    const prevSuggested = existing.suggestedFilename;
+
     if (type && (!candidate.fromDom || !existing.contentType)) {
       existing.contentType = type;
       existing.key = mediaDedupKey(cleanUrl, type);
@@ -840,7 +968,16 @@ function upsertMediaForTab(tabId, candidate) {
       existing.referrer = candidate.pageUrl;
     }
     refreshMediaLabels(existing, pageTitle);
-    return true;
+    // Avoid churning IPC + panel DOM on repeat 206 range chunks whose visible
+    // metadata is unchanged.
+    return (
+      existing.url !== prevUrl ||
+      existing.contentType !== prevType ||
+      (existing.size || 0) !== prevSize ||
+      existing.badge !== prevBadge ||
+      existing.displayName !== prevName ||
+      existing.suggestedFilename !== prevSuggested
+    );
   }
 
   const entry = refreshMediaLabels(
@@ -870,37 +1007,65 @@ function upsertMediaForTab(tabId, candidate) {
 }
 
 function onHeadersReceived(details) {
+  if (details.method === "OPTIONS" || SKIP_REQUEST_TYPES.has(details.type)) return;
   const headers = {};
   for (const h of details.responseHeaders || []) {
     if (h.name && h.value != null) headers[h.name.toLowerCase()] = h.value;
   }
   const type = (headers["content-type"] || "").split(";")[0].trim();
-  const sizing = parseResponseSizing(details.responseHeaders || []);
-  const cdFilename = parseContentDispositionFilename(headers["content-disposition"] || "");
+  const typeLower = type.toLowerCase();
+  const sizing = parseResponseSizing(headers);
+  const cdHeader = headers["content-disposition"] || "";
+  const cdFilename = parseContentDispositionFilename(cdHeader);
   const statusCode = details.statusCode || 0;
+
+  // Clear sniffed media on genuine main-frame document loads (including F5
+  // and 304 cached reloads), without wiping media when clicking a download link.
+  const isHtmlDocType = typeLower === "text/html" || typeLower === "application/xhtml+xml";
+  const isDocumentNavigation =
+    details.type === "main_frame" &&
+    details.frameId === 0 &&
+    details.tabId >= 0 &&
+    !/\battachment\b/i.test(cdHeader) &&
+    ((statusCode >= 200 && statusCode < 300 && isHtmlDocType) ||
+      (statusCode === 304 && (!typeLower || isHtmlDocType)));
+  if (isDocumentNavigation) {
+    lastTabUrl.set(details.tabId, details.url);
+    tabTitles.delete(details.tabId);
+    if (mediaByTab.delete(details.tabId)) {
+      scheduleSessionPersist();
+      broadcastStatus();
+      pushMediaForTab(details.tabId, true);
+    }
+  }
+
   // `documentUrl` is the frame the request came from — the page a hotlink
   // check compares against. `initiator` only ever carries its origin.
   const pageUrl = details.documentUrl || details.initiator || "";
   const sent = sentHeaders.get(details.requestId) || {};
-  requestCtx.set(details.url, {
-    requestHeaders: sent,
-    contentType: type,
-    contentLength: sizing.contentLength,
-    totalSize: sizing.totalSize,
-    acceptRanges: sizing.acceptRanges,
-    hasContentRange: sizing.hasContentRange,
-    statusCode,
-    filename: cdFilename,
-    pageUrl,
-  });
-  if (requestCtx.size > REQUEST_CTX_MAX) {
-    const oldest = requestCtx.keys().next().value;
-    if (oldest !== undefined) requestCtx.delete(oldest);
+  if (statusCode >= 200 && statusCode < 400 && statusCode !== 204) {
+    requestCtx.delete(details.url);
+    requestCtx.set(details.url, {
+      requestHeaders: sent,
+      contentType: type,
+      contentLength: sizing.contentLength,
+      totalSize: sizing.totalSize,
+      acceptRanges: sizing.acceptRanges,
+      hasContentRange: sizing.hasContentRange,
+      statusCode,
+      filename: cdFilename,
+      pageUrl,
+    });
+    if (requestCtx.size > REQUEST_CTX_MAX) {
+      const oldest = requestCtx.keys().next().value;
+      if (oldest !== undefined) requestCtx.delete(oldest);
+    }
   }
   // requestCtx above is still filled while sniffing is off: interception
   // needs it. Only media detection is what the switch turns off.
   if (!runtimeSniff) return;
-  if (statusCode >= 400) return;
+  if (details.method && details.method !== "GET") return;
+  if (statusCode < 200 || statusCode === 204 || (statusCode >= 300 && statusCode !== 304)) return;
   if (
     shouldSkipMediaUrl(details.url, {
       contentType: type,
@@ -916,7 +1081,7 @@ function onHeadersReceived(details) {
   if (!isMediaResponse({ url: details.url, contentType: type })) return;
   const tabId = details.tabId;
   if (tabId < 0) return;
-  upsertMediaForTab(tabId, {
+  const changed = upsertMediaForTab(tabId, {
     url: details.url,
     rawUrl: details.url,
     contentType: type,
@@ -926,9 +1091,11 @@ function onHeadersReceived(details) {
     pageTitle: tabTitles.get(tabId) || "",
     captured: sent,
   });
-  scheduleSessionPersist();
-  broadcastStatus();
-  pushMediaForTab(tabId);
+  if (changed) {
+    scheduleSessionPersist();
+    broadcastStatus();
+    pushMediaForTab(tabId);
+  }
 }
 
 if (chrome.webRequest?.onBeforeSendHeaders) {
@@ -970,13 +1137,13 @@ chrome.tabs?.onUpdated?.addListener((tabId, changeInfo, tab) => {
       tabTitles.delete(tabId);
       scheduleSessionPersist();
       broadcastStatus();
-      pushMediaForTab(tabId);
+      pushMediaForTab(tabId, true);
     }
   } else if (tab?.url && !lastTabUrl.has(tabId)) {
     lastTabUrl.set(tabId, tab.url);
   }
 
-  if (changeInfo.title) {
+  if (changeInfo.title && changeInfo.title !== tabTitles.get(tabId)) {
     tabTitles.set(tabId, changeInfo.title);
     const list = mediaByTab.get(tabId);
     if (list && list.length > 0) {
@@ -991,37 +1158,70 @@ chrome.tabs?.onUpdated?.addListener((tabId, changeInfo, tab) => {
   }
 });
 
-chrome.tabs?.onRemoved?.addListener((tabId) => {
-  mediaByTab.delete(tabId);
-  tabTitles.delete(tabId);
+function cleanupTabState(tabId) {
+  const pending = pendingTabPushes.get(tabId);
+  if (pending) {
+    clearTimeout(pending.timer);
+    pendingTabPushes.delete(tabId);
+  }
+  const hadData = mediaByTab.delete(tabId) || tabTitles.delete(tabId);
   lastTabUrl.delete(tabId);
   bypassTabs.delete(tabId);
-  scheduleSessionPersist();
+  if (hadData) scheduleSessionPersist();
   if (activeTabId === tabId) activeTabId = null;
+}
+
+chrome.tabs?.onRemoved?.addListener(cleanupTabState);
+chrome.tabs?.onReplaced?.addListener((_addedTabId, removedTabId) => {
+  cleanupTabState(removedTabId);
 });
 
 chrome.tabs?.onActivated?.addListener((info) => {
   activeTabId = info.tabId;
 });
 
+function arraysEqual(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 chrome.storage?.onChanged?.addListener((changes, area) => {
   if (area === "local") {
+    let shouldPush = false;
+    let shouldReset = false;
     if (changes[STORAGE_KEY]) runtimeEnabled = changes[STORAGE_KEY].newValue !== false;
     if (changes[SETTINGS_KEY]) {
       runtimeSettings = { ...defaultSettings, ...(changes[SETTINGS_KEY].newValue || {}) };
     }
-    if (changes[SNIFF_KEY]) runtimeSniff = changes[SNIFF_KEY].newValue !== false;
+    if (changes[SNIFF_KEY]) {
+      const nextSniff = changes[SNIFF_KEY].newValue !== false;
+      if (nextSniff !== runtimeSniff) {
+        runtimeSniff = nextSniff;
+        shouldPush = true;
+      }
+    }
     if (changes[PANEL_KEY]) {
-      runtimePanel = changes[PANEL_KEY].newValue !== false;
-      // Turning the panel back on clears each page's own close.
-      pushMediaToAllTabs(true);
+      const nextPanel = changes[PANEL_KEY].newValue !== false;
+      if (nextPanel !== runtimePanel) {
+        runtimePanel = nextPanel;
+        shouldPush = true;
+        shouldReset = true;
+      }
     }
     if (changes[HIDDEN_HOSTS_KEY]) {
-      runtimeHiddenHosts = Array.isArray(changes[HIDDEN_HOSTS_KEY].newValue)
+      const nextHosts = Array.isArray(changes[HIDDEN_HOSTS_KEY].newValue)
         ? changes[HIDDEN_HOSTS_KEY].newValue
         : [];
+      if (!arraysEqual(nextHosts, runtimeHiddenHosts)) {
+        runtimeHiddenHosts = nextHosts;
+        shouldPush = true;
+      }
     }
-    if (changes[SNIFF_KEY] || changes[HIDDEN_HOSTS_KEY]) pushMediaToAllTabs();
+    if (shouldPush) pushMediaToAllTabs(shouldReset);
   }
   if (area === "session" && changes[BYPASS_NEXT_KEY]) {
     bypassNext = !!changes[BYPASS_NEXT_KEY].newValue;
@@ -1049,14 +1249,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       }
       let changed = false;
       if (request.title) {
-        tabTitles.set(tabId, String(request.title));
-        const existing = mediaByTab.get(tabId);
-        if (existing && existing.length > 0) {
-          for (const item of existing) {
-            item.pageTitle = String(request.title);
-            refreshMediaLabels(item, String(request.title));
+        const nextTitle = String(request.title);
+        if (nextTitle !== tabTitles.get(tabId)) {
+          tabTitles.set(tabId, nextTitle);
+          const existing = mediaByTab.get(tabId);
+          if (existing && existing.length > 0) {
+            for (const item of existing) {
+              item.pageTitle = nextTitle;
+              refreshMediaLabels(item, nextTitle);
+            }
+            changed = true;
           }
-          changed = true;
         }
       }
       if (runtimeSniff && Array.isArray(request.mediaElements)) {
@@ -1113,6 +1316,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       const settings = getSettings();
       sendResponse({
         enabled,
+        bypassNext,
         sniff: runtimeSniff,
         panel: runtimePanel,
         hiddenHosts: runtimeHiddenHosts,
@@ -1130,15 +1334,30 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
   if (request.action === "save-settings") {
-    runtimeSettings = { ...defaultSettings, ...(request.settings || {}) };
-    chrome.storage.local.set({ [SETTINGS_KEY]: request.settings }).then(() => sendResponse({ ok: true }));
+    (async () => {
+      await runtimeReady;
+      const raw = request.settings || {};
+      runtimeSettings = {
+        ...defaultSettings,
+        ...runtimeSettings,
+        ...raw,
+        minSize: Math.max(0, Math.floor(Number(raw.minSize) || 0)),
+      };
+      await chrome.storage.local.set({ [SETTINGS_KEY]: runtimeSettings });
+      broadcastStatus();
+      sendResponse({ ok: true });
+    })();
     return true;
   }
   if (request.action === "bypass-next") {
-    bypassNext = true;
-    chrome.storage.session?.set?.({ [BYPASS_NEXT_KEY]: true });
-    sendResponse({ ok: true });
-    return;
+    (async () => {
+      await runtimeReady;
+      bypassNext = true;
+      safeCall(() => chrome.storage.session?.set?.({ [BYPASS_NEXT_KEY]: true }));
+      broadcastStatus();
+      sendResponse({ ok: true });
+    })();
+    return true;
   }
   if (request.action === "media-for-tab") {
     (async () => {
@@ -1149,38 +1368,52 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true;
   }
   if (request.action === "set-sniff") {
-    runtimeSniff = request.sniff !== false;
-    chrome.storage.local.set({ [SNIFF_KEY]: runtimeSniff }).then(() => {
+    (async () => {
+      await runtimeReady;
+      runtimeSniff = request.sniff !== false;
+      await chrome.storage.local.set({ [SNIFF_KEY]: runtimeSniff });
       pushMediaToAllTabs();
+      broadcastStatus();
       sendResponse({ ok: true, sniff: runtimeSniff });
-    });
+    })();
     return true;
   }
   if (request.action === "set-panel") {
-    runtimePanel = request.panel !== false;
-    chrome.storage.local.set({ [PANEL_KEY]: runtimePanel }).then(() => {
+    (async () => {
+      await runtimeReady;
+      runtimePanel = request.panel !== false;
+      await chrome.storage.local.set({ [PANEL_KEY]: runtimePanel });
       // reset: a page the user closed the panel on gets it back when the
       // switch is turned on, which is the only way to undo that close.
       pushMediaToAllTabs(true);
+      broadcastStatus();
       sendResponse({ ok: true, panel: runtimePanel });
-    });
+    })();
     return true;
   }
   if (request.action === "hide-panel-site") {
-    const host = String(request.host || hostnameOf(sender.tab?.url || "")).toLowerCase();
-    if (host) {
-      runtimeHiddenHosts = addHiddenHost(runtimeHiddenHosts, host);
-      chrome.storage.local.set({ [HIDDEN_HOSTS_KEY]: runtimeHiddenHosts });
-    }
-    pushMediaToAllTabs();
-    sendResponse({ ok: true, hiddenHosts: runtimeHiddenHosts });
+    (async () => {
+      await runtimeReady;
+      const host = String(request.host || hostnameOf(sender.tab?.url || "")).toLowerCase();
+      if (host) {
+        runtimeHiddenHosts = addHiddenHost(runtimeHiddenHosts, host);
+        await chrome.storage.local.set({ [HIDDEN_HOSTS_KEY]: runtimeHiddenHosts });
+      }
+      pushMediaToAllTabs();
+      broadcastStatus();
+      sendResponse({ ok: true, hiddenHosts: runtimeHiddenHosts });
+    })();
     return true;
   }
   if (request.action === "unhide-panel-site") {
-    runtimeHiddenHosts = removeHiddenHost(runtimeHiddenHosts, request.host);
-    chrome.storage.local.set({ [HIDDEN_HOSTS_KEY]: runtimeHiddenHosts });
-    pushMediaToAllTabs();
-    sendResponse({ ok: true, hiddenHosts: runtimeHiddenHosts });
+    (async () => {
+      await runtimeReady;
+      runtimeHiddenHosts = removeHiddenHost(runtimeHiddenHosts, request.host);
+      await chrome.storage.local.set({ [HIDDEN_HOSTS_KEY]: runtimeHiddenHosts });
+      pushMediaToAllTabs();
+      broadcastStatus();
+      sendResponse({ ok: true, hiddenHosts: runtimeHiddenHosts });
+    })();
     return true;
   }
   if (request.action === "download-media") {
@@ -1199,7 +1432,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             m.rawUrl === request.url,
         ) || {};
       const targetUrl = hit.url || normalizeMediaUrl(request.url) || request.url;
-      const cookies = await cookiesFor(targetUrl);
+      const cookies = await cookiesFor(targetUrl, tab);
       // The page the media played on, in this order: the frame the request
       // came from, the tab it belongs to, then whatever the caller knew.
       // `details.initiator` is an origin, never a page path, so it is last.
@@ -1284,12 +1517,22 @@ function sendMedia(tab, reset) {
   );
 }
 
-function pushMediaForTab(tabId, reset) {
+function pushMediaForTab(tabId, reset = false) {
   if (tabId == null || tabId < 0) return;
-  chrome.tabs.get(tabId, (tab) => {
-    if (chrome.runtime.lastError || !tab) return;
-    sendMedia(tab, reset);
-  });
+  const existing = pendingTabPushes.get(tabId);
+  if (existing) {
+    if (reset) existing.reset = true;
+    return;
+  }
+  const entry = { reset: !!reset, timer: null };
+  entry.timer = setTimeout(() => {
+    pendingTabPushes.delete(tabId);
+    chrome.tabs.get(tabId, (tab) => {
+      if (chrome.runtime.lastError || !tab) return;
+      sendMedia(tab, entry.reset);
+    });
+  }, 80);
+  pendingTabPushes.set(tabId, entry);
 }
 
 function pushMediaToAllTabs(reset) {
@@ -1300,10 +1543,25 @@ function pushMediaToAllTabs(reset) {
 }
 
 function broadcastStatus() {
-  chrome.runtime.sendMessage({ action: "status-changed" }).catch(() => {});
+  if (statusBroadcastTimer) return;
+  statusBroadcastTimer = setTimeout(() => {
+    statusBroadcastTimer = null;
+    safeCall(() => chrome.runtime.sendMessage({ action: "status-changed" }));
+  }, 80);
 }
 
-async function loadRuntime() {
+let activeLoad = null;
+
+function loadRuntime() {
+  if (activeLoad) return activeLoad;
+  const p = doLoadRuntime().finally(() => {
+    if (activeLoad === p) activeLoad = null;
+  });
+  activeLoad = p;
+  return p;
+}
+
+async function doLoadRuntime() {
   try {
     const r = await chrome.storage.local.get([
       STORAGE_KEY,
@@ -1332,7 +1590,7 @@ async function loadRuntime() {
     if (Number.isFinite(savedStart) && savedStart > 0) {
       browserStartedAt = savedStart;
     } else {
-      chrome.storage.session?.set?.({ [SESSION_BROWSER_START_KEY]: browserStartedAt });
+      safeCall(() => chrome.storage.session?.set?.({ [SESSION_BROWSER_START_KEY]: browserStartedAt }));
     }
     const savedTitles = stored?.[SESSION_TITLES_KEY];
     if (savedTitles && typeof savedTitles === "object") {
@@ -1365,8 +1623,28 @@ async function loadRuntime() {
     disconnect();
   }
   try {
-    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (tabs[0]?.id != null) activeTabId = tabs[0].id;
+    const [activeTabs, allTabs] = await Promise.all([
+      chrome.tabs.query({ active: true, lastFocusedWindow: true }),
+      chrome.tabs.query({}),
+    ]);
+    if (activeTabs[0]?.id != null) activeTabId = activeTabs[0].id;
+    if (Array.isArray(allTabs)) {
+      const openIds = new Set(allTabs.map((tab) => tab.id).filter((id) => id != null));
+      let pruned = false;
+      for (const id of mediaByTab.keys()) {
+        if (!openIds.has(id)) {
+          mediaByTab.delete(id);
+          pruned = true;
+        }
+      }
+      for (const id of tabTitles.keys()) {
+        if (!openIds.has(id)) {
+          tabTitles.delete(id);
+          pruned = true;
+        }
+      }
+      if (pruned) scheduleSessionPersist();
+    }
   } catch {
     /* tabs permission missing */
   }
@@ -1381,7 +1659,7 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.runtime.onStartup.addListener(() => {
   browserStartedAt = Date.now();
   sessionStartLoaded = true;
-  chrome.storage.session?.set?.({ [SESSION_BROWSER_START_KEY]: browserStartedAt });
+  safeCall(() => chrome.storage.session?.set?.({ [SESSION_BROWSER_START_KEY]: browserStartedAt }));
   void loadRuntime();
 });
 

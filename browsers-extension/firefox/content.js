@@ -8,66 +8,87 @@
 // =============================================================================
 
 let bypass = false;
+let altHeld = false;
+let deleteHeld = false;
 let media = [];
 let closedHere = false;
 
 const PANEL = globalThis.__proxydmPanel;
 
+function sendMessageSafe(payload) {
+  try {
+    const res = chrome.runtime.sendMessage(payload);
+    if (res && typeof res.then === "function") {
+      return res.catch(() => null);
+    }
+    return Promise.resolve(res ?? null);
+  } catch {
+    return Promise.resolve(null);
+  }
+}
+
 function setBypass(on) {
-  if (bypass === on) return;
-  bypass = on;
-  chrome.runtime.sendMessage({ action: "proxydm-bypass-change", bypass: on }).catch(() => {});
+  const next = !!on;
+  if (bypass === next) return;
+  bypass = next;
+  void sendMessageSafe({ action: "proxydm-bypass-change", bypass: next });
+}
+
+function clearHeldKeys() {
+  altHeld = false;
+  deleteHeld = false;
+  setBypass(false);
 }
 
 window.addEventListener(
   "keydown",
   (e) => {
-    if (e.altKey || e.key === "Delete" || e.key === "Alt") setBypass(true);
+    if (e.altKey || e.key === "Alt") altHeld = true;
+    if (e.key === "Delete") deleteHeld = true;
+    if (altHeld || deleteHeld) setBypass(true);
   },
   true
 );
 window.addEventListener(
   "keyup",
   (e) => {
-    if (!e.altKey && e.key !== "Delete") setBypass(false);
+    if (!e.altKey || e.key === "Alt") altHeld = false;
+    if (e.key === "Delete") deleteHeld = false;
+    setBypass(altHeld || deleteHeld);
   },
   true
 );
-window.addEventListener("blur", () => setBypass(false));
+window.addEventListener("blur", clearHeldKeys);
 
-function handlers() {
-  return {
-    async onDownload(item) {
-      const reply = await chrome.runtime
-        .sendMessage({
-          action: "download-media",
-          key: item.key,
-          url: item.url,
-          contentType: item.contentType,
-          tabId: item.tabId,
-          referrer: item.referrer,
-          pageUrl: item.pageUrl,
-          size: item.size,
-        })
-        .catch(() => null);
-      return !!reply?.ok;
-    },
-    onHideSite() {
-      closedHere = true;
-      render(false);
-      chrome.runtime.sendMessage({ action: "hide-panel-site", host: location.hostname }).catch(() => {});
-    },
-    onClose() {
-      // For this page only: a reload, or turning the switch off and on again,
-      // brings the panel back.
-      closedHere = true;
-    },
-  };
-}
+const PANEL_HANDLERS = {
+  async onDownload(item) {
+    const reply = await sendMessageSafe({
+      action: "download-media",
+      key: item.key,
+      url: item.url,
+      contentType: item.contentType,
+      tabId: item.tabId,
+      referrer: item.referrer,
+      pageUrl: item.pageUrl,
+      size: item.size,
+    });
+    return !!reply?.ok;
+  },
+  onHideSite() {
+    closedHere = true;
+    render(false);
+    void sendMessageSafe({ action: "hide-panel-site", host: location.hostname });
+  },
+  onClose() {
+    // For this page only: a reload, navigation, or turning the switch off and
+    // on again brings the panel back.
+    closedHere = true;
+  },
+};
 
 function render(visible) {
   const show = visible && !closedHere;
-  if (show) PANEL?.update(media, handlers(), true);
+  if (show) PANEL?.update(media, PANEL_HANDLERS, true);
   else PANEL?.setVisible(false);
 }
 
@@ -123,9 +144,13 @@ function collectDomMediaElements() {
 
 function extractSelectionUrls() {
   const urls = [];
+  const seen = new Set();
   const push = (raw) => {
     const u = resolveHttpUrl(raw);
-    if (u && !urls.includes(u)) urls.push(u);
+    if (u && !seen.has(u)) {
+      seen.add(u);
+      urls.push(u);
+    }
   };
   const sel = window.getSelection?.();
   if (!sel) return urls;
@@ -149,7 +174,7 @@ function extractSelectionUrls() {
 
   const text = sel.toString() || "";
   const matches = text.match(/https?:\/\/[^\s<>"')]+/gi) || [];
-  for (const m of matches) push(m);
+  for (const m of matches) push(m.replace(/[.,;:!?]+$/, ""));
   return urls;
 }
 
@@ -163,14 +188,12 @@ function reportPageMeta() {
   const sig = `${title}|${location.href}|${mediaElements.map((m) => `${m.url}:${m.resolution}`).join(",")}`;
   if (sig === lastMetaSig) return;
   lastMetaSig = sig;
-  chrome.runtime
-    .sendMessage({
-      action: "page-meta",
-      title,
-      pageUrl: location.href,
-      mediaElements,
-    })
-    .catch(() => {});
+  void sendMessageSafe({
+    action: "page-meta",
+    title,
+    pageUrl: location.href,
+    mediaElements,
+  });
 }
 
 function schedulePageMeta() {
@@ -205,26 +228,66 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 // arrived while this document was loading, or the tab's list was cleared by a
 // navigation), so ask again as the page settles and whenever it comes back.
 function askForMedia() {
-  chrome.runtime
-    .sendMessage({ action: "media-for-tab" })
-    .then((reply) => {
-      if (reply && Array.isArray(reply.media)) {
-        media = reply.media;
-        if (reply.reset) closedHere = false;
-        render(!!reply.visible);
-      }
-    })
-    .catch(() => {});
+  void sendMessageSafe({ action: "media-for-tab" }).then((reply) => {
+    if (reply && Array.isArray(reply.media)) {
+      media = reply.media;
+      if (reply.reset) closedHere = false;
+      render(!!reply.visible);
+    }
+  });
 }
 
 let titleObserver = null;
+let headObserver = null;
+let observedTitleEl = null;
+
+function disconnectObservers() {
+  if (titleObserver) {
+    titleObserver.disconnect();
+    titleObserver = null;
+  }
+  if (headObserver) {
+    headObserver.disconnect();
+    headObserver = null;
+  }
+  observedTitleEl = null;
+}
+
+function attachTitleNodeObserver() {
+  if (typeof MutationObserver === "undefined") return;
+  const titleEl = document.querySelector("title");
+  if (!titleEl || titleEl === observedTitleEl) return;
+  if (titleObserver) titleObserver.disconnect();
+  observedTitleEl = titleEl;
+  titleObserver = new MutationObserver(schedulePageMeta);
+  titleObserver.observe(titleEl, { subtree: true, childList: true, characterData: true });
+}
 
 function observeTitleChanges() {
-  if (titleObserver || typeof MutationObserver === "undefined") return;
-  const target = document.head || document.querySelector("title");
-  if (!target) return;
-  titleObserver = new MutationObserver(schedulePageMeta);
-  titleObserver.observe(target, { subtree: true, childList: true, characterData: true });
+  if (typeof MutationObserver === "undefined") return;
+  attachTitleNodeObserver();
+  if (headObserver || !document.head) return;
+  // Non-subtree head observer: ignores noisy CSS-in-JS <style> text mutations
+  // and only reacts when <title> or og/twitter title <meta> tags change.
+  headObserver = new MutationObserver((records) => {
+    let relevant = false;
+    for (let i = 0; i < records.length; i += 1) {
+      const rec = records[i];
+      for (const node of rec.addedNodes) {
+        const tag = node.nodeName;
+        if (tag === "TITLE" || tag === "META") {
+          relevant = true;
+          break;
+        }
+      }
+      if (relevant) break;
+    }
+    if (relevant) {
+      attachTitleNodeObserver();
+      schedulePageMeta();
+    }
+  });
+  headObserver.observe(document.head, { childList: true });
 }
 
 askForMedia();
@@ -243,12 +306,23 @@ if (document.readyState !== "loading") {
 }
 document.addEventListener("loadedmetadata", schedulePageMeta, true);
 window.addEventListener("pageshow", () => {
+  observeTitleChanges();
   askForMedia();
   schedulePageMeta();
+});
+window.addEventListener("pagehide", () => {
+  clearHeldKeys();
+  disconnectObservers();
+  if (metaTimer) {
+    clearTimeout(metaTimer);
+    metaTimer = null;
+  }
 });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
     askForMedia();
     schedulePageMeta();
+  } else {
+    clearHeldKeys();
   }
 });

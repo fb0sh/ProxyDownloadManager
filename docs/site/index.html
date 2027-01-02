@@ -13,12 +13,12 @@
 <body>
   <a href="#main-heading" class="skip-link visually-hidden" data-i18n="skipToContent">跳到正文</a>
 
-  <div class="page-frame">
+  <div class="page-frame" id="top">
     <header class="topbar island">
-      <a class="brand" href="#top" id="top">
+      <a class="brand" href="#top">
         <img class="brand-icon" src="assets/icon.png" alt="" width="28" height="28">
         <span class="brand-name">ProxyDownloadManager</span>
-        <span class="version-pill" id="header-version">v0.24.4</span>
+        <span class="version-pill" id="header-version">v0.25.0</span>
       </a>
 
       <nav class="topbar-nav" aria-label="主导航" data-i18n-aria-label="navPrimary">
@@ -85,10 +85,10 @@
         <div class="showcase" id="screens">
           <div class="showcase-bar">
             <div class="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="应用界面视图" data-i18n-aria-label="screensTablistLabel">
-              <button type="button" role="tab" id="tab-main" class="tab-btn" aria-selected="true" focusgroupstart data-panel="panel-main" data-i18n="tabMain">主窗口</button>
-              <button type="button" role="tab" id="tab-new" class="tab-btn" aria-selected="false" data-panel="panel-new" data-i18n="tabNew">新建下载</button>
-              <button type="button" role="tab" id="tab-details" class="tab-btn" aria-selected="false" data-panel="panel-details" data-i18n="tabDetails">下载详情</button>
-              <button type="button" role="tab" id="tab-settings" class="tab-btn" aria-selected="false" data-panel="panel-settings" data-i18n="tabSettings">设置与代理</button>
+              <button type="button" role="tab" id="tab-main" class="tab-btn" aria-selected="true" aria-controls="panel-main" focusgroupstart data-panel="panel-main" data-i18n="tabMain">主窗口</button>
+              <button type="button" role="tab" id="tab-new" class="tab-btn" aria-selected="false" aria-controls="panel-new" data-panel="panel-new" data-i18n="tabNew">新建下载</button>
+              <button type="button" role="tab" id="tab-details" class="tab-btn" aria-selected="false" aria-controls="panel-details" data-panel="panel-details" data-i18n="tabDetails">下载详情</button>
+              <button type="button" role="tab" id="tab-settings" class="tab-btn" aria-selected="false" aria-controls="panel-settings" data-panel="panel-settings" data-i18n="tabSettings">设置与代理</button>
             </div>
             <span class="showcase-hint" data-i18n="clickToZoom">点击截图可全尺寸查看</span>
           </div>
@@ -200,7 +200,7 @@
               <svg viewBox="0 0 20 20" width="18" height="18"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M7.5 3.5h5v2.2a1.8 1.8 0 1 1 0 3.6v2.2h-2.2a1.8 1.8 0 1 0-3.6 0H4.5v-5h2.2a1.8 1.8 0 1 0 0-3.6V3.5h.8Z"/></svg>
             </div>
             <h3 data-i18n="capExtTitle">编译内置浏览器扩展</h3>
-            <p data-i18n="capExtDesc">Chrome / Edge（MV3）与 Firefox（MV2）扩展直接编译内嵌在可执行文件中，启动即按版本自动同步到应用数据目录。通过本地 ws://127.0.0.1:18999 传递真实请求头与媒体嗅探列表。</p>
+            <p data-i18n="capExtDesc">Chrome / Edge / Firefox（MV3）扩展直接编译内嵌在可执行文件中，启动即按版本自动同步到应用数据目录。通过本地 ws://127.0.0.1:18999 传递真实请求头与媒体嗅探列表。</p>
           </li>
 
           <li class="cap-item">
@@ -228,7 +228,7 @@
             <p class="section-desc" data-i18n="dlSubtitle">全部平台均为免安装可执行产物，自动从 GitHub Releases 获取最新构建。</p>
           </div>
           <div class="release-meta-badge" id="release-meta-badge">
-            <span id="release-tag-label" class="tabular">v0.24.4</span>
+            <span id="release-tag-label" class="tabular">v0.25.0</span>
             <span id="release-date-label" class="release-date"></span>
           </div>
         </div>
@@ -310,7 +310,7 @@
 
   <dialog id="lightbox" class="lightbox" closedby="any" aria-labelledby="lightbox-title">
     <div class="lightbox-header">
-      <h1 id="lightbox-title" class="lightbox-title">主窗口</h1>
+      <h2 id="lightbox-title" class="lightbox-title">主窗口</h2>
       <form method="dialog">
         <button type="submit" class="btn btn-secondary lightbox-close" autofocus data-i18n="closeLabel">关闭</button>
       </form>

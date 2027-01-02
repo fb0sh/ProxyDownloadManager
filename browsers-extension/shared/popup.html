@@ -1,133 +1,793 @@
 <!doctype html>
-<html>
+<html lang="en">
   <head>
     <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>ProxyDM</title>
     <style>
+      /* Winc Day ("晴昼") palette — synced with crates/pdm-app/src/ui/theme.rs */
       :root {
-        --background: oklch(1 0 0);
-        --foreground: oklch(0.145 0 0);
-        --muted: oklch(0.97 0 0);
-        --muted-foreground: oklch(0.556 0 0);
-        --border: oklch(0.922 0 0);
-        --primary: oklch(0.205 0 0);
-        --primary-foreground: oklch(0.985 0 0);
-        --destructive: oklch(0.577 0.245 27.325);
-        --radius: 0.625rem;
+        color-scheme: light;
+        --frame-bg: #E9EBEF;
+        --card-bg: #FFFFFF;
+        --group-bg: #F5F6F8;
+        --segment-track: #ECEEF2;
+        --border: #E7E9EF;
+        --border-strong: #D5D9E2;
+        --card-border: rgba(0, 0, 0, 0.06);
+
+        --fg: #24272E;
+        --muted-fg: #5C6370;
+        --dim-fg: #949BA7;
+
+        --primary: #2B66D2;
+        --primary-hover: #2255B8;
+        --primary-fg: #FFFFFF;
+        --primary-bg: rgba(43, 102, 210, 0.09);
+        --primary-border: rgba(43, 102, 210, 0.22);
+
+        --success: #16805F;
+        --success-bg: rgba(22, 128, 95, 0.10);
+        --success-border: rgba(22, 128, 95, 0.20);
+
+        --danger: #C2373A;
+        --danger-bg: rgba(194, 55, 58, 0.09);
+        --danger-border: rgba(194, 55, 58, 0.22);
+
+        --warning: #9A6200;
+        --warning-bg: rgba(154, 98, 0, 0.10);
+        --warning-border: rgba(154, 98, 0, 0.26);
+
+        --row-hover: rgba(36, 39, 46, 0.04);
+        --row-selected: #EBF1FB;
+
+        --radius-island: 10px;
+        --radius-group: 8px;
+        --radius-row: 6px;
+        --radius-sm: 5px;
       }
-      body {
-        font: 13px/1.4 ui-sans-serif, system-ui, sans-serif;
+
+      *, *::before, *::after {
+        box-sizing: border-box;
+      }
+
+      html, body {
         margin: 0;
-        width: 320px;
-        color: var(--foreground);
-        background: var(--background);
+        padding: 0;
       }
+
+      body {
+        width: 360px;
+        max-width: 100%;
+        background: var(--frame-bg);
+        color: var(--fg);
+        padding: 6px;
+        font: 12.5px/1.38 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        overflow-x: hidden;
+      }
+
+      .island {
+        background: var(--card-bg);
+        border: 1px solid var(--card-border);
+        border-radius: var(--radius-island);
+        box-shadow: 0 1px 3px rgba(36, 39, 46, 0.06);
+        overflow: hidden;
+      }
+
+      /* ── Top Bar (mirrors crates/pdm-app TOP_BAR_H) ── */
       header {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        padding: 9px 11px 8px;
+        background: var(--card-bg);
+        border-bottom: 1px solid var(--border);
+      }
+
+      .header-top {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        padding: 10px 12px;
-        border-bottom: 1px solid var(--border);
-        background: var(--muted);
+        gap: 8px;
       }
-      h1 { font-size: 13px; margin: 0; font-weight: 600; }
-      #versions { margin-top: 2px; }
-      .dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; margin-right: 6px; }
-      .on { background: var(--foreground); }
-      .off { background: var(--destructive); }
-      section { padding: 10px 12px; border-bottom: 1px solid var(--border); }
-      .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        flex: 1 1 auto;
+      }
+
+      .brand-mark {
+        width: 24px;
+        height: 24px;
+        flex: 0 0 24px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 6px;
+        background: var(--card-bg);
+        border: 1px solid var(--border-strong);
+        box-shadow: 0 1px 2px rgba(36, 39, 46, 0.05);
+        color: var(--primary);
+      }
+
+      h1 {
+        font-size: 13px;
+        line-height: 1.2;
+        margin: 0;
+        font-weight: 650;
+        letter-spacing: -0.01em;
+        color: var(--fg);
+      }
+
+      #versions {
+        font-size: 10.5px;
+        line-height: 1.25;
+        color: var(--dim-fg);
+        font-variant-numeric: tabular-nums;
+        padding-left: 32px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      /* ── Connection Status Pill ── */
+      #conn {
+        flex: 0 0 auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 3px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 550;
+        line-height: 1.2;
+        background: var(--segment-track);
+        color: var(--muted-fg);
+        border: 1px solid transparent;
+        white-space: nowrap;
+      }
+
+      #conn.is-on {
+        background: var(--success-bg);
+        color: var(--success);
+        border-color: var(--success-border);
+      }
+
+      #conn.is-off {
+        background: var(--danger-bg);
+        color: var(--danger);
+        border-color: var(--danger-border);
+      }
+
+      .dot {
+        width: 6.5px;
+        height: 6.5px;
+        border-radius: 999px;
+        display: inline-block;
+        flex: 0 0 auto;
+      }
+
+      .dot.on {
+        background: var(--success);
+      }
+
+      .dot.off {
+        background: var(--danger);
+      }
+
+      /* ── Main Content Stack ── */
+      main {
+        padding: 7px 9px 9px;
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+      }
+
+      section {
+        margin: 0;
+        padding: 0;
+        border: 0;
+      }
+
+      .group {
+        background: var(--group-bg);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-group);
+        overflow: hidden;
+      }
+
+      .group-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 6px 10px;
+        min-height: 33px;
+      }
+
+      .group-row + .group-row {
+        border-top: 1px solid rgba(231, 233, 239, 0.9);
+      }
+
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .section-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 0 2px 5px;
+      }
+
+      .section-title {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
+        color: var(--muted-fg);
+      }
+
+      .section-title strong {
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--muted-fg);
+        letter-spacing: 0.01em;
+      }
+
+      .section-title svg {
+        color: var(--dim-fg);
+        flex: 0 0 auto;
+      }
+
+      .count-pill {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 20px;
+        height: 18px;
+        padding: 0 6px;
+        border-radius: 999px;
+        background: var(--segment-track);
+        color: var(--muted-fg);
+        font-size: 10.5px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .count-pill.has-items {
+        background: var(--primary-bg);
+        color: var(--primary);
+      }
+
+      label {
+        font-size: 12.5px;
+        color: var(--fg);
+        font-weight: 450;
+        margin: 0;
+      }
+
+      .row-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+      }
+
+      .row-icon {
+        color: var(--muted-fg);
+        flex: 0 0 auto;
+        display: inline-flex;
+        align-items: center;
+      }
+
+      .hint {
+        margin: 0;
+        padding: 5px 10px 7px;
+        font-size: 11px;
+        line-height: 1.35;
+        color: var(--muted-fg);
+        border-top: 1px solid rgba(231, 233, 239, 0.75);
+        background: rgba(255, 255, 255, 0.45);
+      }
+
+      .muted {
+        color: var(--muted-fg);
+        font-size: 11.5px;
+      }
+
+      /* ── Buttons & Winc Switches ── */
       button {
         font: inherit;
-        border: 1px solid var(--border);
-        background: var(--background);
-        color: var(--foreground);
-        border-radius: calc(var(--radius) - 2px);
-        padding: 6px 10px;
+        font-size: 12px;
+        font-weight: 500;
+        border: 1px solid var(--border-strong);
+        background: var(--card-bg);
+        color: var(--fg);
+        border-radius: var(--radius-row);
+        padding: 0 10px;
+        height: 26px;
         cursor: pointer;
-        height: 32px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 5px;
+        white-space: nowrap;
+        flex: 0 0 auto;
+        transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
       }
-      button.primary {
-        background: var(--primary);
-        color: var(--primary-foreground);
+
+      button:hover:not(:disabled) {
+        background: #F8F9FB;
+        border-color: #C3C9D4;
+      }
+
+      button:active:not(:disabled) {
+        background: var(--segment-track);
+      }
+
+      button:focus-visible,
+      input:focus-visible,
+      li[tabindex]:focus-visible {
+        outline: none;
+        box-shadow: 0 0 0 2px rgba(43, 102, 210, 0.25);
         border-color: var(--primary);
       }
-      label { font-size: 13px; color: var(--muted-foreground); display: block; margin: 6px 0 4px; }
-      input[type="text"], input[type="number"] {
-        width: 100%;
-        box-sizing: border-box;
-        border: 1px solid var(--border);
-        border-radius: calc(var(--radius) - 2px);
-        padding: 6px 8px;
-        font: inherit;
-        height: 32px;
-        background: var(--background);
-        color: var(--foreground);
+
+      button:disabled {
+        opacity: 0.6;
+        cursor: default;
       }
-      ul { list-style: none; margin: 0; padding: 0; max-height: 180px; overflow: auto; }
+
+      button.primary {
+        background: var(--primary);
+        color: var(--primary-fg);
+        border-color: var(--primary);
+        height: 28px;
+        padding: 0 12px;
+        font-weight: 550;
+      }
+
+      button.primary:hover:not(:disabled) {
+        background: var(--primary-hover);
+        border-color: var(--primary-hover);
+      }
+
+      button.primary.is-saved {
+        background: var(--success);
+        border-color: var(--success);
+      }
+
+      /* Winc pill switch button (preserves <button id="toggle|sniff|panel">) */
+      button.switch-btn {
+        min-width: 56px;
+        height: 24px;
+        padding: 0 8px 0 6px;
+        border-radius: 999px;
+        border: 1px solid var(--border-strong);
+        background: var(--segment-track);
+        color: var(--muted-fg);
+        font-size: 11px;
+        font-weight: 600;
+        gap: 5px;
+      }
+
+      button.switch-btn::before {
+        content: "";
+        width: 12px;
+        height: 12px;
+        border-radius: 999px;
+        background: var(--card-bg);
+        box-shadow: 0 1px 2px rgba(36, 39, 46, 0.20);
+        flex: 0 0 12px;
+        transition: background-color 0.14s ease;
+      }
+
+      button.switch-btn[data-state="on"] {
+        background: var(--primary);
+        border-color: var(--primary);
+        color: var(--primary-fg);
+        flex-direction: row-reverse;
+        padding: 0 6px 0 8px;
+      }
+
+      button.switch-btn[data-state="on"]:hover:not(:disabled) {
+        background: var(--primary-hover);
+        border-color: var(--primary-hover);
+      }
+
+      button.switch-btn[data-state="off"]:hover:not(:disabled) {
+        background: #E2E5EC;
+        border-color: #C5CBD6;
+      }
+
+      /* Bypass / Skip Once button */
+      button.action-pill {
+        height: 24px;
+        padding: 0 9px;
+        border-radius: var(--radius-row);
+        font-size: 11.5px;
+      }
+
+      button.action-pill[data-armed="true"] {
+        background: var(--warning-bg);
+        color: var(--warning);
+        border-color: var(--warning-border);
+        font-weight: 600;
+      }
+
+      /* ── Lists (Media & Hidden Sites) ── */
+      ul {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        max-height: 176px;
+        overflow-y: auto;
+        overflow-x: hidden;
+        scrollbar-width: thin;
+        scrollbar-color: #CFD5E0 transparent;
+      }
+
+      ul::-webkit-scrollbar {
+        width: 5px;
+      }
+
+      ul::-webkit-scrollbar-thumb {
+        background: #CFD5E0;
+        border-radius: 999px;
+      }
+
+      ul::-webkit-scrollbar-track {
+        background: transparent;
+      }
+
       li {
-        padding: 8px 0;
-        border-top: 1px solid var(--border);
+        padding: 6px 10px;
         display: flex;
         gap: 8px;
         align-items: center;
+        min-width: 0;
+        transition: background-color 0.1s ease;
+      }
+
+      li + li {
+        border-top: 1px solid rgba(231, 233, 239, 0.85);
+      }
+
+      li.media-item {
         cursor: pointer;
       }
-      li:hover { background: var(--muted); }
-      li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
-      .muted { color: var(--muted-foreground); font-size: 12px; }
-      .error { color: var(--destructive); font-size: 12px; margin-top: 6px; }
+
+      li.media-item:hover {
+        background: var(--row-selected);
+      }
+
+      li.empty-row {
+        cursor: default;
+        padding: 8px 10px;
+        justify-content: flex-start;
+        gap: 6px;
+        color: var(--dim-fg);
+      }
+
+      li.empty-row span {
+        font-size: 11.5px;
+        color: var(--dim-fg);
+      }
+
+      .kind-badge {
+        flex: 0 0 auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 6px;
+        border-radius: var(--radius-sm);
+        background: var(--primary-bg);
+        color: var(--primary);
+        font-size: 10px;
+        font-weight: 650;
+        letter-spacing: 0.02em;
+        max-width: 100px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .kind-badge.is-audio {
+        background: var(--success-bg);
+        color: var(--success);
+      }
+
+      .kind-badge svg {
+        flex: 0 0 auto;
+      }
+
+      .item-main {
+        flex: 1 1 auto;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+      }
+
+      .item-name {
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--fg);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .item-meta {
+        font-size: 10.5px;
+        color: var(--muted-fg);
+        font-variant-numeric: tabular-nums;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .host-name {
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 12px;
+        color: var(--fg);
+      }
+
+      button.row-btn {
+        height: 24px;
+        padding: 0 8px;
+        font-size: 11px;
+        border-radius: var(--radius-sm);
+        background: var(--card-bg);
+        border-color: var(--border-strong);
+        color: var(--fg);
+      }
+
+      li.media-item:hover button.row-btn:not(.is-sent):not(:disabled) {
+        background: var(--primary);
+        border-color: var(--primary);
+        color: var(--primary-fg);
+      }
+
+      button.row-btn.is-sent {
+        background: var(--success-bg);
+        border-color: var(--success-border);
+        color: var(--success);
+      }
+
+      /* ── Error Callout ── */
+      .error {
+        margin-top: 6px;
+        padding: 6px 9px;
+        border-radius: var(--radius-row);
+        background: var(--danger-bg);
+        border: 1px solid var(--danger-border);
+        color: var(--danger);
+        font-size: 11.5px;
+        line-height: 1.35;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .error[hidden] {
+        display: none;
+      }
+
+      /* ── Filters Form ── */
+      .filters-body {
+        padding: 8px 10px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+      }
+
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+
+      .field label {
+        font-size: 11px;
+        font-weight: 500;
+        color: var(--muted-fg);
+      }
+
+      input[type="text"],
+      input[type="number"] {
+        width: 100%;
+        height: 28px;
+        padding: 0 8px;
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-row);
+        background: var(--card-bg);
+        color: var(--fg);
+        font: inherit;
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+        transition: border-color 0.12s ease, box-shadow 0.12s ease;
+      }
+
+      input::placeholder {
+        color: var(--dim-fg);
+      }
+
+      .filters-actions {
+        display: flex;
+        justify-content: flex-end;
+        padding-top: 2px;
+      }
+
+      svg.ico {
+        display: inline-block;
+        vertical-align: middle;
+        flex: 0 0 auto;
+      }
     </style>
   </head>
   <body>
-    <header>
-      <div>
-        <h1>ProxyDM</h1>
+    <div class="island">
+      <header>
+        <div class="header-top">
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true">
+              <svg class="ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 2.5v7.5"/>
+                <path d="M4.75 7.25 8 10.5l3.25-3.25"/>
+                <path d="M3 13.5h10"/>
+              </svg>
+            </span>
+            <h1>ProxyDM</h1>
+          </div>
+          <div id="conn" role="status" aria-live="polite"></div>
+        </div>
         <div id="versions" class="muted"></div>
-      </div>
-      <div id="conn"></div>
-    </header>
-    <section>
-      <div class="row">
-        <label id="lbl-capture"></label>
-        <button id="toggle"></button>
-      </div>
-      <div class="row">
-        <label id="lbl-skip"></label>
-        <button id="bypass"></button>
-      </div>
-      <p class="muted" id="skip-hint"></p>
-    </section>
-    <section>
-      <div class="row">
-        <label id="lbl-sniff"></label>
-        <button id="sniff"></button>
-      </div>
-      <div class="row">
-        <label id="lbl-panel"></label>
-        <button id="panel"></button>
-      </div>
-      <p class="muted" id="panel-note"></p>
-    </section>
-    <section>
-      <div class="row"><strong id="lbl-hidden"></strong><span id="hidden-count" class="muted">0</span></div>
-      <ul id="hidden"></ul>
-    </section>
-    <section>
-      <div class="row"><strong id="lbl-media"></strong><span id="count" class="muted">0</span></div>
-      <ul id="media"></ul>
-      <div class="error" id="error" hidden></div>
-    </section>
-    <section>
-      <div class="row"><strong id="lbl-filters"></strong></div>
-      <label id="lbl-minsize"></label>
-      <input id="minSize" type="number" min="0" />
-      <label id="lbl-domains"></label>
-      <input id="ignoredDomains" type="text" />
-      <label id="lbl-exts"></label>
-      <input id="ignoredExtensions" type="text" />
-      <div class="row" style="margin-top:8px"><button id="save" class="primary"></button></div>
-    </section>
+      </header>
+
+      <main>
+        <section>
+          <div class="group">
+            <div class="group-row">
+              <span class="row-label">
+                <span class="row-icon" aria-hidden="true">
+                  <svg class="ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M8 2.5v7"/>
+                    <path d="M5.25 7 8 9.75 10.75 7"/>
+                    <path d="M2.5 11.5v1a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1"/>
+                  </svg>
+                </span>
+                <label id="lbl-capture"></label>
+              </span>
+              <button id="toggle" type="button" class="switch-btn" role="switch" aria-checked="false" aria-labelledby="lbl-capture"></button>
+            </div>
+            <div class="group-row">
+              <span class="row-label">
+                <span class="row-icon" aria-hidden="true">
+                  <svg class="ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 4.5 8 8l-5 3.5z"/>
+                    <path d="M12.5 4.5v7"/>
+                  </svg>
+                </span>
+                <label id="lbl-skip"></label>
+              </span>
+              <button id="bypass" type="button" class="action-pill" aria-labelledby="lbl-skip"></button>
+            </div>
+            <p class="hint" id="skip-hint"></p>
+          </div>
+        </section>
+
+        <section>
+          <div class="group">
+            <div class="group-row">
+              <span class="row-label">
+                <span class="row-icon" aria-hidden="true">
+                  <svg class="ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M5.2 10.8a4 4 0 0 1 0-5.6"/>
+                    <path d="M10.8 5.2a4 4 0 0 1 0 5.6"/>
+                    <path d="M3.1 12.9a7 7 0 0 1 0-9.8"/>
+                    <path d="M12.9 3.1a7 7 0 0 1 0 9.8"/>
+                    <circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/>
+                  </svg>
+                </span>
+                <label id="lbl-sniff"></label>
+              </span>
+              <button id="sniff" type="button" class="switch-btn" role="switch" aria-checked="false" aria-labelledby="lbl-sniff"></button>
+            </div>
+            <div class="group-row">
+              <span class="row-label">
+                <span class="row-icon" aria-hidden="true">
+                  <svg class="ico" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="2" y="3" width="12" height="10" rx="2"/>
+                    <path d="M2 6h12"/>
+                    <path d="M8.5 9.5h3"/>
+                  </svg>
+                </span>
+                <label id="lbl-panel"></label>
+              </span>
+              <button id="panel" type="button" class="switch-btn" role="switch" aria-checked="false" aria-labelledby="lbl-panel"></button>
+            </div>
+            <p class="hint" id="panel-note"></p>
+          </div>
+        </section>
+
+        <section>
+          <div class="section-head">
+            <span class="section-title">
+              <svg class="ico" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="3" width="12" height="10" rx="1.8"/>
+                <path d="M6.75 6.25 10.25 8l-3.5 1.75z" fill="currentColor" stroke="none"/>
+              </svg>
+              <strong id="lbl-media"></strong>
+            </span>
+            <span id="count" class="count-pill">0</span>
+          </div>
+          <div class="group">
+            <ul id="media"></ul>
+          </div>
+          <div class="error" id="error" role="alert" hidden></div>
+        </section>
+
+        <section>
+          <div class="section-head">
+            <span class="section-title">
+              <svg class="ico" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2 2l12 12"/>
+                <path d="M6.6 6.6a2 2 0 0 0 2.8 2.8"/>
+                <path d="M9.9 11.7A6.7 6.7 0 0 1 8 12c-3.3 0-5.8-2.4-6.5-4 .4-.9 1.2-2 2.4-2.8"/>
+                <path d="M6.3 4.2A6.5 6.5 0 0 1 8 4c3.3 0 5.8 2.4 6.5 4-.3.7-.9 1.6-1.7 2.3"/>
+              </svg>
+              <strong id="lbl-hidden"></strong>
+            </span>
+            <span id="hidden-count" class="count-pill">0</span>
+          </div>
+          <div class="group">
+            <ul id="hidden"></ul>
+          </div>
+        </section>
+
+        <section>
+          <div class="section-head">
+            <span class="section-title">
+              <svg class="ico" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.25 3.25h11.5l-4.5 5.2v3.8l-2.5 1.25V8.45z"/>
+              </svg>
+              <strong id="lbl-filters"></strong>
+            </span>
+          </div>
+          <div class="group filters-body">
+            <div class="field">
+              <label id="lbl-minsize" for="minSize"></label>
+              <input id="minSize" type="number" min="0" inputmode="numeric" />
+            </div>
+            <div class="field">
+              <label id="lbl-domains" for="ignoredDomains"></label>
+              <input id="ignoredDomains" type="text" autocomplete="off" spellcheck="false" />
+            </div>
+            <div class="field">
+              <label id="lbl-exts" for="ignoredExtensions"></label>
+              <input id="ignoredExtensions" type="text" autocomplete="off" spellcheck="false" />
+            </div>
+            <div class="filters-actions">
+              <button id="save" type="button" class="primary"></button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
     <script type="module" src="popup.js"></script>
   </body>
 </html>

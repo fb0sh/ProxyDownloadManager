@@ -7,53 +7,69 @@ export const PROTOCOL_VERSION = 1;
  * any of it, and `x-*` playback session ids in particular are how an origin
  * tells a legitimate player from a stranger.
  */
-function blocked(name) {
-  const n = String(name || "").toLowerCase();
-  return (
-    n === "host" ||
-    n === "connection" ||
-    n === "keep-alive" ||
-    n === "proxy-connection" ||
-    n === "proxy-authenticate" ||
-    n === "proxy-authorization" ||
-    n === "te" ||
-    n === "trailer" ||
-    n === "transfer-encoding" ||
-    n === "upgrade" ||
-    n === "content-length" ||
-    n === "content-encoding" ||
-    n === "expect" ||
-    n === "range" ||
-    n === "if-range" ||
-    n.startsWith(":")
-  );
+const BLOCKED_HEADERS = new Set([
+  "host",
+  "connection",
+  "keep-alive",
+  "proxy-connection",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+  "content-length",
+  "content-encoding",
+  "expect",
+  "range",
+  "if-range",
+  "if-none-match",
+  "if-modified-since",
+]);
+
+const CANONICAL_HEADERS = {
+  cookie: "Cookie",
+  referer: "Referer",
+  origin: "Origin",
+  "user-agent": "User-Agent",
+  authorization: "Authorization",
+  accept: "Accept",
+  "accept-language": "Accept-Language",
+  "accept-encoding": "Accept-Encoding",
+};
+
+function blocked(lowerName) {
+  return BLOCKED_HEADERS.has(lowerName) || lowerName.startsWith(":");
 }
 
-function canonical(name) {
-  const n = String(name || "").toLowerCase();
-  const map = {
-    cookie: "Cookie",
-    referer: "Referer",
-    origin: "Origin",
-    "user-agent": "User-Agent",
-    authorization: "Authorization",
-    accept: "Accept",
-    "accept-language": "Accept-Language",
-    "accept-encoding": "Accept-Encoding",
-  };
-  return map[n] || name;
+function canonical(name, lowerName) {
+  return CANONICAL_HEADERS[lowerName] || name;
 }
 
 export function filterHeaders(input) {
   const out = {};
   if (!input) return out;
-  const entries = Array.isArray(input)
-    ? input.map((h) => [h.name, h.value])
-    : Object.entries(input);
-  for (const [k, v] of entries) {
+  if (Array.isArray(input)) {
+    for (let i = 0; i < input.length; i += 1) {
+      const h = input[i];
+      const k = h?.name;
+      const v = h?.value;
+      if (!k || v == null || v === "") continue;
+      const lower = String(k).toLowerCase();
+      if (blocked(lower)) continue;
+      const key = canonical(k, lower);
+      const strVal = String(v);
+      out[key] = key === "Cookie" && out.Cookie ? `${out.Cookie}; ${strVal}` : strVal;
+    }
+    return out;
+  }
+  for (const [k, v] of Object.entries(input)) {
     if (!k || v == null || v === "") continue;
-    if (blocked(k)) continue;
-    out[canonical(k)] = String(v);
+    const lower = String(k).toLowerCase();
+    if (blocked(lower)) continue;
+    const key = canonical(k, lower);
+    const strVal = String(v);
+    out[key] = key === "Cookie" && out.Cookie ? `${out.Cookie}; ${strVal}` : strVal;
   }
   return out;
 }
@@ -127,19 +143,30 @@ export function mediaDedupKey(url, contentType) {
  * @returns {{ totalSize: number, contentLength: number, hasContentRange: boolean, acceptRanges: string }}
  */
 export function parseResponseSizing(headers) {
-  const map = {};
+  let rawLen = "";
+  let rawAccept = "";
+  let rawRange = "";
   if (Array.isArray(headers)) {
-    for (const h of headers) {
-      if (h?.name && h.value != null) map[String(h.name).toLowerCase()] = String(h.value);
+    for (let i = 0; i < headers.length; i += 1) {
+      const h = headers[i];
+      if (!h?.name || h.value == null) continue;
+      const lower = String(h.name).toLowerCase();
+      if (lower === "content-length") rawLen = String(h.value);
+      else if (lower === "accept-ranges") rawAccept = String(h.value);
+      else if (lower === "content-range") rawRange = String(h.value);
     }
   } else if (headers && typeof headers === "object") {
     for (const [k, v] of Object.entries(headers)) {
-      if (k && v != null) map[k.toLowerCase()] = String(v);
+      if (!k || v == null) continue;
+      const lower = k.toLowerCase();
+      if (lower === "content-length") rawLen = String(v);
+      else if (lower === "accept-ranges") rawAccept = String(v);
+      else if (lower === "content-range") rawRange = String(v);
     }
   }
-  const contentLength = Math.max(0, Number(map["content-length"] || 0) || 0);
-  const acceptRanges = String(map["accept-ranges"] || "").trim().toLowerCase();
-  const cr = String(map["content-range"] || "").trim();
+  const contentLength = Math.max(0, Number(rawLen || 0) || 0);
+  const acceptRanges = rawAccept.trim().toLowerCase();
+  const cr = rawRange.trim();
   const m = /^bytes\s+(?:\d+-\d+|\*)\/(\d+)\s*$/i.exec(cr);
   if (m) {
     const total = Number(m[1]);
@@ -155,6 +182,41 @@ export function parseResponseSizing(headers) {
   };
 }
 
+function splitHeaderParams(header) {
+  const parts = [];
+  let start = 0;
+  let quote = "";
+  let escaped = false;
+  for (let i = 0; i < header.length; i += 1) {
+    const ch = header[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote) {
+      if (ch === "\\" && quote === '"') escaped = true;
+      else if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ";") {
+      parts.push(header.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(header.slice(start));
+  return parts;
+}
+
+function sanitizeHeaderFilename(name) {
+  const leaf = String(name || "")
+    .replace(/\\"/g, '"')
+    .split(/[/\\]/)
+    .pop()
+    ?.trim();
+  if (!leaf || leaf === "." || leaf === "..") return "";
+  return leaf;
+}
+
 /**
  * Extract RFC 6266 / RFC 5987 filename from a `Content-Disposition` header.
  * `filename*=` wins over `filename=`.
@@ -165,7 +227,7 @@ export function parseContentDispositionFilename(header) {
   if (!header) return "";
   let extName = "";
   let plainName = "";
-  for (const rawPart of String(header).split(";")) {
+  for (const rawPart of splitHeaderParams(String(header))) {
     const eq = rawPart.indexOf("=");
     if (eq <= 0) continue;
     const key = rawPart.slice(0, eq).trim().toLowerCase();
@@ -190,7 +252,7 @@ export function parseContentDispositionFilename(header) {
       }
     }
   }
-  return extName || plainName;
+  return sanitizeHeaderFilename(extName || plainName);
 }
 
 /**
@@ -303,7 +365,7 @@ export function navigationClearsMedia(prevUrl, nextUrl) {
  * `application/octet-stream`, so a type-only test silently misses every one of
  * them, which reads as "sniffing stopped working".
  */
-const MEDIA_EXTENSION = /\.(m4s|m4v|m4a|mp4|webm|mkv|flv|mov|aac|flac|mp3|opus|ogg|oga|wav|mpd|m3u8)(\?|$)/i;
+const MEDIA_EXTENSION = /\.(m4s|m4v|m4a|mp4|webm|mkv|flv|mov|aac|flac|mp3|opus|ogg|oga|wav|mpd|m3u8)(\?|#|$)/i;
 
 /**
  * Is this response a media file worth offering?
@@ -350,15 +412,15 @@ export function shouldSkipMediaUrl(url, meta) {
   if (!url) return true;
   if (url.startsWith("blob:") || url.startsWith("data:")) return true;
   const lower = url.toLowerCase();
-  const isM3u8 = /\.m3u8(\?|$)/.test(lower);
-  if (/\.ts(\?|$)/.test(lower) && !isM3u8) return true;
-  if (/\.f4f(\?|$)/.test(lower) || /seg\d+-frag\d+/i.test(lower)) return true;
+  const isM3u8 = /\.m3u8(\?|#|$)/.test(lower);
+  if (/\.ts(\?|#|$)/.test(lower) && !isM3u8) return true;
+  if (/\.f4f(\?|#|$)/.test(lower) || /seg\d+-frag\d+/i.test(lower)) return true;
 
   if (meta && typeof meta === "object") {
     const type = String(meta.contentType || "").toLowerCase().split(";")[0].trim();
     if ((type === "video/mp2t" || type === "audio/mp2t") && !isM3u8) return true;
 
-    const isIsoFragmentExt = /\.(m4s|cmfv|cmfa)(\?|$)/i.test(lower);
+    const isIsoFragmentExt = /\.(m4s|cmfv|cmfa)(\?|#|$)/i.test(lower);
     if (isIsoFragmentExt) {
       const status = Number(meta.statusCode || 0);
       const size = Number(meta.size || 0);
@@ -368,7 +430,7 @@ export function shouldSkipMediaUrl(url, meta) {
       }
     }
     // Tiny MP4 init header segments (`init.mp4`, `init-stream0.mp4`) in DASH/CMAF
-    if (/\/init(?:[-_a-z0-9]*)?\.(?:mp4|m4s)(\?|$)/i.test(lower)) {
+    if (/\/init(?:[-_a-z0-9]*)?\.(?:mp4|m4s)(\?|#|$)/i.test(lower)) {
       const size = Number(meta.size || 0);
       if (size > 0 && size < 64 * 1024 && meta.statusCode === 200 && !meta.hasContentRange) {
         return true;
@@ -429,16 +491,16 @@ export function describeMediaItem(item) {
   const url = String(item?.url || "");
   const type = String(item?.contentType || "").toLowerCase().split(";")[0].trim();
   const lower = url.toLowerCase();
-  const isM3u8 = type.includes("mpegurl") || /\.m3u8(\?|$)/.test(lower);
-  const isMpd = type === "application/dash+xml" || /\.mpd(\?|$)/.test(lower);
-  const isM4s = /\.m4s(\?|$)/.test(lower);
-  const biliCode = /-1-(\d+)\.m4s(\?|$)/i.exec(url)?.[1] || "";
+  const isM3u8 = type.includes("mpegurl") || /\.m3u8(\?|#|$)/.test(lower);
+  const isMpd = type === "application/dash+xml" || /\.mpd(\?|#|$)/.test(lower);
+  const isM4s = /\.m4s(\?|#|$)/.test(lower);
+  const biliCode = /-1-(\d+)\.m4s(\?|#|$)/i.exec(url)?.[1] || "";
 
   const isAudio =
     !isM3u8 &&
     !isMpd &&
     (type.startsWith("audio/") ||
-      /\.(mp3|m4a|aac|flac|opus|ogg|oga|wav)(\?|$)/i.test(lower) ||
+      /\.(mp3|m4a|aac|flac|opus|ogg|oga|wav)(\?|#|$)/i.test(lower) ||
       (isM4s && BILI_AUDIO_IDS.has(biliCode)));
 
   const kind = isM3u8 ? "HLS" : isMpd ? "DASH" : isAudio ? "AUDIO" : "VIDEO";
@@ -562,20 +624,20 @@ function extensionOf(filename, url) {
     try {
       path = new URL(url).pathname;
     } catch {
-      path = url || "";
+      path = String(url || "").split(/[?#]/)[0];
     }
   }
-  const ext = path.split(".").pop()?.toLowerCase() || "";
-  if (!ext || /[\\/]/.test(ext)) return "";
-  return ext;
+  const leaf = String(path).split(/[/\\]/).pop() || "";
+  const dot = leaf.lastIndexOf(".");
+  if (dot <= 0 || dot === leaf.length - 1) return "";
+  return leaf.slice(dot + 1).toLowerCase();
 }
 
 /** Split a comma/space separated host list, or pass an array through. */
 function hostList(patterns) {
-  if (Array.isArray(patterns)) return patterns.map((p) => String(p).trim().toLowerCase()).filter(Boolean);
-  return String(patterns || "")
-    .split(/[,\s]+/)
-    .map((p) => p.trim().toLowerCase())
+  const raw = Array.isArray(patterns) ? patterns : String(patterns || "").split(/[,\s]+/);
+  return raw
+    .map((p) => String(p).trim().toLowerCase().replace(/^\*?\./, ""))
     .filter(Boolean);
 }
 
@@ -665,11 +727,11 @@ export function interceptDecision(input) {
     return { take: false, reason: "non-get" };
   }
   if (src.restored) return { take: false, reason: "restored" };
-  if (src.bypass) return { take: false, reason: "bypass" };
   if (src.knownDynamicStream === true) {
     return { take: false, reason: "dynamic-stream" };
   }
   const ignored = ignoreReason(url, src.filename || "", src.fileSize, src.settings);
   if (ignored) return { take: false, reason: ignored };
+  if (src.bypass) return { take: false, reason: "bypass" };
   return { take: true, reason: "take" };
 }

@@ -90,7 +90,7 @@ const I18N = {
     capHlsTitle: 'HLS 流媒体分片合并',
     capHlsDesc: '解析未加密 m3u8 主/子播放列表，支持多清晰度选择与 fMP4（#EXT-X-MAP）初始化头，8 路滑动窗口并发拉取并自动合并为可播放的 .mp4 / .ts。',
     capExtTitle: '编译内置浏览器扩展',
-    capExtDesc: 'Chrome / Edge（MV3）与 Firefox（MV2）扩展直接编译内嵌在可执行文件中，启动即按版本自动同步到应用数据目录。通过本地 ws://127.0.0.1:18999 传递真实请求头与媒体嗅探列表。',
+    capExtDesc: 'Chrome / Edge / Firefox（MV3）扩展直接编译内嵌在可执行文件中，启动即按版本自动同步到应用数据目录。通过本地 ws://127.0.0.1:18999 传递真实请求头与媒体嗅探列表。',
     capUpdateTitle: 'Winc 风格自动更新（直连或代理）',
     capUpdateDesc: '后台静默检查新版本并在状态栏右下角呈现柔和蓝底更新胶囊；点击可选择直连或任一已配置代理下载，原地显示环形进度，完成后一键原子替换重启。',
     capNativeTitle: '纯 Rust + CPUI 原生速度',
@@ -164,7 +164,7 @@ const I18N = {
     capHlsTitle: 'HLS Streaming & Merge',
     capHlsDesc: 'Resolves unencrypted m3u8 master and media playlists with quality variant selection, fMP4 (#EXT-X-MAP) support, and an 8-way sliding-window pipeline merged into playable .mp4 or .ts.',
     capExtTitle: 'Embedded Browser Extensions',
-    capExtDesc: 'Chrome / Edge (MV3) and Firefox (MV2) extensions are compiled directly into the executable and auto-synced to app data on launch. Captures real headers and DOM media via local ws://127.0.0.1:18999.',
+    capExtDesc: 'Chrome / Edge / Firefox (MV3) extensions are compiled directly into the executable and auto-synced to app data on launch. Captures real headers and DOM media via local ws://127.0.0.1:18999.',
     capUpdateTitle: 'Winc Auto-Update (Direct or Proxy)',
     capUpdateDesc: 'Silently checks for updates and shows a subtle status-bar pill. Click to download via Direct or any configured proxy with an inline progress ring, then swap and relaunch in one click.',
     capNativeTitle: 'Native CPUI Speed (~7 MB)',
@@ -268,37 +268,65 @@ function safeDownloadUrl(url) {
   return null;
 }
 
+const RELEASE_CACHE_KEY = 'pdm-site-latest-release';
+const RELEASE_CACHE_TTL_MS = 5 * 60 * 1000;
+const ASSET_KEYS = ['win', 'mac-arm', 'mac-x64', 'linux', 'ext-chrome', 'ext-edge', 'ext-firefox'];
+
+const DOM = {
+  metaDesc: document.querySelector('meta[name="description"]'),
+  i18nNodes: Array.from(document.querySelectorAll('[data-i18n]')),
+  ariaLabelNodes: Array.from(document.querySelectorAll('[data-i18n-aria-label]')),
+  altNodes: Array.from(document.querySelectorAll('[data-i18n-alt]')),
+  langBtns: Array.from(document.querySelectorAll('.lang-btn')),
+  primaryBtn: document.getElementById('primary-download-btn'),
+  primaryLabel: document.getElementById('primary-download-label'),
+  primaryMeta: document.getElementById('primary-download-meta'),
+  statusEl: document.getElementById('release-status'),
+  headerVer: document.getElementById('header-version'),
+  tagLabel: document.getElementById('release-tag-label'),
+  dateLabel: document.getElementById('release-date-label'),
+  extSizeCell: document.querySelector('[data-asset-size="ext"]'),
+  assetLinks: Object.fromEntries(
+    ASSET_KEYS.map((key) => [key, document.querySelector(`[data-asset-link="${key}"]`)])
+  ),
+  assetSizes: Object.fromEntries(
+    ASSET_KEYS.map((key) => [key, document.querySelector(`[data-asset-size="${key}"]`)])
+  ),
+  lightboxTitle: document.getElementById('lightbox-title'),
+  lightboxImg: document.getElementById('lightbox-img'),
+  lightboxCaption: document.getElementById('lightbox-caption'),
+};
+
 function applyLanguage(lang) {
   currentLang = lang === 'en' ? 'en' : 'zh';
   const dict = I18N[currentLang];
 
   document.documentElement.lang = dict.htmlLang;
   document.title = dict.pageTitle;
-  const metaDesc = document.querySelector('meta[name="description"]');
-  if (metaDesc) metaDesc.setAttribute('content', dict.pageDesc);
+  if (DOM.metaDesc) DOM.metaDesc.setAttribute('content', dict.pageDesc);
 
-  for (const el of document.querySelectorAll('[data-i18n]')) {
+  for (const el of DOM.i18nNodes) {
     const key = el.dataset.i18n;
     if (typeof dict[key] === 'string') {
       el.textContent = dict[key];
     }
   }
 
-  for (const el of document.querySelectorAll('[data-i18n-aria-label]')) {
+  for (const el of DOM.ariaLabelNodes) {
     const key = el.dataset.i18nAriaLabel;
     if (typeof dict[key] === 'string') {
       el.setAttribute('aria-label', dict[key]);
     }
   }
 
-  for (const el of document.querySelectorAll('[data-i18n-alt]')) {
+  for (const el of DOM.altNodes) {
     const key = el.dataset.i18nAlt;
     if (typeof dict[key] === 'string') {
       el.setAttribute('alt', dict[key]);
     }
   }
 
-  for (const btn of document.querySelectorAll('.lang-btn')) {
+  for (const btn of DOM.langBtns) {
     btn.setAttribute('aria-pressed', String(btn.dataset.lang === currentLang));
   }
 
@@ -320,7 +348,9 @@ function matchAssets(assets) {
     if (!url) continue;
     const entry = { name: asset.name, url, size: asset.size };
 
-    if (name.endsWith('-windows-x64.exe') || (name.includes('windows') && name.endsWith('.exe'))) {
+    if (name.endsWith('-windows-x64.exe')) {
+      map.win = entry;
+    } else if (!map.win && name.includes('windows') && name.endsWith('.exe')) {
       map.win = entry;
     } else if (name.includes('macos-aarch64') && name.endsWith('.app.zip')) {
       map['mac-arm'] = entry;
@@ -341,13 +371,10 @@ function matchAssets(assets) {
 
 function renderReleaseBindings() {
   const dict = I18N[currentLang];
-  const primaryBtn = document.getElementById('primary-download-btn');
-  const primaryLabel = document.getElementById('primary-download-label');
-  const primaryMeta = document.getElementById('primary-download-meta');
-  const statusEl = document.getElementById('release-status');
-  const headerVer = document.getElementById('header-version');
-  const tagLabel = document.getElementById('release-tag-label');
-  const dateLabel = document.getElementById('release-date-label');
+  const { primaryBtn, primaryLabel, primaryMeta, statusEl, headerVer, tagLabel, dateLabel } = DOM;
+  if (!primaryBtn || !primaryLabel || !primaryMeta || !statusEl || !headerVer || !tagLabel || !dateLabel) {
+    return;
+  }
 
   if (!latestRelease) {
     primaryBtn.href = RELEASES_PAGE;
@@ -375,9 +402,9 @@ function renderReleaseBindings() {
     primaryMeta.textContent = '';
   }
 
-  for (const key of ['win', 'mac-arm', 'mac-x64', 'linux', 'ext-chrome', 'ext-edge', 'ext-firefox']) {
-    const link = document.querySelector(`[data-asset-link="${key}"]`);
-    const sizeCell = document.querySelector(`[data-asset-size="${key}"]`);
+  for (const key of ASSET_KEYS) {
+    const link = DOM.assetLinks[key];
+    const sizeCell = DOM.assetSizes[key];
     const asset = assets[key];
     if (link) {
       link.href = asset ? asset.url : RELEASES_PAGE;
@@ -387,18 +414,63 @@ function renderReleaseBindings() {
     }
   }
 
-  const extSizeCell = document.querySelector('[data-asset-size="ext"]');
-  if (extSizeCell) {
+  if (DOM.extSizeCell) {
     const sampleExt = assets['ext-chrome'] || assets['ext-edge'] || assets['ext-firefox'];
-    extSizeCell.textContent = sampleExt ? formatBytes(sampleExt.size) : '—';
+    DOM.extSizeCell.textContent = sampleExt ? formatBytes(sampleExt.size) : '—';
+  }
+}
+
+function readCachedRelease() {
+  try {
+    const raw = sessionStorage.getItem(RELEASE_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.savedAt !== 'number' || Date.now() - parsed.savedAt > RELEASE_CACHE_TTL_MS) {
+      return null;
+    }
+    if (typeof parsed.tag !== 'string' || !parsed.tag || !parsed.assets || typeof parsed.assets !== 'object') {
+      return null;
+    }
+    const assets = {};
+    for (const [key, entry] of Object.entries(parsed.assets)) {
+      const safeUrl = safeDownloadUrl(entry?.url);
+      if (safeUrl) {
+        assets[key] = { name: String(entry.name || ''), url: safeUrl, size: Number(entry.size || 0) };
+      }
+    }
+    return { tag: parsed.tag, dateStr: String(parsed.dateStr || ''), assets };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedRelease(release) {
+  try {
+    sessionStorage.setItem(RELEASE_CACHE_KEY, JSON.stringify({ ...release, savedAt: Date.now() }));
+  } catch {
+    // Ignore private-mode storage errors.
   }
 }
 
 async function fetchLatestRelease() {
+  const cached = readCachedRelease();
+  if (cached) {
+    latestRelease = cached;
+    renderReleaseBindings();
+    return;
+  }
+
+  let controller = null;
+  let timeoutId = null;
   try {
-    const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-      ? AbortSignal.timeout(8000)
-      : undefined;
+    let signal;
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      signal = AbortSignal.timeout(8000);
+    } else if (typeof AbortController !== 'undefined') {
+      controller = new AbortController();
+      signal = controller.signal;
+      timeoutId = setTimeout(() => controller.abort(), 8000);
+    }
     const resp = await fetch(RELEASES_API, {
       headers: { Accept: 'application/vnd.github+json' },
       signal,
@@ -410,9 +482,12 @@ async function fetchLatestRelease() {
     const dateStr = typeof data.published_at === 'string' ? data.published_at.slice(0, 10) : '';
     const assets = Array.isArray(data.assets) ? matchAssets(data.assets) : {};
     latestRelease = { tag, dateStr, assets };
+    writeCachedRelease(latestRelease);
     renderReleaseBindings();
   } catch {
     // Offline or GitHub API rate-limited: fallback links already point to Releases.
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
   }
 }
 
@@ -424,6 +499,10 @@ function initTabs() {
   const hasNativeFocusgroup = Object.hasOwn(HTMLElement.prototype, 'focusGroup');
 
   function activateTab(nextTab, { focus = false } = {}) {
+    if (nextTab.getAttribute('aria-selected') === 'true') {
+      if (focus) nextTab.focus();
+      return;
+    }
     for (const tab of tabs) {
       const selected = tab === nextTab;
       tab.setAttribute('aria-selected', String(selected));
@@ -491,12 +570,10 @@ function updateLightboxText() {
   const shot = SHOTS[currentLightboxShot];
   if (!shot) return;
   const dict = I18N[currentLang];
-  const titleEl = document.getElementById('lightbox-title');
-  const imgEl = document.getElementById('lightbox-img');
-  const captionEl = document.getElementById('lightbox-caption');
+  const { lightboxTitle: titleEl, lightboxImg: imgEl, lightboxCaption: captionEl } = DOM;
   if (titleEl) titleEl.textContent = dict[shot.titleKey];
   if (imgEl) {
-    imgEl.src = shot.src;
+    if (imgEl.getAttribute('src') !== shot.src) imgEl.src = shot.src;
     imgEl.width = shot.width;
     imgEl.height = shot.height;
     imgEl.alt = dict[shot.altKey];
@@ -542,7 +619,7 @@ function initLightbox() {
 }
 
 function initLangSwitch() {
-  for (const btn of document.querySelectorAll('.lang-btn')) {
+  for (const btn of DOM.langBtns) {
     btn.addEventListener('click', () => {
       const nextLang = btn.dataset.lang;
       if (nextLang && nextLang !== currentLang) {
