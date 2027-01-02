@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.25.3] - 2027-01-02
+
 ### Fixed
 
 - 修复 Windows 系统通知显示 PowerShell 图标的问题：启动时通过 `SetCurrentProcessExplicitAppUserModelID` 与 `HKCU\Software\Classes\AppUserModelId` 注册应用标识与白底蓝箭头图标（Linux 同步指定通知图标），免安装便携版也可正确显示 ProxyDownloadManager 图标与名称
