@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.25.1] - 2027-01-01
+
 ### Fixed
 
 - 修复多项核心引擎并发与边界缺陷：`WorkerPool` 统一锁序消除任务失联与重复启动竞态、`ProgressLedger` 防止延迟错误覆盖已完成状态、`NetworkPool` 重建代次保护、组合限速并发等待修复约 50% 吞吐损失、跨域重定向自动剥离 `Authorization`/`Cookie` 防 S3/OSS 400、开放式 `Range` 收到 200 截断后正确切换全量下载、RFC 9110 `Content-Range` 严检、HLS 重定向基准 URI / `#EXT-X-SESSION-KEY` / 合并取消保护与 `#EXT-X-BYTERANGE` 零偏移落盘、磁盘满写入失败立即暴露避免死循环重试、非 ASCII 长文件名与 Windows 保留名安全处理、悬挂符号链接占用检测、IPv6 代理自动加括号、SemVer 预发布版本比较、配置/进度文件原子落盘与 WebSocket 握手超时
