@@ -41,8 +41,12 @@ pub const DETAILS_HEIGHT_ADVANCED: f32 = 460.0;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub fn window_new_download() -> Window {
-    Window::named("new-download")
+pub const NEW_DOWNLOAD_CASCADE_STEP: f32 = 28.0;
+pub const NEW_DOWNLOAD_CASCADE_SLOTS: u64 = 6;
+pub const NEW_DOWNLOAD_TOPMOST_PULSE_MS: u64 = 200;
+
+pub fn window_new_download(dialog_id: u64) -> Window {
+    Window::named(("new-download", dialog_id))
 }
 
 pub fn window_details() -> Window {
@@ -81,7 +85,12 @@ pub fn new_download_window_options(title: &str) -> Options {
         Options::new(title)
             .size(NEW_DOWNLOAD_WIDTH, NEW_DOWNLOAD_HEIGHT)
             .min_size(480.0, 420.0)
-            .centered(),
+            .centered()
+            .focused(true)
+            // Start briefly topmost so Windows/Linux place browser-triggered popups
+            // in front of Chrome/Edge despite OS foreground-focus locks; `new_download::render`
+            // releases `always_on_top` after `NEW_DOWNLOAD_TOPMOST_PULSE_MS`.
+            .always_on_top(true),
     );
     if let Some(icon) = desktop::app_window_icon() {
         opts = opts.icon(icon);
@@ -417,6 +426,12 @@ pub struct NewDownloadState {
     pub submit_seq: u64,
     pub submitting: bool,
     pub submit_error: Option<String>,
+    /// Release `always_on_top` once this deadline passes (topmost pulse for foregrounding).
+    pub topmost_until: Option<Instant>,
+    /// Re-apply `always_on_top(true)` on next frame when re-focusing an existing open window.
+    pub pending_raise_topmost: bool,
+    /// One-shot IDM-style cascade offset applied after initial centered placement.
+    pub cascade_offset_px: f32,
 }
 
 impl NewDownloadState {
@@ -456,6 +471,9 @@ impl NewDownloadState {
             submit_seq: 0,
             submitting: false,
             submit_error: None,
+            topmost_until: None,
+            pending_raise_topmost: false,
+            cascade_offset_px: 0.0,
         }
     }
 
@@ -1059,7 +1077,7 @@ pub struct PdmApp {
     pub(crate) sorted_proxy_names: Vec<String>,
     proxies_rev: u64,
     proxy_direct_opts_key: Option<(u64, Lang)>,
-    proxy_direct_opts: Vec<(String, String)>,
+    pub(crate) proxy_direct_opts: Vec<(String, String)>,
     pub lang: Lang,
     pub downloads: Vec<DownloadItem>,
     id_to_index: HashMap<u64, usize>,
@@ -1075,8 +1093,10 @@ pub struct PdmApp {
 
     pub active_dialog: Option<ActiveDialog>,
     pub dialog_just_opened: bool,
-    pub new_download: NewDownloadState,
-    pub pending_new_downloads: VecDeque<PendingDownloadRequest>,
+    pub new_downloads: HashMap<u64, NewDownloadState>,
+    new_download_windows: HashMap<Window, u64>,
+    next_new_download_id: u64,
+    new_download_cascade_slot: u64,
     seen_request_ids: HashSet<String>,
     seen_request_order: VecDeque<String>,
     next_submit_seq: u64,
@@ -1097,13 +1117,12 @@ pub struct PdmApp {
     initial_main_opened: bool,
     main_opened_once: bool,
     main_window_open: bool,
-    new_download_window_open: bool,
     details_window_open: bool,
 
     // Queued window commands applied in `App::update`
     pending_open_main: bool,
-    pending_open_new_download: bool,
-    pending_close_new_download: bool,
+    pending_open_new_downloads: Vec<u64>,
+    pending_close_new_downloads: Vec<u64>,
     pending_open_details: Option<u64>,
     pending_close_details: bool,
     pending_quit: bool,
@@ -1135,7 +1154,6 @@ impl PdmApp {
             .enumerate()
             .map(|(idx, d)| (d.id, idx))
             .collect();
-        let new_download = NewDownloadState::new(&settings);
         let mut speed_tracker = SpeedTracker::new();
         speed_tracker.update(&downloads);
 
@@ -1167,8 +1185,10 @@ impl PdmApp {
             icon_cache: IconBitmapCache::new(),
             active_dialog: None,
             dialog_just_opened: false,
-            new_download,
-            pending_new_downloads: VecDeque::new(),
+            new_downloads: HashMap::new(),
+            new_download_windows: HashMap::new(),
+            next_new_download_id: 1,
+            new_download_cascade_slot: 0,
             seen_request_ids: HashSet::new(),
             seen_request_order: VecDeque::new(),
             next_submit_seq: 1,
@@ -1187,11 +1207,10 @@ impl PdmApp {
             initial_main_opened: false,
             main_opened_once: false,
             main_window_open: false,
-            new_download_window_open: false,
             details_window_open: false,
             pending_open_main: false,
-            pending_open_new_download: false,
-            pending_close_new_download: false,
+            pending_open_new_downloads: Vec::new(),
+            pending_close_new_downloads: Vec::new(),
             pending_open_details: None,
             pending_close_details: false,
             pending_quit: false,
@@ -1343,66 +1362,57 @@ impl PdmApp {
     }
 
     pub fn open_new_download_window(&mut self, initial_url: Option<String>) {
-        let is_busy_open = (self.new_download_window_open || self.pending_open_new_download)
-            && (!self.new_download.url.trim().is_empty() || self.new_download.submitting);
-        if is_busy_open {
-            if let Some(u) = initial_url.filter(|u| !u.is_empty()) {
-                self.pending_new_downloads
-                    .push_back(PendingDownloadRequest {
-                        url: u,
-                        ..Default::default()
-                    });
+        let trimmed_url = initial_url.filter(|u| !u.trim().is_empty());
+        // Manual blank "+ New" / hotkey: reuse an existing open blank window if one exists
+        // so double-clicking "+ New" doesn't spawn redundant empty forms.
+        if trimmed_url.is_none() {
+            if let Some((&existing_id, st)) = self.new_downloads.iter_mut().find(|(_, st)| {
+                st.url.trim().is_empty() && st.filename.is_empty() && !st.submitting
+            }) {
+                st.topmost_until =
+                    Some(Instant::now() + Duration::from_millis(NEW_DOWNLOAD_TOPMOST_PULSE_MS));
+                st.pending_raise_topmost = true;
+                if !self.pending_open_new_downloads.contains(&existing_id) {
+                    self.pending_open_new_downloads.push(existing_id);
+                }
+                desktop::activate_app();
+                self.wake_if_outside_update();
+                return;
             }
-            self.pending_open_new_download = true;
-            self.wake_if_outside_update();
-            return;
         }
-        self.next_submit_seq = self.next_submit_seq.wrapping_add(1);
+
         let mut st = NewDownloadState::new(&self.settings);
-        st.submit_seq = self.next_submit_seq;
-        if let Some(u) = initial_url {
-            if !u.is_empty() {
-                st.apply_url(u);
-            }
+        if let Some(u) = trimmed_url {
+            st.apply_url(u);
         }
-        self.new_download = st;
-        self.pending_open_new_download = true;
+        let dialog_id = register_new_download_dialog(
+            &mut self.new_downloads,
+            &mut self.new_download_windows,
+            &mut self.next_new_download_id,
+            &mut self.new_download_cascade_slot,
+            &mut self.next_submit_seq,
+            st,
+        );
+        self.pending_open_new_downloads.push(dialog_id);
+        desktop::activate_app();
         self.wake_if_outside_update();
     }
 
     pub fn open_new_download_request(&mut self, req: PendingDownloadRequest) {
-        let window_busy = (self.new_download_window_open || self.pending_open_new_download)
-            && (!self.new_download.url.is_empty()
-                || self.new_download.submitting
-                || !self.pending_new_downloads.is_empty());
-        if enqueue_or_apply_new_download_request(
-            &mut self.new_download,
-            &mut self.pending_new_downloads,
+        if let Some(dialog_id) = open_independent_new_download_request(
+            &mut self.new_downloads,
+            &mut self.new_download_windows,
+            &mut self.next_new_download_id,
+            &mut self.new_download_cascade_slot,
             &mut self.seen_request_ids,
             &mut self.seen_request_order,
             &mut self.next_submit_seq,
             &self.settings,
-            window_busy,
             req,
         ) {
-            self.pending_open_new_download = true;
+            self.pending_open_new_downloads.push(dialog_id);
             desktop::activate_app();
             self.wake_if_outside_update();
-        }
-    }
-
-    pub fn advance_or_close_new_download(&mut self) {
-        if advance_queued_new_download(
-            &mut self.new_download,
-            &mut self.pending_new_downloads,
-            &mut self.next_submit_seq,
-            &self.settings,
-        ) {
-            self.pending_open_new_download = true;
-            desktop::activate_app();
-            self.wake_if_outside_update();
-        } else {
-            self.close_new_download_window();
         }
     }
 
@@ -1420,9 +1430,15 @@ impl PdmApp {
         self.wake_if_outside_update();
     }
 
-    pub fn close_new_download_window(&mut self) {
-        self.new_download.cancel_pending_probe();
-        self.pending_close_new_download = true;
+    pub fn close_new_download_window(&mut self, dialog_id: u64) {
+        if let Some(st) = self.new_downloads.get_mut(&dialog_id) {
+            st.cancel_pending_probe();
+        }
+        self.pending_open_new_downloads
+            .retain(|&id| id != dialog_id);
+        if !self.pending_close_new_downloads.contains(&dialog_id) {
+            self.pending_close_new_downloads.push(dialog_id);
+        }
         self.wake_if_outside_update();
     }
 
@@ -1436,8 +1452,11 @@ impl PdmApp {
         self.dialog_just_opened = false;
     }
 
-    pub fn spawn_probe(&mut self) {
-        let (seq, key, url, headers, proxy_name) = self.new_download.begin_probe();
+    pub fn spawn_probe(&mut self, dialog_id: u64) {
+        let Some(st) = self.new_downloads.get_mut(&dialog_id) else {
+            return;
+        };
+        let (seq, key, url, headers, proxy_name) = st.begin_probe();
         let dm = self.dm.clone();
         let sender = self.sender.clone();
         self.rt.spawn(async move {
@@ -1446,6 +1465,7 @@ impl PdmApp {
                 .await
                 .map_err(|e| e.to_string());
             sender.send(UiMsg::ProbeResult {
+                dialog_id,
                 seq,
                 probe_key: key,
                 result: res,
@@ -1453,24 +1473,27 @@ impl PdmApp {
         });
     }
 
-    pub fn spawn_start_download(&mut self, start_paused: bool) {
-        let raw_target = if !self.new_download.selected_variant_uri.is_empty() {
-            self.new_download.selected_variant_uri.trim()
-        } else {
-            self.new_download.url.trim()
+    pub fn spawn_start_download(&mut self, dialog_id: u64, start_paused: bool) {
+        let Some(st) = self.new_downloads.get_mut(&dialog_id) else {
+            return;
         };
-        if raw_target.is_empty() || self.new_download.submitting {
+        let raw_target = if !st.selected_variant_uri.is_empty() {
+            st.selected_variant_uri.trim()
+        } else {
+            st.url.trim()
+        };
+        if raw_target.is_empty() || st.submitting {
             return;
         }
         let target_url = raw_target.to_string();
-        self.new_download.submitting = true;
-        self.new_download.submit_error = None;
-        let submit_seq = self.new_download.submit_seq;
-        let filename = self.new_download.filename.clone();
-        let save_path = self.new_download.save_path.clone();
-        let proxy_name = self.new_download.proxy_name.clone();
-        let connections = self.new_download.connections;
-        let headers = self.new_download.headers_map();
+        st.submitting = true;
+        st.submit_error = None;
+        let submit_seq = st.submit_seq;
+        let filename = st.filename.clone();
+        let save_path = st.save_path.clone();
+        let proxy_name = st.proxy_name.clone();
+        let connections = st.connections;
+        let headers = st.headers_map();
         let dm = self.dm.clone();
         let sender = self.sender.clone();
         self.rt.spawn(async move {
@@ -1488,6 +1511,7 @@ impl PdmApp {
                 .await
                 .map_err(|e| e.to_string());
             sender.send(UiMsg::DownloadStartedFromDialog {
+                dialog_id,
                 submit_seq,
                 result: res,
             });
@@ -1610,35 +1634,34 @@ impl PdmApp {
         if self.lang != prev_lang {
             self.refresh_tray_menu();
         }
-        // Sync untouched fields in NewDownloadState and clear any deleted proxy selection
-        if !self.new_download.save_path_touched {
-            self.new_download.save_path = self.settings.download_dir.clone();
-        }
-        if !self.new_download.connection_touched {
-            self.new_download.connections = self.settings.max_connections;
-        }
-        let prev_new_dl_proxy = self.new_download.proxy_name.clone();
-        if !self.new_download.proxy_touched {
-            self.new_download.proxy_name = if !self.settings.default_proxy.is_empty()
-                && self
-                    .settings
-                    .proxies
-                    .contains_key(&self.settings.default_proxy)
+        // Sync untouched fields across all open New Download windows and clear any deleted proxy selection
+        for st in self.new_downloads.values_mut() {
+            if !st.save_path_touched {
+                st.save_path = self.settings.download_dir.clone();
+            }
+            if !st.connection_touched {
+                st.connections = self.settings.max_connections;
+            }
+            let prev_proxy = st.proxy_name.clone();
+            if !st.proxy_touched {
+                st.proxy_name = if !self.settings.default_proxy.is_empty()
+                    && self
+                        .settings
+                        .proxies
+                        .contains_key(&self.settings.default_proxy)
+                {
+                    self.settings.default_proxy.clone()
+                } else {
+                    String::new()
+                };
+            } else if !st.proxy_name.is_empty()
+                && !self.settings.proxies.contains_key(&st.proxy_name)
             {
-                self.settings.default_proxy.clone()
-            } else {
-                String::new()
-            };
-        } else if !self.new_download.proxy_name.is_empty()
-            && !self
-                .settings
-                .proxies
-                .contains_key(&self.new_download.proxy_name)
-        {
-            self.new_download.proxy_name.clear();
-        }
-        if self.new_download_window_open && self.new_download.proxy_name != prev_new_dl_proxy {
-            self.new_download.schedule_probe_if_needed();
+                st.proxy_name.clear();
+            }
+            if st.proxy_name != prev_proxy {
+                st.schedule_probe_if_needed();
+            }
         }
         self.dm
             .set_global_rate_limit(self.settings.global_rate_limit);
@@ -2128,36 +2151,49 @@ impl PdmApp {
                 self.ws_listening = listening;
             }
             UiMsg::ProbeResult {
+                dialog_id,
                 seq,
                 probe_key,
                 result,
             } => {
-                if self.new_download.on_probe_result(seq, probe_key, result) {
-                    self.spawn_probe();
+                if let Some(st) = self.new_downloads.get_mut(&dialog_id) {
+                    if st.on_probe_result(seq, probe_key, result) {
+                        self.spawn_probe(dialog_id);
+                    }
                 }
             }
-            UiMsg::DownloadStartedFromDialog { submit_seq, result } => {
-                let outcome = apply_submit_result(&mut self.new_download, submit_seq, result);
-                match outcome {
-                    SubmitOutcome::Started {
-                        id,
-                        matched_current,
-                    } => {
-                        self.upsert_download_from_ledger(id);
-                        self.open_details_window(id);
-                        if matched_current {
-                            self.advance_or_close_new_download();
+            UiMsg::DownloadStartedFromDialog {
+                dialog_id,
+                submit_seq,
+                result,
+            } => {
+                if let Some(st) = self.new_downloads.get_mut(&dialog_id) {
+                    let outcome = apply_submit_result(st, submit_seq, result);
+                    match outcome {
+                        SubmitOutcome::Started {
+                            id,
+                            matched_current,
+                        } => {
+                            self.upsert_download_from_ledger(id);
+                            self.open_details_window(id);
+                            if matched_current {
+                                self.close_new_download_window(dialog_id);
+                            }
                         }
+                        SubmitOutcome::Failed | SubmitOutcome::Stale => {}
                     }
-                    SubmitOutcome::Failed | SubmitOutcome::Stale => {}
+                } else if let Ok(id) = result {
+                    self.upsert_download_from_ledger(id);
                 }
             }
             UiMsg::FolderPicked { target, path } => {
                 if let Some(dir) = path {
                     match target {
-                        FolderPickerTarget::NewDownloadSavePath => {
-                            self.new_download.save_path_touched = true;
-                            self.new_download.save_path = dir;
+                        FolderPickerTarget::NewDownloadSavePath(dialog_id) => {
+                            if let Some(st) = self.new_downloads.get_mut(&dialog_id) {
+                                st.save_path_touched = true;
+                                st.save_path = dir;
+                            }
                         }
                         FolderPickerTarget::SettingsDownloadDir => {
                             if let Some(ActiveDialog::Settings(st)) = &mut self.active_dialog {
@@ -2354,24 +2390,52 @@ enum SubmitOutcome {
 
 const MAX_SEEN_REQUEST_IDS: usize = 512;
 
-/// Enqueue `req` when the New Download window is already busy/open, or load it directly
-/// into `current` otherwise. Deduplicates by `request_id` across a bounded window of recent
-/// requests so long-running sessions cannot leak unbounded memory.
-/// Returns `true` if the window should be opened/focused.
+/// Allocate a new independent New Download window entry with a unique `dialog_id`,
+/// fresh `submit_seq`, IDM-style cascade offset, and foreground topmost pulse.
+fn register_new_download_dialog(
+    dialogs: &mut HashMap<u64, NewDownloadState>,
+    window_map: &mut HashMap<Window, u64>,
+    next_dialog_id: &mut u64,
+    cascade_slot: &mut u64,
+    next_submit_seq: &mut u64,
+    mut st: NewDownloadState,
+) -> u64 {
+    if dialogs.is_empty() {
+        *cascade_slot = 0;
+    }
+    let dialog_id = *next_dialog_id;
+    *next_dialog_id = next_dialog_id.wrapping_add(1).max(1);
+    *next_submit_seq = next_submit_seq.wrapping_add(1);
+    st.submit_seq = *next_submit_seq;
+    st.topmost_until = Some(Instant::now() + Duration::from_millis(NEW_DOWNLOAD_TOPMOST_PULSE_MS));
+    st.cascade_offset_px =
+        ((*cascade_slot % NEW_DOWNLOAD_CASCADE_SLOTS) as f32) * NEW_DOWNLOAD_CASCADE_STEP;
+    *cascade_slot = cascade_slot.wrapping_add(1);
+    let win = window_new_download(dialog_id);
+    dialogs.insert(dialog_id, st);
+    window_map.insert(win, dialog_id);
+    dialog_id
+}
+
+/// Create a dedicated independent New Download window state for `req` (IDM style: every
+/// download request opens its own dialog immediately rather than queuing behind an open one).
+/// Deduplicates by `request_id` across a bounded window of recent requests.
+/// Returns `Some(dialog_id)` if a new dialog was created, `None` if deduplicated.
 #[allow(clippy::too_many_arguments)]
-fn enqueue_or_apply_new_download_request(
-    current: &mut NewDownloadState,
-    queue: &mut VecDeque<PendingDownloadRequest>,
+fn open_independent_new_download_request(
+    dialogs: &mut HashMap<u64, NewDownloadState>,
+    window_map: &mut HashMap<Window, u64>,
+    next_dialog_id: &mut u64,
+    cascade_slot: &mut u64,
     seen_request_ids: &mut HashSet<String>,
     seen_request_order: &mut VecDeque<String>,
     next_submit_seq: &mut u64,
     settings: &Settings,
-    window_busy: bool,
     req: PendingDownloadRequest,
-) -> bool {
+) -> Option<u64> {
     if !req.request_id.is_empty() {
         if !seen_request_ids.insert(req.request_id.clone()) {
-            return false;
+            return None;
         }
         seen_request_order.push_back(req.request_id.clone());
         while seen_request_order.len() > MAX_SEEN_REQUEST_IDS {
@@ -2380,37 +2444,17 @@ fn enqueue_or_apply_new_download_request(
             }
         }
     }
-    if window_busy {
-        queue.push_back(req);
-    } else {
-        *next_submit_seq = next_submit_seq.wrapping_add(1);
-        let mut st = NewDownloadState::new(settings);
-        st.submit_seq = *next_submit_seq;
-        st.apply_request(req);
-        sanitize_new_download_proxy(&mut st, settings);
-        *current = st;
-    }
-    true
-}
-
-/// Pop the next queued browser request into `current` with a fresh `submit_seq`.
-/// Returns `true` if a queued request was loaded, `false` if the queue was empty.
-fn advance_queued_new_download(
-    current: &mut NewDownloadState,
-    queue: &mut VecDeque<PendingDownloadRequest>,
-    next_submit_seq: &mut u64,
-    settings: &Settings,
-) -> bool {
-    let Some(next) = queue.pop_front() else {
-        return false;
-    };
-    *next_submit_seq = next_submit_seq.wrapping_add(1);
     let mut st = NewDownloadState::new(settings);
-    st.submit_seq = *next_submit_seq;
-    st.apply_request(next);
+    st.apply_request(req);
     sanitize_new_download_proxy(&mut st, settings);
-    *current = st;
-    true
+    Some(register_new_download_dialog(
+        dialogs,
+        window_map,
+        next_dialog_id,
+        cascade_slot,
+        next_submit_seq,
+        st,
+    ))
 }
 
 /// Ensure a browser request's `proxy_name` refers to a currently configured proxy;
@@ -2630,28 +2674,32 @@ impl App for PdmApp {
         }
         self.main_window_open = main_is_open;
 
-        // Detect user closing the New Download window (e.g. via OS × button):
-        // cancel any pending debounced probe and advance to the next queued request if any.
-        let new_dl_win = window_new_download();
-        let new_dl_is_open = app.windows().contains(&new_dl_win);
-        if self.new_download_window_open && !new_dl_is_open && !self.pending_open_new_download {
-            self.new_download.cancel_pending_probe();
-            self.new_download_window_open = false;
-            if advance_queued_new_download(
-                &mut self.new_download,
-                &mut self.pending_new_downloads,
-                &mut self.next_submit_seq,
-                &self.settings,
-            ) {
-                self.pending_open_new_download = true;
+        // Detect user closing any New Download window (e.g. via OS × button):
+        // cancel its pending debounced probe and drop its per-window state.
+        let open_windows = app.windows();
+        let closed_dialog_ids: Vec<u64> = self
+            .new_downloads
+            .keys()
+            .copied()
+            .filter(|id| {
+                !open_windows.contains(&window_new_download(*id))
+                    && !self.pending_open_new_downloads.contains(id)
+            })
+            .collect();
+        for dialog_id in closed_dialog_ids {
+            if let Some(mut st) = self.new_downloads.remove(&dialog_id) {
+                st.cancel_pending_probe();
             }
-        } else {
-            self.new_download_window_open = new_dl_is_open;
+            self.new_download_windows
+                .remove(&window_new_download(dialog_id));
+        }
+        if self.new_downloads.is_empty() {
+            self.new_download_cascade_slot = 0;
         }
 
         // Detect user closing the Details window via OS × button and clear stale state.
         let det_win = window_details();
-        let det_is_open = app.windows().contains(&det_win);
+        let det_is_open = open_windows.contains(&det_win);
         if self.details_window_open && !det_is_open && self.pending_open_details.is_none() {
             self.details = None;
             self.details_window_open = false;
@@ -2662,13 +2710,19 @@ impl App for PdmApp {
         // Drain async/core channel
         self.drain_messages();
 
-        // Fire debounced probe only while the New Download window is open
-        if self.new_download_window_open {
-            if let Some(due) = self.new_download.probe_due_at {
-                if Instant::now() >= due {
-                    self.spawn_probe();
-                }
-            }
+        // Fire debounced probes across all open New Download windows
+        let now = Instant::now();
+        let due_probes: Vec<u64> = self
+            .new_downloads
+            .iter()
+            .filter_map(|(&dialog_id, st)| {
+                st.probe_due_at
+                    .is_some_and(|due| now >= due)
+                    .then_some(dialog_id)
+            })
+            .collect();
+        for dialog_id in due_probes {
+            self.spawn_probe(dialog_id);
         }
 
         // Periodic 1s speed decay tick when downloads are active
@@ -2700,20 +2754,35 @@ impl App for PdmApp {
             self.main_window_open = true;
         }
 
-        if std::mem::take(&mut self.pending_open_new_download) {
-            let w = window_new_download();
-            if app.windows().contains(&w) {
-                app.focus_window(w);
-            } else {
-                app.open_window(w, new_download_window_options(self.s().new_download.title));
+        let to_open = std::mem::take(&mut self.pending_open_new_downloads);
+        if !to_open.is_empty() {
+            desktop::activate_app();
+            let title = self.s().new_download.title;
+            for dialog_id in to_open {
+                if !self.new_downloads.contains_key(&dialog_id) {
+                    continue;
+                }
+                let w = window_new_download(dialog_id);
+                if app.windows().contains(&w) {
+                    app.focus_window(w);
+                } else {
+                    app.open_window(w, new_download_window_options(title));
+                    app.focus_window(w);
+                }
             }
-            self.new_download_window_open = true;
         }
 
-        if std::mem::take(&mut self.pending_close_new_download) {
-            self.new_download.cancel_pending_probe();
-            self.new_download_window_open = false;
-            app.close_window(window_new_download());
+        let to_close = std::mem::take(&mut self.pending_close_new_downloads);
+        for dialog_id in to_close {
+            if let Some(mut st) = self.new_downloads.remove(&dialog_id) {
+                st.cancel_pending_probe();
+            }
+            let w = window_new_download(dialog_id);
+            self.new_download_windows.remove(&w);
+            app.close_window(w);
+        }
+        if self.new_downloads.is_empty() {
+            self.new_download_cascade_slot = 0;
         }
 
         if let Some(id) = self.pending_open_details.take() {
@@ -2748,7 +2817,7 @@ impl App for PdmApp {
 
         // If no tray is available and every window closed, quit cleanly.
         let any_window_open =
-            self.main_window_open || self.new_download_window_open || self.details_window_open;
+            self.main_window_open || !self.new_downloads.is_empty() || self.details_window_open;
         if self.tray_initialized
             && self.tray.is_none()
             && self.initial_main_opened
@@ -2767,8 +2836,8 @@ impl App for PdmApp {
         let win = ui.window();
         if win == Window::MAIN {
             crate::ui::main_window::render(self, ui);
-        } else if win == window_new_download() {
-            crate::ui::new_download::render(self, ui);
+        } else if let Some(&dialog_id) = self.new_download_windows.get(&win) {
+            crate::ui::new_download::render(self, ui, dialog_id);
         } else if win == window_details() {
             crate::ui::details::render(self, ui);
         }
@@ -3121,10 +3190,12 @@ mod tests {
     }
 
     #[test]
-    fn dual_browser_requests_queue_in_fifo_order_and_deduplicate_request_ids() {
+    fn dual_browser_requests_open_independent_cascaded_windows_and_deduplicate_request_ids() {
         let settings = Settings::default();
-        let mut current = NewDownloadState::new(&settings);
-        let mut queue = VecDeque::new();
+        let mut dialogs = HashMap::new();
+        let mut window_map = HashMap::new();
+        let mut next_dialog_id = 1u64;
+        let mut cascade_slot = 0u64;
         let mut seen = HashSet::new();
         let mut seen_order = VecDeque::new();
         let mut next_seq = 0u64;
@@ -3142,66 +3213,64 @@ mod tests {
             ..Default::default()
         };
 
-        // Request #1 arrives while window is closed -> loads immediately
-        assert!(enqueue_or_apply_new_download_request(
-            &mut current,
-            &mut queue,
+        // Request #1 opens its own window at cascade offset 0 with topmost pulse
+        let id1 = open_independent_new_download_request(
+            &mut dialogs,
+            &mut window_map,
+            &mut next_dialog_id,
+            &mut cascade_slot,
             &mut seen,
             &mut seen_order,
             &mut next_seq,
             &settings,
-            false,
             req1.clone(),
-        ));
-        assert_eq!(current.url, "https://cdn.example/video.mp4");
-        assert_eq!(current.submit_seq, 1);
-        assert!(queue.is_empty());
+        )
+        .expect("req1 opens dialog");
+        assert_eq!(dialogs[&id1].url, "https://cdn.example/video.mp4");
+        assert_eq!(dialogs[&id1].cascade_offset_px, 0.0);
+        assert!(dialogs[&id1].topmost_until.is_some());
 
-        // Request #2 arrives while window is open -> enqueued without clobbering #1
-        assert!(enqueue_or_apply_new_download_request(
-            &mut current,
-            &mut queue,
+        // Request #2 opens a SECOND independent window simultaneously (IDM style), cascaded by 28px
+        let id2 = open_independent_new_download_request(
+            &mut dialogs,
+            &mut window_map,
+            &mut next_dialog_id,
+            &mut cascade_slot,
             &mut seen,
             &mut seen_order,
             &mut next_seq,
             &settings,
-            true,
             req2,
-        ));
-        assert_eq!(current.url, "https://cdn.example/video.mp4");
-        assert_eq!(queue.len(), 1);
+        )
+        .expect("req2 opens independent dialog");
+        assert_ne!(id1, id2);
+        assert_ne!(window_new_download(id1), window_new_download(id2));
+        assert_eq!(dialogs.len(), 2);
+        assert_eq!(window_map.len(), 2);
+        assert_eq!(dialogs[&id1].url, "https://cdn.example/video.mp4");
+        assert_eq!(dialogs[&id2].url, "https://cdn.example/audio.m4a");
+        assert_eq!(dialogs[&id2].cascade_offset_px, NEW_DOWNLOAD_CASCADE_STEP);
+        assert!(dialogs[&id2].topmost_until.is_some());
 
-        // Duplicate request_id #1 is ignored even after #2 arrives
-        assert!(!enqueue_or_apply_new_download_request(
-            &mut current,
-            &mut queue,
+        // Duplicate request_id #1 is ignored without spawning a 3rd window
+        assert!(open_independent_new_download_request(
+            &mut dialogs,
+            &mut window_map,
+            &mut next_dialog_id,
+            &mut cascade_slot,
             &mut seen,
             &mut seen_order,
             &mut next_seq,
             &settings,
-            true,
             req1,
-        ));
-        assert_eq!(queue.len(), 1);
+        )
+        .is_none());
+        assert_eq!(dialogs.len(), 2);
 
-        // Submitting #1 advances smoothly to #2 with a fresh submit_seq
-        assert!(advance_queued_new_download(
-            &mut current,
-            &mut queue,
-            &mut next_seq,
-            &settings,
-        ));
-        assert_eq!(current.url, "https://cdn.example/audio.m4a");
-        assert_eq!(current.submit_seq, 2);
-        assert!(queue.is_empty());
-
-        // No more queued requests
-        assert!(!advance_queued_new_download(
-            &mut current,
-            &mut queue,
-            &mut next_seq,
-            &settings,
-        ));
+        // Window options default to focused + always_on_top for immediate foregrounding
+        let opts = new_download_window_options("New Download");
+        assert!(opts.always_on_top);
+        assert!(opts.focused);
     }
 
     #[test]
@@ -3328,8 +3397,10 @@ mod tests {
     #[test]
     fn seen_request_ids_evicts_oldest_past_cap() {
         let settings = Settings::default();
-        let mut current = NewDownloadState::new(&settings);
-        let mut queue = VecDeque::new();
+        let mut dialogs = HashMap::new();
+        let mut window_map = HashMap::new();
+        let mut next_dialog_id = 1u64;
+        let mut cascade_slot = 0u64;
         let mut seen = HashSet::new();
         let mut seen_order = VecDeque::new();
         let mut next_seq = 0u64;
@@ -3340,16 +3411,20 @@ mod tests {
                 url: format!("https://example.com/{i}.bin"),
                 ..Default::default()
             };
-            assert!(enqueue_or_apply_new_download_request(
-                &mut current,
-                &mut queue,
+            let id = open_independent_new_download_request(
+                &mut dialogs,
+                &mut window_map,
+                &mut next_dialog_id,
+                &mut cascade_slot,
                 &mut seen,
                 &mut seen_order,
                 &mut next_seq,
                 &settings,
-                false,
                 req,
-            ));
+            )
+            .expect("request opens dialog");
+            dialogs.remove(&id);
+            window_map.remove(&window_new_download(id));
         }
         assert_eq!(seen.len(), MAX_SEEN_REQUEST_IDS);
         assert_eq!(seen_order.len(), MAX_SEEN_REQUEST_IDS);
@@ -3373,8 +3448,10 @@ mod tests {
                 password: String::new(),
             },
         );
-        let mut current = NewDownloadState::new(&settings);
-        let mut queue = VecDeque::new();
+        let mut dialogs = HashMap::new();
+        let mut window_map = HashMap::new();
+        let mut next_dialog_id = 1u64;
+        let mut cascade_slot = 0u64;
         let mut seen = HashSet::new();
         let mut seen_order = VecDeque::new();
         let mut next_seq = 0u64;
@@ -3385,18 +3462,20 @@ mod tests {
             proxy_name: "DeletedProxy".into(),
             ..Default::default()
         };
-        assert!(enqueue_or_apply_new_download_request(
-            &mut current,
-            &mut queue,
+        let id = open_independent_new_download_request(
+            &mut dialogs,
+            &mut window_map,
+            &mut next_dialog_id,
+            &mut cascade_slot,
             &mut seen,
             &mut seen_order,
             &mut next_seq,
             &settings,
-            false,
             req,
-        ));
-        assert_eq!(current.proxy_name, "ValidProxy");
-        assert!(!current.proxy_touched);
+        )
+        .expect("request opens dialog");
+        assert_eq!(dialogs[&id].proxy_name, "ValidProxy");
+        assert!(!dialogs[&id].proxy_touched);
     }
 
     #[test]

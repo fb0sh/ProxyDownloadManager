@@ -327,13 +327,12 @@ fn main() {
     );
 
     // 2. New Download Window (with probe summary)
-    app_ref.new_download = NewDownloadState::new(&settings);
-    app_ref.new_download.url =
-        "https://releases.ubuntu.com/24.04/ubuntu-24.04.2-desktop-amd64.iso".into();
-    app_ref.new_download.filename = "ubuntu-24.04.2-desktop-amd64.iso".into();
-    app_ref.new_download.suggested_connections = 8;
-    app_ref.new_download.probe = Some(ProbeInfo {
-        url: app_ref.new_download.url.clone(),
+    let mut new_dl = NewDownloadState::new(&settings);
+    new_dl.url = "https://releases.ubuntu.com/24.04/ubuntu-24.04.2-desktop-amd64.iso".into();
+    new_dl.filename = "ubuntu-24.04.2-desktop-amd64.iso".into();
+    new_dl.suggested_connections = 8;
+    new_dl.probe = Some(ProbeInfo {
+        url: new_dl.url.clone(),
         final_url: "https://mirror.example.jp/ubuntu/24.04/ubuntu-24.04.2-desktop-amd64.iso".into(),
         file_name: "ubuntu-24.04.2-desktop-amd64.iso".into(),
         file_size: total_iso,
@@ -345,13 +344,14 @@ fn main() {
         is_hls: false,
         hls_variants: vec![],
     });
+    app_ref.new_downloads.insert(1, new_dl);
     let app_ref = render_png(
         &out_dir.join("new-download.png"),
         NEW_DOWNLOAD_WIDTH,
         NEW_DOWNLOAD_HEIGHT,
         3,
         app_ref,
-        |app, ui| new_download::render(app, ui),
+        |app, ui| new_download::render(app, ui, 1),
     );
 
     // 3. Download Details Window

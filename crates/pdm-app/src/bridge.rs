@@ -16,7 +16,7 @@ pub const PROGRESS_WAKE_MIN_INTERVAL_MS: u64 = 33;
 
 #[derive(Debug, Clone)]
 pub enum FolderPickerTarget {
-    NewDownloadSavePath,
+    NewDownloadSavePath(u64),
     SettingsDownloadDir,
     SettingsHomeDir,
 }
@@ -34,11 +34,13 @@ pub enum UiMsg {
     DownloadsRefreshed(Vec<DownloadItem>),
     IconsLoaded(Vec<DecodedIcon>),
     ProbeResult {
+        dialog_id: u64,
         seq: u64,
         probe_key: String,
         result: Result<ProbeInfo, String>,
     },
     DownloadStartedFromDialog {
+        dialog_id: u64,
         submit_seq: u64,
         result: Result<u64, String>,
     },

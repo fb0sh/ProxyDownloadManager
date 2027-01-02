@@ -40,57 +40,116 @@ fn connection_options(current: u32, auto_label: &str) -> Vec<(u32, String)> {
         .collect()
 }
 
-pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
+pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>, dialog_id: u64) {
     let s = app.s();
+    let lang = app.lang;
     ui.set_title(s.new_download.title);
 
-    // Keep debounce timer ticking until probe fires
-    if let Some(due) = app.new_download.probe_due_at {
-        let now = Instant::now();
-        if now >= due {
-            app.spawn_probe();
-        } else {
-            ui.request_repaint_after(
-                due.saturating_duration_since(now)
-                    .max(Duration::from_millis(50)),
-            );
-        }
-    }
-
-    // Refresh cached proxy options and HLS variant options before entering the UI tree
+    // Refresh cached proxy options before borrowing `app.new_downloads` mutably
     // (zero Vec/String allocations per frame during typing or resizing).
     let _ = app.direct_proxy_select_options();
-    let _ = app
-        .new_download
-        .variant_options(app.lang, s.new_download.quality_auto);
 
-    let auto_label: Cow<'_, str> = if app.new_download.suggested_connections > 0 {
+    let mut fire_probe = false;
+    let mut topmost_release_delay: Option<Duration> = None;
+    let mut clear_topmost = false;
+    let mut cascade_shift: Option<f32> = None;
+    {
+        let Some(st) = app.new_downloads.get_mut(&dialog_id) else {
+            return;
+        };
+
+        // Apply one-shot IDM-style cascade offset after initial centered placement.
+        if st.cascade_offset_px > 0.0 {
+            if let Some((x, y)) = ui.window_position() {
+                let delta = st.cascade_offset_px;
+                st.cascade_offset_px = 0.0;
+                ui.set_window_position(x + delta, y + delta);
+            } else {
+                cascade_shift = Some(st.cascade_offset_px);
+            }
+        }
+
+        // If an already-open blank window was re-focused, pulse topmost so it surfaces above
+        // other apps before releasing back to normal Z-order.
+        if std::mem::take(&mut st.pending_raise_topmost) {
+            ui.set_always_on_top(true);
+            ui.focus_window();
+        }
+
+        // Topmost pulse: open above browser (bypassing Windows Foreground Lock), then release
+        // `always_on_top` once displayed so the window stays on top of the browser in normal
+        // Z-order without permanently pinning above other apps.
+        if let Some(until) = st.topmost_until {
+            let now = Instant::now();
+            if now >= until {
+                st.topmost_until = None;
+                clear_topmost = true;
+            } else {
+                topmost_release_delay = Some(
+                    until
+                        .saturating_duration_since(now)
+                        .max(Duration::from_millis(30)),
+                );
+            }
+        }
+
+        // Keep debounce timer ticking until probe fires
+        if let Some(due) = st.probe_due_at {
+            let now = Instant::now();
+            if now >= due {
+                fire_probe = true;
+            } else {
+                ui.request_repaint_after(
+                    due.saturating_duration_since(now)
+                        .max(Duration::from_millis(50)),
+                );
+            }
+        }
+        let _ = st.variant_options(lang, s.new_download.quality_auto);
+    }
+
+    if let Some(delay) = topmost_release_delay {
+        ui.request_repaint_after(delay);
+    } else if cascade_shift.is_some() {
+        ui.request_repaint_after(Duration::from_millis(16));
+    }
+    if clear_topmost {
+        ui.set_always_on_top(false);
+        ui.focus_window();
+    }
+    if fire_probe {
+        app.spawn_probe(dialog_id);
+    }
+
+    let Some(st) = app.new_downloads.get_mut(&dialog_id) else {
+        return;
+    };
+    let proxy_options: &[(String, String)] = &app.proxy_direct_opts;
+
+    let auto_label: Cow<'_, str> = if st.suggested_connections > 0 {
         Cow::Owned(
             TemplateUsize(
                 s.new_download.auto_suggested,
                 "{n}",
-                app.new_download.suggested_connections as usize,
+                st.suggested_connections as usize,
             )
             .to_string(),
         )
     } else {
         Cow::Borrowed(s.new_download.auto)
     };
-    let current_conns = app.new_download.connections;
+    let current_conns = st.connections;
     let custom_conn_options = if CONN_PRESETS.contains(&current_conns) {
         Vec::new()
     } else {
         connection_options(current_conns, &auto_label)
     };
 
-    let html_trap = app.new_download.probe.as_ref().is_some_and(|p| {
-        is_html_trap(
-            &app.new_download.filename,
-            &app.new_download.url,
-            &p.content_type,
-        )
-    });
-    let header_count = count_valid_headers(&app.new_download.header_rows);
+    let html_trap = st
+        .probe
+        .as_ref()
+        .is_some_and(|p| is_html_trap(&st.filename, &st.url, &p.content_type));
+    let header_count = count_valid_headers(&st.header_rows);
 
     let mut url_submitted = false;
     let mut trigger_browse = false;
@@ -138,27 +197,6 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                     .text_size(12.5)
                     .font_semibold()
                     .text_color(theme::FG);
-                if !app.pending_new_downloads.is_empty() {
-                    ui.container(
-                        Style::row()
-                            .h(20)
-                            .items_center()
-                            .px(7)
-                            .rounded(5)
-                            .bg(theme::PRIMARY.alpha(0.14)),
-                    )
-                    .children(|ui| {
-                        ui.text(TemplateUsize(
-                            s.new_download.queued_badge,
-                            "{n}",
-                            app.pending_new_downloads.len(),
-                        ))
-                        .text_size(11)
-                        .font_medium()
-                        .tabular_nums(true)
-                        .text_color(theme::PRIMARY);
-                    });
-                }
                 ui.spacer();
                 theme::winc_window_controls(ui, false);
             });
@@ -174,14 +212,14 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                     .font_medium()
                                     .text_color(theme::MUTED_FG);
                                 let resp = ui
-                                    .text_input(&mut app.new_download.url)
+                                    .text_input(&mut st.url)
                                     .small()
                                     .placeholder("https://example.com/file.zip")
                                     .w_fill()
                                     .response();
                                 if resp.changed() {
-                                    let new_u = app.new_download.url.clone();
-                                    app.new_download.apply_url(new_u);
+                                    let new_u = st.url.clone();
+                                    st.apply_url(new_u);
                                 }
                                 if resp.submitted() {
                                     url_submitted = true;
@@ -196,13 +234,13 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                     .font_medium()
                                     .text_color(theme::MUTED_FG);
                                 if ui
-                                    .text_input(&mut app.new_download.filename)
+                                    .text_input(&mut st.filename)
                                     .small()
                                     .placeholder(s.new_download.auto_detect)
                                     .w_fill()
                                     .changed()
                                 {
-                                    app.new_download.auto_filled = false;
+                                    st.auto_filled = false;
                                 }
                             });
 
@@ -216,12 +254,12 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                 ui.container(Style::row().w_fill().items_center().gap(6))
                                     .children(|ui| {
                                         if ui
-                                            .text_input(&mut app.new_download.save_path)
+                                            .text_input(&mut st.save_path)
                                             .small()
                                             .w_fill()
                                             .changed()
                                         {
-                                            app.new_download.save_path_touched = true;
+                                            st.save_path_touched = true;
                                         }
                                         if ui
                                             .button(s.new_download.browse)
@@ -252,21 +290,18 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                             (32, "32"),
                                             (64, "64"),
                                         ];
-                                        ui.select(&mut app.new_download.connections, &preset_opts)
+                                        ui.select(&mut st.connections, &preset_opts)
                                             .small()
                                             .w_fill()
                                             .changed()
                                     } else {
-                                        ui.select(
-                                            &mut app.new_download.connections,
-                                            &custom_conn_options,
-                                        )
-                                        .small()
-                                        .w_fill()
-                                        .changed()
+                                        ui.select(&mut st.connections, &custom_conn_options)
+                                            .small()
+                                            .w_fill()
+                                            .changed()
                                     };
                                     if conn_changed {
-                                        app.new_download.connection_touched = true;
+                                        st.connection_touched = true;
                                     }
                                 });
                             ui.container(Style::column().w_fill().gap(4))
@@ -275,25 +310,20 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                         .text_size(11)
                                         .font_medium()
                                         .text_color(theme::MUTED_FG);
-                                    let mut proxy_val = app.new_download.proxy_name.clone();
-                                    let proxy_changed = {
-                                        let proxy_options = app.direct_proxy_select_options();
-                                        ui.select(&mut proxy_val, proxy_options)
-                                            .small()
-                                            .w_fill()
-                                            .changed()
-                                    };
-                                    if proxy_changed {
-                                        app.new_download.proxy_name = proxy_val;
-                                        app.new_download.proxy_touched = true;
+                                    if ui
+                                        .select(&mut st.proxy_name, proxy_options)
+                                        .small()
+                                        .w_fill()
+                                        .changed()
+                                    {
+                                        st.proxy_touched = true;
                                         needs_probe_reschedule = true;
                                     }
                                 });
                         });
 
                         // Conditional HLS variant selector
-                        let has_variants = app
-                            .new_download
+                        let has_variants = st
                             .probe
                             .as_ref()
                             .is_some_and(|p| p.is_hls && p.hls_variants.len() > 1);
@@ -304,16 +334,14 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                         .text_size(11)
                                         .font_medium()
                                         .text_color(theme::MUTED_FG);
-                                    let mut variant_val =
-                                        app.new_download.selected_variant_uri.clone();
+                                    let mut variant_val = st.selected_variant_uri.clone();
                                     let variant_changed = {
-                                        let opts = app
-                                            .new_download
-                                            .variant_options(app.lang, s.new_download.quality_auto);
+                                        let opts =
+                                            st.variant_options(lang, s.new_download.quality_auto);
                                         ui.select(&mut variant_val, opts).small().w_fill().changed()
                                     };
                                     if variant_changed {
-                                        app.new_download.selected_variant_uri = variant_val;
+                                        st.selected_variant_uri = variant_val;
                                     }
                                 });
                         }
@@ -327,12 +355,12 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                             .text_size(11)
                                             .font_medium()
                                             .text_color(theme::MUTED_FG);
-                                        let toggle_lbl = if app.new_download.show_headers {
+                                        let toggle_lbl = if st.show_headers {
                                             s.headers.hide
                                         } else {
                                             s.headers.show
                                         };
-                                        let chevron = if app.new_download.show_headers {
+                                        let chevron = if st.show_headers {
                                             IconName::ChevronUp
                                         } else {
                                             IconName::ChevronDown
@@ -344,10 +372,9 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                             .icon_end(chevron)
                                             .clicked()
                                         {
-                                            app.new_download.show_headers =
-                                                !app.new_download.show_headers;
+                                            st.show_headers = !st.show_headers;
                                         }
-                                        if !app.new_download.show_headers && header_count > 0 {
+                                        if !st.show_headers && header_count > 0 {
                                             ui.text(TemplateUsize(
                                                 s.headers.sent_note,
                                                 "{n}",
@@ -360,7 +387,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                         }
                                     });
 
-                                if app.new_download.show_headers {
+                                if st.show_headers {
                                     ui.container(
                                         Style::column()
                                             .w_fill()
@@ -370,11 +397,11 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                             .border(1, theme::BORDER),
                                     )
                                     .children(|ui| {
-                                        let submitting = app.new_download.submitting;
+                                        let submitting = st.submitting;
                                         if headers_editor::render(
-                                            &mut app.new_download.header_rows,
-                                            &mut app.new_download.headers_paste_open,
-                                            &mut app.new_download.headers_paste_buf,
+                                            &mut st.header_rows,
+                                            &mut st.headers_paste_open,
+                                            &mut st.headers_paste_buf,
                                             submitting,
                                             s,
                                             ui,
@@ -394,21 +421,17 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                 .border(1, theme::BORDER),
                         )
                         .children(|ui| {
-                            if !is_http_url(&app.new_download.url)
-                                && app.new_download.probe_error.is_none()
-                            {
+                            if !is_http_url(&st.url) && st.probe_error.is_none() {
                                 ui.container(Style::row().w_fill().px(12).py(10))
                                     .children(|ui| {
                                         ui.text(s.new_download.probe_idle).text_size(12).muted();
                                     });
-                            } else if app.new_download.probing
-                                || app.new_download.probe_due_at.is_some()
-                            {
+                            } else if st.probing || st.probe_due_at.is_some() {
                                 ui.container(Style::row().w_fill().px(12).py(10))
                                     .children(|ui| {
                                         ui.text(s.new_download.probing).text_size(12).muted();
                                     });
-                            } else if let Some(info) = &app.new_download.probe {
+                            } else if let Some(info) = &st.probe {
                                 let type_str = if info.content_type.is_empty() {
                                     "—"
                                 } else {
@@ -420,7 +443,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                     s.properties.no
                                 };
                                 let final_str = if info.final_url.is_empty() {
-                                    app.new_download.url.as_str()
+                                    st.url.as_str()
                                 } else {
                                     info.final_url.as_str()
                                 };
@@ -466,7 +489,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                             .text_color(theme::DANGER);
                                     });
                                 }
-                            } else if let Some(err) = &app.new_download.probe_error {
+                            } else if let Some(err) = &st.probe_error {
                                 ui.container(Style::column().w_fill().gap(4).px(12).py(10))
                                     .children(|ui| {
                                         ui.text(s.new_download.probe_failed)
@@ -480,7 +503,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                             }
                         });
 
-                        if let Some(err) = &app.new_download.submit_error {
+                        if let Some(err) = &st.submit_error {
                             ui.text(format_args!("{}: {err}", s.download_error.failed))
                                 .text_size(12)
                                 .text_color(theme::DANGER);
@@ -489,8 +512,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
             });
 
             // Footer Actions (Winc quiet strip)
-            let can_submit =
-                !app.new_download.url.trim().is_empty() && !app.new_download.submitting;
+            let can_submit = !st.url.trim().is_empty() && !st.submitting;
             ui.container(
                 Style::row()
                     .w_fill()
@@ -512,7 +534,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                 {
                     submit_paused = Some(true);
                 }
-                let dl_lbl = if app.new_download.submitting {
+                let dl_lbl = if st.submitting {
                     s.new_download.starting
                 } else {
                     s.new_download.download
@@ -531,34 +553,44 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     });
 
     if needs_probe_reschedule {
-        app.new_download.schedule_probe_if_needed();
+        st.schedule_probe_if_needed();
     }
 
-    if url_submitted && is_http_url(&app.new_download.url) {
-        let probed_current = app.new_download.last_probe_key
-            == app.new_download.current_probe_key()
-            && app.new_download.probe.is_some()
-            && !app.new_download.probing;
+    let should_spawn_probe = if url_submitted && is_http_url(&st.url) {
+        let probed_current =
+            st.last_probe_key == st.current_probe_key() && st.probe.is_some() && !st.probing;
         if probed_current {
             submit_paused = Some(false);
+            false
         } else {
-            app.spawn_probe();
+            true
         }
+    } else {
+        false
+    };
+
+    let browse_initial = if trigger_browse {
+        Some(st.save_path.clone())
+    } else {
+        None
+    };
+
+    if should_spawn_probe {
+        app.spawn_probe(dialog_id);
     }
 
-    if trigger_browse {
-        let initial = app.new_download.save_path.clone();
+    if let Some(initial) = browse_initial {
         app.spawn_folder_picker(
-            FolderPickerTarget::NewDownloadSavePath,
+            FolderPickerTarget::NewDownloadSavePath(dialog_id),
             s.new_download.save_to,
             &initial,
         );
     }
 
     if let Some(paused) = submit_paused {
-        app.spawn_start_download(paused);
+        app.spawn_start_download(dialog_id, paused);
     } else if ui.key_pressed(Key::Escape) {
-        app.advance_or_close_new_download();
+        app.close_new_download_window(dialog_id);
     }
 }
 
