@@ -348,9 +348,9 @@ function matchAssets(assets) {
     if (!url) continue;
     const entry = { name: asset.name, url, size: asset.size };
 
-    if (name.endsWith('-windows-x64.exe')) {
+    if (name === 'proxydm.exe' || name.endsWith('-windows-x64.exe')) {
       map.win = entry;
-    } else if (!map.win && name.includes('windows') && name.endsWith('.exe')) {
+    } else if (!map.win && name.endsWith('.exe')) {
       map.win = entry;
     } else if (name.includes('macos-aarch64') && name.endsWith('.app.zip')) {
       map['mac-arm'] = entry;

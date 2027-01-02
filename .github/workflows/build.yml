@@ -5,10 +5,10 @@
 #   - push tag v*        → build portable executables for all platforms
 #   - workflow_dispatch  → rebuild a given existing tag (e.g. v0.24.0)
 #
-# Products (portable executables, no installers):
-#   macOS   → proxydownloadmanager-<ver>-macos-{aarch64,x86_64}.app.zip
-#   Windows → proxydownloadmanager-<ver>-windows-x64.exe
-#   Linux   → proxydownloadmanager-<ver>-linux-x64.tar.gz
+# Products (portable executables, no installers; extracted binaries have no version suffix):
+#   macOS   → proxydm-<ver>-macos-{aarch64,x86_64}.app.zip  (extracts to ProxyDM.app)
+#   Windows → proxydm.exe                                   (single-file executable)
+#   Linux   → proxydm-<ver>-linux-x64.tar.gz                (extracts to proxydm/proxydm)
 #   Browser → proxydm-extension-{chrome,edge,firefox}-<ver>.zip
 # =============================================================================
 
@@ -122,9 +122,9 @@ jobs:
         run: |
           version="${RELEASE_TAG#v}"
           cargo build --release --locked -p pdm-app
-          app="dist/ProxyDownloadManager.app"
+          app="dist/ProxyDM.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/extensions"
-          cp target/release/proxydownloadmanager "$app/Contents/MacOS/proxydownloadmanager"
+          cp target/release/proxydm "$app/Contents/MacOS/proxydm"
           cp crates/pdm-app/icons/icon.icns "$app/Contents/Resources/icon.icns"
           cp -r browsers-extension/chrome browsers-extension/edge browsers-extension/firefox "$app/Contents/Resources/extensions/"
           cat > "$app/Contents/Info.plist" <<EOF
@@ -132,22 +132,22 @@ jobs:
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-            <key>CFBundleName</key><string>ProxyDownloadManager</string>
-            <key>CFBundleDisplayName</key><string>ProxyDownloadManager</string>
+            <key>CFBundleName</key><string>ProxyDM</string>
+            <key>CFBundleDisplayName</key><string>ProxyDM</string>
             <key>CFBundleIdentifier</key><string>com.fb0sh.proxydownloadmanager</string>
             <key>CFBundleVersion</key><string>${version}</string>
             <key>CFBundleShortVersionString</key><string>${version}</string>
-            <key>CFBundleExecutable</key><string>proxydownloadmanager</string>
+            <key>CFBundleExecutable</key><string>proxydm</string>
             <key>CFBundleIconFile</key><string>icon.icns</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>NSHighResolutionCapable</key><true/>
           </dict>
           </plist>
           EOF
-          ( cd dist && zip -qr "$GITHUB_WORKSPACE/proxydownloadmanager-${version}-macos-aarch64.app.zip" ProxyDownloadManager.app )
+          ( cd dist && zip -qr "$GITHUB_WORKSPACE/proxydm-${version}-macos-aarch64.app.zip" ProxyDM.app )
 
       - name: Upload macOS aarch64 .app.zip
-        run: gh release upload "$RELEASE_TAG" proxydownloadmanager-*-macos-aarch64.app.zip --clobber
+        run: gh release upload "$RELEASE_TAG" proxydm-*-macos-aarch64.app.zip --clobber
 
   # ─── macOS (Intel / x86_64) ───────────────────────────────────────────────
   macos-x64:
@@ -172,9 +172,9 @@ jobs:
         run: |
           version="${RELEASE_TAG#v}"
           cargo build --release --locked -p pdm-app
-          app="dist/ProxyDownloadManager.app"
+          app="dist/ProxyDM.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/extensions"
-          cp target/release/proxydownloadmanager "$app/Contents/MacOS/proxydownloadmanager"
+          cp target/release/proxydm "$app/Contents/MacOS/proxydm"
           cp crates/pdm-app/icons/icon.icns "$app/Contents/Resources/icon.icns"
           cp -r browsers-extension/chrome browsers-extension/edge browsers-extension/firefox "$app/Contents/Resources/extensions/"
           cat > "$app/Contents/Info.plist" <<EOF
@@ -182,22 +182,22 @@ jobs:
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-            <key>CFBundleName</key><string>ProxyDownloadManager</string>
-            <key>CFBundleDisplayName</key><string>ProxyDownloadManager</string>
+            <key>CFBundleName</key><string>ProxyDM</string>
+            <key>CFBundleDisplayName</key><string>ProxyDM</string>
             <key>CFBundleIdentifier</key><string>com.fb0sh.proxydownloadmanager</string>
             <key>CFBundleVersion</key><string>${version}</string>
             <key>CFBundleShortVersionString</key><string>${version}</string>
-            <key>CFBundleExecutable</key><string>proxydownloadmanager</string>
+            <key>CFBundleExecutable</key><string>proxydm</string>
             <key>CFBundleIconFile</key><string>icon.icns</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>NSHighResolutionCapable</key><true/>
           </dict>
           </plist>
           EOF
-          ( cd dist && zip -qr "$GITHUB_WORKSPACE/proxydownloadmanager-${version}-macos-x86_64.app.zip" ProxyDownloadManager.app )
+          ( cd dist && zip -qr "$GITHUB_WORKSPACE/proxydm-${version}-macos-x86_64.app.zip" ProxyDM.app )
 
       - name: Upload macOS x86_64 .app.zip
-        run: gh release upload "$RELEASE_TAG" proxydownloadmanager-*-macos-x86_64.app.zip --clobber
+        run: gh release upload "$RELEASE_TAG" proxydm-*-macos-x86_64.app.zip --clobber
 
   # ─── Windows (portable .exe) ──────────────────────────────────────────────
   windows:
@@ -221,13 +221,12 @@ jobs:
       - name: Build portable .exe
         shell: bash
         run: |
-          version="${RELEASE_TAG#v}"
           cargo build --release --locked -p pdm-app
-          cp target/release/proxydownloadmanager.exe "proxydownloadmanager-${version}-windows-x64.exe"
+          cp target/release/proxydm.exe "proxydm.exe"
 
       - name: Upload portable .exe
         shell: bash
-        run: gh release upload "$RELEASE_TAG" proxydownloadmanager-*-windows-x64.exe --clobber
+        run: gh release upload "$RELEASE_TAG" proxydm.exe --clobber
 
   # ─── Linux (portable .tar.gz) ─────────────────────────────────────────────
   linux:
@@ -259,11 +258,11 @@ jobs:
         run: |
           version="${RELEASE_TAG#v}"
           cargo build --release --locked -p pdm-app
-          stage="dist/proxydownloadmanager-${version}-linux-x64"
+          stage="dist/proxydm"
           mkdir -p "$stage/extensions"
-          cp target/release/proxydownloadmanager "$stage/proxydownloadmanager"
+          cp target/release/proxydm "$stage/proxydm"
           cp -r browsers-extension/chrome browsers-extension/edge browsers-extension/firefox "$stage/extensions/"
-          tar -czf "proxydownloadmanager-${version}-linux-x64.tar.gz" -C dist "proxydownloadmanager-${version}-linux-x64"
+          tar -czf "proxydm-${version}-linux-x64.tar.gz" -C dist proxydm
 
       - name: Upload Linux portable .tar.gz
-        run: gh release upload "$RELEASE_TAG" proxydownloadmanager-*-linux-x64.tar.gz --clobber
+        run: gh release upload "$RELEASE_TAG" proxydm-*-linux-x64.tar.gz --clobber

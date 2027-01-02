@@ -35,10 +35,10 @@ ProxyDownloadManager 是一款开源的轻量多代理下载工具：零 WebView
 
 | 平台 | 产物 | 说明 |
 |------|------|------|
-| Windows (x64) | `proxydownloadmanager-<ver>-windows-x64.exe` | 单文件直接运行，已内嵌浏览器扩展 |
-| macOS (Apple Silicon) | `proxydownloadmanager-<ver>-macos-aarch64.app.zip` | 解压直接运行 `ProxyDownloadManager.app` |
-| macOS (Intel) | `proxydownloadmanager-<ver>-macos-x86_64.app.zip` | 解压直接运行 `ProxyDownloadManager.app` |
-| Linux (x64) | `proxydownloadmanager-<ver>-linux-x64.tar.gz` | 便携压缩包，含可执行文件与 `extensions/` |
+| Windows (x64) | `proxydm.exe` | 单文件直接运行，已内嵌浏览器扩展 |
+| macOS (Apple Silicon) | `proxydm-<ver>-macos-aarch64.app.zip` | 解压直接运行 `ProxyDM.app` |
+| macOS (Intel) | `proxydm-<ver>-macos-x86_64.app.zip` | 解压直接运行 `ProxyDM.app` |
+| Linux (x64) | `proxydm-<ver>-linux-x64.tar.gz` | 便携压缩包，解压得到 `proxydm/`（含可执行文件与 `extensions/`） |
 | 浏览器扩展（可选独立包） | `proxydm-extension-{chrome,edge,firefox}-<ver>.zip` | 桌面端已内置并自动释放，通常无需单独下载 |
 
 ## 浏览器扩展
@@ -122,7 +122,7 @@ cargo run -p pdm-app
 cargo build --release -p pdm-app
 ```
 
-构建产物位于 `target/release/proxydownloadmanager`（Windows 为 `proxydownloadmanager.exe`）。
+构建产物位于 `target/release/proxydm`（Windows 为 `proxydm.exe`）。
 
 ## 技术栈
 

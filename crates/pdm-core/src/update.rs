@@ -95,7 +95,7 @@ pub fn compare_versions(a: &str, b: &str) -> i32 {
 
 pub fn platform_suffix_for(os: &str, arch: &str) -> &'static str {
     match (os, arch) {
-        ("windows", _) => "-windows-x64.exe",
+        ("windows", _) => ".exe",
         ("macos", "aarch64") => "-macos-aarch64.app.zip",
         ("macos", _) => "-macos-x86_64.app.zip",
         _ => "-linux-x64.tar.gz",
@@ -155,7 +155,10 @@ mod tests {
 
     #[test]
     fn test_platform_suffix_matches_portable_artifacts() {
-        assert_eq!(platform_suffix_for("windows", "x86_64"), "-windows-x64.exe");
+        assert_eq!(platform_suffix_for("windows", "x86_64"), ".exe");
+        assert!("proxydm.exe".ends_with(platform_suffix_for("windows", "x86_64")));
+        assert!("proxydownloadmanager-0.25.2-windows-x64.exe"
+            .ends_with(platform_suffix_for("windows", "x86_64")));
         assert_eq!(
             platform_suffix_for("macos", "aarch64"),
             "-macos-aarch64.app.zip"

@@ -397,15 +397,125 @@ pub fn reveal_in_folder(file_path: &str) -> Result<(), String> {
     open::that(folder).map_err(|e| e.to_string())
 }
 
+pub fn ensure_notification_icon_at(dir: &Path) -> Option<PathBuf> {
+    let path = dir.join("app-icon.png");
+    if let Ok(existing) = std::fs::read(&path) {
+        if existing == APP_ICON_PNG {
+            return Some(path);
+        }
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return None;
+    }
+    if std::fs::write(&path, APP_ICON_PNG).is_err() {
+        return None;
+    }
+    Some(path)
+}
+
+fn notification_icon_path() -> Option<PathBuf> {
+    ensure_notification_icon_at(&app_data_dir())
+}
+
+#[cfg(target_os = "windows")]
+static WINDOWS_AUMID_REGISTERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Register our application identity (AppUserModelID + icon) for OS notifications and
+/// Windows taskbar grouping. Must be called before creating the first window on Windows
+/// so `SetCurrentProcessExplicitAppUserModelID` takes effect for the whole process.
+pub fn register_notification_identity() {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::sync::atomic::Ordering;
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_SZ,
+        };
+        use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+
+        fn to_wide_null(s: &str) -> Vec<u16> {
+            std::ffi::OsStr::new(s)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        }
+
+        fn wide_as_bytes(w: &[u16]) -> &[u8] {
+            // SAFETY: `u16` has no padding bytes and alignment 2 >= 1; reading as `&[u8]` is sound.
+            unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2) }
+        }
+
+        let app_id_w = to_wide_null(APP_ID);
+        let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(app_id_w.as_ptr())) };
+
+        let icon_path = notification_icon_path();
+        let subkey = to_wide_null(&format!("Software\\Classes\\AppUserModelId\\{APP_ID}"));
+        let mut hkey = HKEY::default();
+        let created =
+            unsafe { RegCreateKeyW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), &mut hkey) };
+        if created.0 == 0 {
+            let set_sz = |name: &str, value: &str| -> bool {
+                let name_w = to_wide_null(name);
+                let val_w = to_wide_null(value);
+                unsafe {
+                    RegSetValueExW(
+                        hkey,
+                        PCWSTR(name_w.as_ptr()),
+                        None,
+                        REG_SZ,
+                        Some(wide_as_bytes(&val_w)),
+                    )
+                    .0 == 0
+                }
+            };
+            let ok_name = set_sz("DisplayName", "ProxyDownloadManager");
+            let _ = set_sz("IconBackgroundColor", "0");
+            if let Some(icon) = icon_path {
+                let _ = set_sz("IconUri", &icon.to_string_lossy());
+            }
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            if ok_name {
+                WINDOWS_AUMID_REGISTERED.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = notification_icon_path();
+    }
+}
+
 pub fn send_notification(title: &str, body: &str) {
     let title = title.to_string();
     let body = body.to_string();
     std::thread::spawn(move || {
-        let _ = notify_rust::Notification::new()
-            .summary(&title)
+        let mut n = notify_rust::Notification::new();
+        n.summary(&title)
             .body(&body)
-            .appname("ProxyDownloadManager")
-            .show();
+            .appname("ProxyDownloadManager");
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::sync::atomic::Ordering;
+            if !WINDOWS_AUMID_REGISTERED.load(Ordering::Acquire) {
+                register_notification_identity();
+            }
+            if WINDOWS_AUMID_REGISTERED.load(Ordering::Acquire) {
+                n.app_id(APP_ID);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(icon) = notification_icon_path() {
+            n.icon(&icon.to_string_lossy());
+        }
+
+        let _ = n.show();
     });
 }
 
@@ -487,6 +597,22 @@ mod tests {
         assert!(parse_shortcut_compat("Ctrl+Shift+J").is_some());
         assert!(parse_shortcut_compat("Ctrl+Alt+J").is_some());
         assert!(parse_shortcut_compat("").is_none());
+    }
+
+    #[test]
+    fn ensure_notification_icon_writes_valid_png_idempotently() {
+        let tmp = std::env::temp_dir().join(format!("pdm-notif-icon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let p1 = ensure_notification_icon_at(&tmp).expect("icon written");
+        assert!(p1.is_file());
+        let bytes = std::fs::read(&p1).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        // Corrupt file and verify it gets restored automatically.
+        std::fs::write(&p1, b"bad").unwrap();
+        let p2 = ensure_notification_icon_at(&tmp).expect("icon restored");
+        assert_eq!(p1, p2);
+        assert_eq!(std::fs::read(&p2).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

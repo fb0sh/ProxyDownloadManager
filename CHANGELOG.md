@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 修复 Windows 系统通知显示 PowerShell 图标的问题：启动时通过 `SetCurrentProcessExplicitAppUserModelID` 与 `HKCU\Software\Classes\AppUserModelId` 注册应用标识与白底蓝箭头图标（Linux 同步指定通知图标），免安装便携版也可正确显示 ProxyDownloadManager 图标与名称
+
+### Changed
+
+- 精简三端发布可执行程序与解压产物命名（去除可执行文件/包内目录版本号）：Windows 直接输出 `proxydm.exe`，macOS 解压为 `ProxyDM.app`（内含 `proxydm`），Linux 解压为 `proxydm/proxydm`，同步更新自更新匹配与 GitHub Pages 下载识别
+
 ## [0.25.2] - 2027-01-01
 
 ### Fixed

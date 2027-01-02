@@ -59,6 +59,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     pdm_core::logger::init_log();
     log::info!("ProxyDownloadManager v{} starting (CPUI)", VERSION);
 
+    // Register AppUserModelID + notification icon before creating windows (Windows requires
+    // SetCurrentProcessExplicitAppUserModelID prior to window creation so Toasts show our
+    // ProxyDM icon instead of falling back to PowerShell).
+    desktop::register_notification_identity();
+
     #[cfg(target_os = "macos")]
     desktop::hide_from_dock();
 

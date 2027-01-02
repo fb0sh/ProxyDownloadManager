@@ -256,9 +256,8 @@ pub fn validate_stage_prerequisites(current_exe: &Path, asset_name: &str) -> Res
         if !asset_name.ends_with(".app.zip") {
             return Err(format!("Unsupported macOS update asset: {asset_name}"));
         }
-        macos_app_bundle_for_exe(current_exe).ok_or_else(|| {
-            "In-app update requires running from ProxyDownloadManager.app".to_string()
-        })?;
+        macos_app_bundle_for_exe(current_exe)
+            .ok_or_else(|| "In-app update requires running from ProxyDM.app".to_string())?;
         Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -338,9 +337,8 @@ fn verify_and_prepare_stage(
         if !asset_name.ends_with(".app.zip") {
             return Err(format!("Unsupported macOS update asset: {asset_name}"));
         }
-        let app_bundle = macos_app_bundle_for_exe(current_exe).ok_or_else(|| {
-            "In-app update requires running from ProxyDownloadManager.app".to_string()
-        })?;
+        let app_bundle = macos_app_bundle_for_exe(current_exe)
+            .ok_or_else(|| "In-app update requires running from ProxyDM.app".to_string())?;
         let bundle_parent = app_bundle
             .parent()
             .ok_or_else(|| "Cannot determine .app parent directory".to_string())?;
@@ -395,10 +393,12 @@ fn verify_and_prepare_stage(
             return Err("Failed to extract Linux update archive".to_string());
         }
 
-        let new_bin = find_binary_named(&unpack_dir, "proxydownloadmanager").ok_or_else(|| {
-            let _ = fs::remove_dir_all(&unpack_dir);
-            "Updated binary not found inside tar.gz archive".to_string()
-        })?;
+        let new_bin = find_binary_named(&unpack_dir, "proxydm")
+            .or_else(|| find_binary_named(&unpack_dir, "proxydownloadmanager"))
+            .ok_or_else(|| {
+                let _ = fs::remove_dir_all(&unpack_dir);
+                "Updated binary not found inside tar.gz archive".to_string()
+            })?;
         if let Err(e) = verify_magic(&new_bin, b"\x7fELF") {
             let _ = fs::remove_dir_all(&unpack_dir);
             return Err(e);
