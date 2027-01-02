@@ -19,7 +19,9 @@ name: Publish Edge Add-on
 
 on:
   push:
-    tags: ["ext-v*"]
+    tags:
+      - "ext-v*"
+      - "!ext-v*-*"
   workflow_dispatch:
     inputs:
       ref:
@@ -49,8 +51,6 @@ jobs:
   publish-edge:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Skip prerelease tags (e.g. ext-v0.26.0-rc.1) on automatic tag pushes
-    if: github.event_name == 'workflow_dispatch' || !contains(replace(github.ref_name, 'ext-v', ''), '-')
 
     steps:
       - name: Check Edge Store secrets
