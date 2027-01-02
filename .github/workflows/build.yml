@@ -85,9 +85,9 @@ jobs:
 
       - name: Package the browser extension
         run: |
-          version="${RELEASE_TAG#v}"
           for browser in chrome edge firefox; do
-            ( cd "browsers-extension/$browser" && zip -qr "$GITHUB_WORKSPACE/proxydm-extension-$browser-$version.zip" . )
+            ext_ver="$(python3 -c "import json; print(json.load(open('browsers-extension/$browser/manifest.json'))['version'])")"
+            ( cd "browsers-extension/$browser" && zip -qr "$GITHUB_WORKSPACE/proxydm-extension-$browser-$ext_ver.zip" . )
           done
           ls -l proxydm-extension-*.zip
 

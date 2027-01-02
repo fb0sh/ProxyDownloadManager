@@ -2,8 +2,8 @@
 # Publish Edge Add-on — Microsoft Edge Add-ons Store (Publish API v1.1)
 #
 # Triggers:
-#   - push tag v*        → automatically package & submit Edge extension on release
-#                          (skips prerelease tags containing '-', e.g. v0.26.0-rc.1)
+#   - push tag ext-v*    → automatically package & submit Edge extension on extension release
+#                          (decoupled from desktop app v* tags; skips prereleases like ext-v0.26.0-rc.1)
 #   - workflow_dispatch  → manual upload or full submission for any branch/tag
 #
 # Required repository secrets (configured in GitHub Settings → Secrets):
@@ -19,7 +19,7 @@ name: Publish Edge Add-on
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["ext-v*"]
   workflow_dispatch:
     inputs:
       ref:
@@ -49,8 +49,8 @@ jobs:
   publish-edge:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Skip prerelease tags (e.g. v0.26.0-rc.1) on automatic tag pushes
-    if: github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-')
+    # Skip prerelease tags (e.g. ext-v0.26.0-rc.1) on automatic tag pushes
+    if: github.event_name == 'workflow_dispatch' || !contains(replace(github.ref_name, 'ext-v', ''), '-')
 
     steps:
       - name: Check Edge Store secrets
@@ -85,24 +85,29 @@ jobs:
             node --check "$js"
           done
 
-          # 2. Validate manifest.json & extract version
+          # 2. Validate chrome/edge/firefox manifest.json versions match & extract version
           VERSION="$(python3 - <<'PY'
           import json, pathlib, re, sys
 
-          manifest_path = pathlib.Path("browsers-extension/edge/manifest.json")
-          manifest = json.loads(manifest_path.read_text("utf-8"))
-          version = manifest.get("version", "")
-          if not re.fullmatch(r"\d+(?:\.\d+){0,3}", version):
-              sys.exit(f"Invalid manifest.json version: {version!r}")
-          print(version)
+          versions = {}
+          for browser in ("chrome", "edge", "firefox"):
+              manifest_path = pathlib.Path(f"browsers-extension/{browser}/manifest.json")
+              manifest = json.loads(manifest_path.read_text("utf-8"))
+              ver = manifest.get("version", "")
+              if not re.fullmatch(r"\d+(?:\.\d+){0,3}", ver):
+                  sys.exit(f"Invalid {manifest_path} version: {ver!r}")
+              versions[browser] = ver
+          if len(set(versions.values())) != 1:
+              sys.exit(f"Mismatched extension manifest versions: {versions}")
+          print(versions["edge"])
           PY
           )"
 
-          # 3. On tag push, ensure manifest version matches the release tag
-          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF_NAME}" == v* ]]; then
-            TAG_VER="${GITHUB_REF_NAME#v}"
+          # 3. On ext-v* tag push, ensure manifest version matches the extension release tag
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF_NAME}" == ext-v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#ext-v}"
             if [ "$VERSION" != "$TAG_VER" ]; then
-              echo "::error::browsers-extension/edge/manifest.json version ($VERSION) does not match tag (${GITHUB_REF_NAME})"
+              echo "::error::browsers-extension/*/manifest.json version ($VERSION) does not match tag (${GITHUB_REF_NAME})"
               exit 1
             fi
           fi
@@ -168,7 +173,7 @@ jobs:
                   lines = changelog.read_text("utf-8").splitlines()
                   in_section = False
                   collected = []
-                  header_re = re.compile(rf"^##\s+\[{re.escape(ver)}\]")
+                  header_re = re.compile(rf"^##\s+\[(?:ext-v?)?{re.escape(ver)}\]")
                   for line in lines:
                       if not in_section:
                           if header_re.match(line):

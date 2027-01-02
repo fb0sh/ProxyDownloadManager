@@ -101,17 +101,24 @@ Exception: if the user says "git add commit push" or equivalent, proceed directl
 
 ### 7. Version String Sync
 
-When bumping the version for a release, update ALL of these to match:
+Desktop app and browser extensions are versioned **independently**:
+
+#### Desktop App Release (tag `vX.Y.Z` → `.github/workflows/build.yml`)
 
 | File | Field |
 |------|-------|
 | `Cargo.toml` | `[workspace.package].version` (shared by `pdm-core` and `pdm-app`) |
 | `Cargo.lock` | `pdm-core` and `pdm-app` package versions — CI runs `cargo check --workspace --locked`, so a stale lock file fails the build |
+
+#### Browser Extension Release (tag `ext-vX.Y.Z` → `.github/workflows/publish-edge.yml`)
+
+| File | Field |
+|------|-------|
 | `browsers-extension/chrome/manifest.json` | `version` |
 | `browsers-extension/edge/manifest.json` | `version` |
 | `browsers-extension/firefox/manifest.json` | `version` |
 
-Without a release PR, the version should only change when the user explicitly asks.
+Do NOT bump browser extension versions when releasing desktop-only changes (and vice versa). Without a release PR, versions should only change when the user explicitly asks.
 
 ---
 
