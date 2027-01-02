@@ -103,24 +103,37 @@
     return svg;
   }
 
+  let _iconDownloadTpl = null;
+  let _iconCheckTpl = null;
+  let _iconAlertTpl = null;
+
   function iconDownload() {
-    return createSvg([
-      { d: "M8 2.5v7.25" },
-      { d: "M5 7 8 10l3-3" },
-      { d: "M3 13h10" },
-    ], 12, 1.75);
+    if (!_iconDownloadTpl) {
+      _iconDownloadTpl = createSvg([
+        { d: "M8 2.5v7.25" },
+        { d: "M5 7 8 10l3-3" },
+        { d: "M3 13h10" },
+      ], 12, 1.75);
+    }
+    return _iconDownloadTpl.cloneNode(true);
   }
 
   function iconCheck() {
-    return createSvg([{ d: "M3.25 8.5 6.5 11.75 12.75 4.75" }], 12, 1.9);
+    if (!_iconCheckTpl) {
+      _iconCheckTpl = createSvg([{ d: "M3.25 8.5 6.5 11.75 12.75 4.75" }], 12, 1.9);
+    }
+    return _iconCheckTpl.cloneNode(true);
   }
 
   function iconAlert() {
-    return createSvg([
-      { tag: "circle", cx: "8", cy: "8", r: "5.75" },
-      { d: "M8 5.2v3.3" },
-      { tag: "circle", cx: "8", cy: "10.9", r: "0.75", fill: "currentColor", stroke: "none" },
-    ], 12, 1.65);
+    if (!_iconAlertTpl) {
+      _iconAlertTpl = createSvg([
+        { tag: "circle", cx: "8", cy: "8", r: "5.75" },
+        { d: "M8 5.2v3.3" },
+        { tag: "circle", cx: "8", cy: "10.9", r: "0.75", fill: "currentColor", stroke: "none" },
+      ], 12, 1.65);
+    }
+    return _iconAlertTpl.cloneNode(true);
   }
 
   function setGoIcon(el, state) {
@@ -145,11 +158,23 @@
 
   /** Every URL a media element could be carrying for this item. */
   function elementUrls(el) {
-    const urls = [el.currentSrc, el.src, el.getAttribute?.("src"), el.getAttribute?.("data")];
-    for (const source of el.querySelectorAll?.("source") || []) {
-      urls.push(source.src, source.getAttribute?.("src"));
+    const urls = [];
+    if (el.currentSrc) urls.push(el.currentSrc);
+    if (el.src) urls.push(el.src);
+    const attrSrc = el.getAttribute?.("src");
+    if (attrSrc) urls.push(attrSrc);
+    const attrData = el.getAttribute?.("data");
+    if (attrData) urls.push(attrData);
+    const sources = el.getElementsByTagName
+      ? el.getElementsByTagName("source")
+      : el.querySelectorAll?.("source") || [];
+    for (let i = 0; i < sources.length; i += 1) {
+      const source = sources[i];
+      if (source.src) urls.push(source.src);
+      const sAttr = source.getAttribute?.("src");
+      if (sAttr) urls.push(sAttr);
     }
-    return urls.filter(Boolean);
+    return urls;
   }
 
   function isVisibleBox(el, minW = 1, minH = 1) {
@@ -173,19 +198,28 @@
   function pickElement(url, root) {
     const scope = root || document;
     const candidates = [];
-    for (const tag of MEDIA_TAGS) candidates.push(...scope.querySelectorAll(tag));
-    if (candidates.length) {
-      for (const el of candidates) {
-        if (isVisibleBox(el, 1, 1) && elementUrls(el).some((candidate) => sameUrl(candidate, url))) {
-          return el;
-        }
+    if (typeof scope.getElementsByTagName === "function") {
+      for (let tIdx = 0; tIdx < MEDIA_TAGS.length; tIdx += 1) {
+        const list = scope.getElementsByTagName(MEDIA_TAGS[tIdx]);
+        for (let i = 0; i < list.length; i += 1) candidates.push(list[i]);
       }
-
+    } else if (typeof scope.querySelectorAll === "function") {
+      for (let tIdx = 0; tIdx < MEDIA_TAGS.length; tIdx += 1) {
+        const list = scope.querySelectorAll(MEDIA_TAGS[tIdx]);
+        for (let i = 0; i < list.length; i += 1) candidates.push(list[i]);
+      }
+    }
+    if (candidates.length) {
       let best = null;
       let bestArea = 0;
-      for (const el of candidates) {
+      for (let i = 0; i < candidates.length; i += 1) {
+        const el = candidates[i];
         const rect = isVisibleBox(el, 1, 1);
         if (!rect) continue;
+        const urls = elementUrls(el);
+        for (let j = 0; j < urls.length; j += 1) {
+          if (sameUrl(urls[j], url)) return el;
+        }
         const area = rect.width * rect.height;
         if (area > bestArea) {
           bestArea = area;
@@ -195,13 +229,18 @@
       if (best) return best;
     }
 
+    const frames =
+      typeof scope.getElementsByTagName === "function"
+        ? scope.getElementsByTagName("iframe")
+        : scope.querySelectorAll?.("iframe") || [];
     let bestIframe = null;
     let bestIframeArea = 0;
-    for (const frame of scope.querySelectorAll?.("iframe") || []) {
-      const rect = isVisibleBox(frame, 240, 135);
-      if (!rect) continue;
+    for (let i = 0; i < frames.length; i += 1) {
+      const frame = frames[i];
       const src = frame.getAttribute?.("src") || frame.src || "";
       const allow = frame.getAttribute?.("allow") || "";
+      // Pure attribute/URL check BEFORE getBoundingClientRect() to avoid
+      // layout reads on non-player ad/analytics iframes.
       const looksLikePlayer =
         sameUrl(src, url) ||
         frame.allowFullscreen === true ||
@@ -209,6 +248,8 @@
         /\b(autoplay|fullscreen|encrypted-media|picture-in-picture)\b/i.test(allow) ||
         /player|embed|video/i.test(src);
       if (!looksLikePlayer) continue;
+      const rect = isVisibleBox(frame, 240, 135);
+      if (!rect) continue;
       const area = rect.width * rect.height;
       if (area > bestIframeArea) {
         bestIframeArea = area;
@@ -265,8 +306,8 @@
       -webkit-font-smoothing: antialiased;
 
       position: fixed;
-      right: 16px;
-      bottom: 16px;
+      left: 0;
+      top: 0;
       width: min(352px, calc(100vw - 16px));
       z-index: 2147483000;
       background: var(--bg);
@@ -279,6 +320,10 @@
         0 0 0 1px rgba(255, 255, 255, 0.65) inset;
       font: 12px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
       transition: opacity 0.2s ease;
+      contain: layout style;
+    }
+    .panel.dragging {
+      will-change: transform;
     }
     .panel.idle {
       opacity: 0.48;
@@ -289,6 +334,7 @@
     }
     .caret {
       position: absolute;
+      left: 0;
       bottom: -6px;
       width: 11px;
       height: 11px;
@@ -320,6 +366,7 @@
       user-select: none;
       cursor: grab;
       touch-action: none;
+      contain: layout style;
     }
     .head:active {
       cursor: grabbing;
@@ -427,6 +474,7 @@
       overflow-x: hidden;
       scrollbar-width: thin;
       scrollbar-color: #CFD5E0 transparent;
+      contain: layout style paint;
     }
     .list::-webkit-scrollbar {
       width: 5px;
@@ -454,6 +502,7 @@
       border-radius: 6px;
       cursor: pointer;
       transition: background-color 0.1s ease;
+      contain: layout style;
     }
     .row:hover {
       background: var(--row-hover);
@@ -556,40 +605,156 @@
   let countEl = null;
   let caretEl = null;
   let idleTimer = null;
-  let followTimer = null;
-  let trackingActive = false;
+  let resizeTracking = false;
+  let scrollTracking = false;
+  let anchorResizeObs = null;
+  let anchorIntersectObs = null;
+  let observedAnchor = null;
+  let panelResizeObs = null;
+  let docResizeObs = null;
+  let anchorInViewport = null;
+  let placedInCorner = false;
   let frame = 0;
+  let dragFrame = 0;
+  let pendingDragPos = null;
   let media = [];
   let handlers = {};
   let anchorEl = null;
   // A manual drag wins over auto-follow for the rest of the page's life.
   let freePos = null;
-  let lastRenderSig = "";
+  let lastX = null;
+  let lastY = null;
+  let lastCaretX = null;
+  let lastAnchored = false;
+  let lastCount = -1;
   const rowStatus = new Map();
+  const rowPool = new Map();
+  let renderedKeys = [];
 
-  function startTracking() {
-    if (trackingActive) return;
-    trackingActive = true;
-    window.addEventListener("scroll", schedulePlace, { capture: true, passive: true });
-    window.addEventListener("resize", schedulePlace, { passive: true });
-    followTimer = setInterval(() => {
-      if (!document.hidden && !freePos && anchorEl) schedulePlace();
-    }, 1000);
+  function isPanelVisible() {
+    return !!(host && host.isConnected && host.style.display !== "none");
+  }
+
+  function onScroll() {
+    if (document.hidden) return;
+    // Skip getBoundingClientRect() while the anchor is off-screen and the
+    // panel is already parked in the corner; IntersectionObserver wakes us
+    // the moment the anchor re-enters the viewport.
+    if (anchorInViewport === false && placedInCorner) return;
+    schedulePlace();
+  }
+
+  function onVisibilityChange() {
+    if (document.hidden) {
+      if (frame) {
+        cancelAnimationFrame(frame);
+        frame = 0;
+      }
+      return;
+    }
+    if (isPanelVisible()) schedulePlace();
+  }
+
+  function disconnectAnchorObservers() {
+    if (scrollTracking) {
+      scrollTracking = false;
+      window.removeEventListener("scroll", onScroll, { capture: true });
+    }
+    if (anchorResizeObs) {
+      anchorResizeObs.disconnect();
+      anchorResizeObs = null;
+    }
+    if (anchorIntersectObs) {
+      anchorIntersectObs.disconnect();
+      anchorIntersectObs = null;
+    }
+    if (docResizeObs) {
+      docResizeObs.disconnect();
+      docResizeObs = null;
+    }
+    observedAnchor = null;
+    anchorInViewport = null;
+  }
+
+  function syncTracking() {
+    if (!isPanelVisible()) {
+      stopTracking();
+      return;
+    }
+    if (!resizeTracking) {
+      resizeTracking = true;
+      window.addEventListener("resize", schedulePlace, { passive: true });
+      window.visualViewport?.addEventListener?.("resize", schedulePlace, { passive: true });
+      document.addEventListener("visibilitychange", onVisibilityChange, { passive: true });
+    }
+    if (!panelResizeObs && panel && typeof ResizeObserver !== "undefined") {
+      panelResizeObs = new ResizeObserver(schedulePlace);
+      panelResizeObs.observe(panel);
+    }
+
+    const wantAnchorFollow = !freePos && !!anchorEl?.isConnected;
+    if (!wantAnchorFollow) {
+      disconnectAnchorObservers();
+      return;
+    }
+    if (!scrollTracking) {
+      scrollTracking = true;
+      window.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    }
+    if (observedAnchor !== anchorEl) {
+      if (anchorResizeObs) anchorResizeObs.disconnect();
+      if (anchorIntersectObs) anchorIntersectObs.disconnect();
+      observedAnchor = anchorEl;
+      anchorInViewport = null;
+      if (typeof ResizeObserver !== "undefined") {
+        anchorResizeObs = new ResizeObserver(schedulePlace);
+        anchorResizeObs.observe(anchorEl);
+      }
+      if (typeof IntersectionObserver !== "undefined") {
+        anchorIntersectObs = new IntersectionObserver((entries) => {
+          const entry = entries[entries.length - 1];
+          if (!entry) return;
+          anchorInViewport = entry.isIntersecting;
+          schedulePlace();
+        });
+        anchorIntersectObs.observe(anchorEl);
+      }
+    }
+    if (!docResizeObs && document.documentElement && typeof ResizeObserver !== "undefined") {
+      docResizeObs = new ResizeObserver(schedulePlace);
+      docResizeObs.observe(document.documentElement);
+    }
   }
 
   function stopTracking() {
-    if (!trackingActive) return;
-    trackingActive = false;
-    window.removeEventListener("scroll", schedulePlace, { capture: true });
-    window.removeEventListener("resize", schedulePlace);
-    if (followTimer) {
-      clearInterval(followTimer);
-      followTimer = null;
+    disconnectAnchorObservers();
+    if (resizeTracking) {
+      resizeTracking = false;
+      window.removeEventListener("resize", schedulePlace);
+      window.visualViewport?.removeEventListener?.("resize", schedulePlace);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    }
+    if (panelResizeObs) {
+      panelResizeObs.disconnect();
+      panelResizeObs = null;
     }
     if (frame) {
       cancelAnimationFrame(frame);
       frame = 0;
     }
+    if (dragFrame) {
+      cancelAnimationFrame(dragFrame);
+      dragFrame = 0;
+    }
+    pendingDragPos = null;
+  }
+
+  function resetPositionCache() {
+    lastX = null;
+    lastY = null;
+    lastCaretX = null;
+    lastAnchored = false;
+    placedInCorner = false;
   }
 
   function ensureMounted() {
@@ -600,7 +765,10 @@
       clearTimeout(idleTimer);
       idleTimer = null;
     }
-    lastRenderSig = "";
+    rowPool.clear();
+    renderedKeys = [];
+    lastCount = -1;
+    resetPositionCache();
     host = document.createElement("div");
     host.id = HOST_ID;
     shadow = host.attachShadow({ mode: "open" });
@@ -730,17 +898,43 @@
 
     // Dragging uses pointer capture on the header bar (excluding action buttons):
     // moves keep arriving even while the cursor crosses iframes or video players.
+    // All layout reads happen once on pointerdown; pointermove only computes
+    // clamped coordinates and applies a GPU-composited translate3d in rAF.
     const head = shadow.querySelector(".head");
     let drag = null;
+    const flushDragPos = () => {
+      dragFrame = 0;
+      if (!pendingDragPos || !panel) return;
+      const { x, y } = pendingDragPos;
+      pendingDragPos = null;
+      placedInCorner = false;
+      applyPosition(x, y, false, null);
+    };
     head.addEventListener("pointerdown", (event) => {
       if (event.button !== 0) return;
       if (event.target?.closest?.("button")) return;
       event.preventDefault();
       event.stopPropagation();
-      head.setPointerCapture?.(event.pointerId);
+      try {
+        head.setPointerCapture?.(event.pointerId);
+      } catch {
+        /* pointer capture unavailable */
+      }
       const rect = panel.getBoundingClientRect();
-      drag = { dx: event.clientX - rect.left, dy: event.clientY - rect.top };
+      const { w: vw, h: vh } = viewportSize();
+      drag = {
+        dx: event.clientX - rect.left,
+        dy: event.clientY - rect.top,
+        startX: event.clientX,
+        startY: event.clientY,
+        moved: false,
+        width: rect.width,
+        height: rect.height,
+        vw,
+        vh,
+      };
       panel.classList.remove("idle");
+      panel.classList.add("dragging");
       if (idleTimer) {
         clearTimeout(idleTimer);
         idleTimer = null;
@@ -748,23 +942,38 @@
     });
     head.addEventListener("pointermove", (event) => {
       if (!drag) return;
+      if (!drag.moved) {
+        if (event.clientX === drag.startX && event.clientY === drag.startY) return;
+        drag.moved = true;
+        anchorEl = null;
+        disconnectAnchorObservers();
+      }
       event.preventDefault();
-      const { w: vw, h: vh } = viewportSize();
-      freePos = {
-        left: clamp(event.clientX - drag.dx, EDGE, Math.max(EDGE, vw - panel.offsetWidth - EDGE)),
-        top: clamp(event.clientY - drag.dy, EDGE, Math.max(EDGE, vh - panel.offsetHeight - EDGE)),
-      };
-      anchorEl = null;
-      place();
+      const x = Math.round(
+        clamp(event.clientX - drag.dx, EDGE, Math.max(EDGE, drag.vw - drag.width - EDGE)),
+      );
+      const y = Math.round(
+        clamp(event.clientY - drag.dy, EDGE, Math.max(EDGE, drag.vh - drag.height - EDGE)),
+      );
+      freePos = { left: x, top: y };
+      pendingDragPos = { x, y };
+      if (!dragFrame) dragFrame = requestAnimationFrame(flushDragPos);
     });
     const endDrag = (event) => {
       if (!drag) return;
       drag = null;
+      if (dragFrame) {
+        cancelAnimationFrame(dragFrame);
+        dragFrame = 0;
+      }
+      if (pendingDragPos) flushDragPos();
+      panel.classList.remove("dragging");
       try {
         head.releasePointerCapture?.(event.pointerId);
       } catch {
         /* pointer capture already released */
       }
+      syncTracking();
       refreshIdleFade();
     };
     head.addEventListener("pointerup", endDrag);
@@ -772,43 +981,55 @@
   }
 
   function schedulePlace() {
-    if (frame) return;
+    if (frame || document.hidden) return;
     frame = requestAnimationFrame(() => {
       frame = 0;
       place();
     });
   }
 
-  function placeCorner() {
-    panel.classList.remove("anchored");
-    panel.style.left = "auto";
-    panel.style.top = "auto";
-    panel.style.right = "16px";
-    panel.style.bottom = "16px";
+  function applyPosition(x, y, anchored, caretX) {
+    if (!panel) return;
+    if (anchored !== lastAnchored) {
+      lastAnchored = anchored;
+      panel.classList.toggle("anchored", anchored);
+    }
+    if (x !== lastX || y !== lastY) {
+      lastX = x;
+      lastY = y;
+      panel.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    }
+    if (anchored && caretX !== null && caretX !== lastCaretX) {
+      lastCaretX = caretX;
+      caretEl.style.transform = `translate3d(${caretX}px, 0, 0) rotate(45deg)`;
+    }
   }
 
   /** Put the panel above its media element, or in the corner when unanchored. */
   function place() {
     if (!panel || !host || host.style.display === "none") return;
+
+    // ── Read phase: gather all layout metrics before any DOM writes ──
     const { w: vw, h: vh } = viewportSize();
     const width = panel.offsetWidth || Math.min(352, Math.max(200, vw - 16));
     const height = panel.offsetHeight || 80;
+    const anchorConnected = !freePos && !!anchorEl?.isConnected;
+    const rect = anchorConnected ? anchorEl.getBoundingClientRect() : null;
+
+    // ── Compute phase (pure math) ──
+    let x;
+    let y;
+    let anchored = false;
+    let caretX = null;
+    let inCorner = false;
+
     if (freePos) {
-      freePos.left = clamp(freePos.left, EDGE, Math.max(EDGE, vw - width - EDGE));
-      freePos.top = clamp(freePos.top, EDGE, Math.max(EDGE, vh - height - EDGE));
-      panel.classList.remove("anchored");
-      panel.style.right = "auto";
-      panel.style.bottom = "auto";
-      panel.style.left = `${freePos.left}px`;
-      panel.style.top = `${freePos.top}px`;
-      return;
-    }
-    if (!anchorEl?.isConnected) {
-      placeCorner();
-      return;
-    }
-    const rect = anchorEl.getBoundingClientRect();
-    if (
+      x = Math.round(clamp(freePos.left, EDGE, Math.max(EDGE, vw - width - EDGE)));
+      y = Math.round(clamp(freePos.top, EDGE, Math.max(EDGE, vh - height - EDGE)));
+      freePos.left = x;
+      freePos.top = y;
+    } else if (
+      !rect ||
       rect.width < 1 ||
       rect.height < 1 ||
       rect.bottom <= 0 ||
@@ -816,22 +1037,28 @@
       rect.right <= 0 ||
       rect.left >= vw
     ) {
-      placeCorner();
-      return;
+      x = Math.round(clamp(vw - width - 16, EDGE, Math.max(EDGE, vw - width - EDGE)));
+      y = Math.round(clamp(vh - height - 16, EDGE, Math.max(EDGE, vh - height - EDGE)));
+      inCorner = true;
+    } else {
+      // Above the element when it fits, otherwise pinned to the top of the
+      // viewport — what NeatDownloadManager does for a player that starts high.
+      const fitsAbove = rect.top - height - GAP_ABOVE >= EDGE;
+      y = Math.round(fitsAbove ? rect.top - height - GAP_ABOVE : EDGE);
+      x = Math.round(clamp(rect.left, EDGE, Math.max(EDGE, vw - width - EDGE)));
+      anchored = fitsAbove;
+      if (fitsAbove) {
+        const centre = rect.left + rect.width / 2 - x;
+        caretX = Math.round(clamp(centre - 6, 12, width - 24));
+      }
     }
-    // Above the element when it fits, otherwise pinned to the top of the
-    // viewport — what NeatDownloadManager does for a player that starts high.
-    const fitsAbove = rect.top - height - GAP_ABOVE >= EDGE;
-    const top = fitsAbove ? rect.top - height - GAP_ABOVE : EDGE;
-    const left = clamp(rect.left, EDGE, Math.max(EDGE, vw - width - EDGE));
-    panel.classList.toggle("anchored", fitsAbove);
-    panel.style.right = "auto";
-    panel.style.bottom = "auto";
-    panel.style.left = `${left}px`;
-    panel.style.top = `${top}px`;
-    if (fitsAbove) {
-      const centre = rect.left + rect.width / 2 - left;
-      caretEl.style.left = `${clamp(centre - 6, 12, width - 24)}px`;
+
+    // ── Write phase: GPU-composited transforms only, skipped when unchanged ──
+    placedInCorner = inCorner;
+    applyPosition(x, y, anchored, caretX);
+    if (!freePos && anchorEl && !anchorConnected) {
+      anchorEl = null;
+      disconnectAnchorObservers();
     }
   }
 
@@ -847,63 +1074,184 @@
     return item?.key || item?.url || "";
   }
 
-  function render() {
-    if (!listEl) return;
-    const sig = media
-      .map((item) => {
-        const key = itemStatusKey(item);
-        return `${key}|${kindOf(item)}|${nameOf(item)}|${item.size || 0}|${rowStatus.get(key) || ""}`;
-      })
-      .join("\n");
-    if (sig === lastRenderSig) return;
-    lastRenderSig = sig;
-    countEl.textContent = String(media.length);
-    const frag = document.createDocumentFragment();
-    for (let index = 0; index < media.length; index += 1) {
-      const item = media[index];
-      const kindText = kindOf(item);
-      const itemName = nameOf(item);
-      const saved = rowStatus.get(itemStatusKey(item));
+  function createRowRecord(key) {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.setAttribute("role", "button");
+    row.setAttribute("tabindex", "0");
 
-      const row = document.createElement("div");
-      row.className = "row";
-      row.dataset.index = String(index);
-      row.setAttribute("role", "button");
-      row.setAttribute("tabindex", "0");
-      row.setAttribute("aria-label", `${t("panelDownload", "Download")} ${itemName}`);
+    const kindEl = document.createElement("span");
+    kindEl.className = "kind";
 
-      const kindEl = document.createElement("span");
-      kindEl.className = `kind${isAudioItem(item, kindText) ? " is-audio" : ""}`;
-      kindEl.textContent = kindText;
+    const nameWrap = document.createElement("span");
+    nameWrap.className = "name";
+    const nameB = document.createElement("b");
+    const metaSpan = document.createElement("span");
+    nameWrap.append(nameB, metaSpan);
 
-      const nameWrap = document.createElement("span");
-      nameWrap.className = "name";
-      const nameB = document.createElement("b");
-      nameB.textContent = itemName;
-      nameB.title = item.url || "";
-      const metaSpan = document.createElement("span");
-      if (saved === "sent") {
-        row.classList.add("sent");
-        metaSpan.textContent = t("panelSent", "Sent to ProxyDM");
-      } else if (saved === "failed") {
-        row.classList.add("failed");
-        metaSpan.textContent = t("panelFailed", "ProxyDM did not accept it");
-      } else {
-        metaSpan.textContent = formatBytes(item.size) || t("panelDownload", "Download");
-      }
-      nameWrap.append(nameB, metaSpan);
+    const goEl = document.createElement("span");
+    goEl.className = "go";
+    goEl.setAttribute("aria-hidden", "true");
 
-      const goEl = document.createElement("span");
-      goEl.className = "go";
-      goEl.setAttribute("aria-hidden", "true");
-      setGoIcon(goEl, saved);
+    row.append(kindEl, nameWrap, goEl);
+    const li = document.createElement("li");
+    li.appendChild(row);
 
-      row.append(kindEl, nameWrap, goEl);
-      const li = document.createElement("li");
-      li.appendChild(row);
-      frag.appendChild(li);
+    return {
+      key,
+      li,
+      row,
+      kindEl,
+      nameB,
+      metaSpan,
+      goEl,
+      lastIndex: -1,
+      lastKind: null,
+      lastIsAudio: null,
+      lastName: null,
+      lastUrl: null,
+      lastMeta: null,
+      lastStatus: null,
+    };
+  }
+
+  function patchRow(rec, item, index) {
+    if (rec.lastIndex !== index) {
+      rec.lastIndex = index;
+      rec.row.dataset.index = String(index);
     }
-    listEl.replaceChildren(frag);
+    const kindText = kindOf(item);
+    const isAudio = isAudioItem(item, kindText);
+    if (rec.lastKind !== kindText) {
+      rec.lastKind = kindText;
+      rec.kindEl.textContent = kindText;
+    }
+    if (rec.lastIsAudio !== isAudio) {
+      rec.lastIsAudio = isAudio;
+      rec.kindEl.className = isAudio ? "kind is-audio" : "kind";
+    }
+    const itemName = nameOf(item);
+    if (rec.lastName !== itemName) {
+      rec.lastName = itemName;
+      rec.nameB.textContent = itemName;
+      rec.row.setAttribute("aria-label", `${t("panelDownload", "Download")} ${itemName}`);
+    }
+    const url = item.url || "";
+    if (rec.lastUrl !== url) {
+      rec.lastUrl = url;
+      rec.nameB.title = url;
+    }
+    const saved = rowStatus.get(itemStatusKey(item)) || "";
+    const metaText =
+      saved === "sent"
+        ? t("panelSent", "Sent to ProxyDM")
+        : saved === "failed"
+          ? t("panelFailed", "ProxyDM did not accept it")
+          : formatBytes(item.size) || t("panelDownload", "Download");
+    if (rec.lastStatus !== saved) {
+      rec.lastStatus = saved;
+      rec.row.classList.toggle("sent", saved === "sent");
+      rec.row.classList.toggle("failed", saved === "failed");
+      setGoIcon(rec.goEl, saved);
+    }
+    if (rec.lastMeta !== metaText) {
+      rec.lastMeta = metaText;
+      rec.metaSpan.textContent = metaText;
+    }
+  }
+
+  /**
+   * Reconcile the media list in place, reusing existing row DOM nodes so
+   * single-item status/size updates never tear down or rebuild the list.
+   * Returns true if the number of rendered rows changed.
+   */
+  function render() {
+    if (!listEl) return false;
+    const prevCount = lastCount;
+    if (media.length !== lastCount) {
+      lastCount = media.length;
+      countEl.textContent = String(media.length);
+    }
+
+    const nextKeys = new Array(media.length);
+    const seenKeys = new Set();
+    for (let i = 0; i < media.length; i += 1) {
+      const base = itemStatusKey(media[i]) || `__idx_${i}`;
+      let key = base;
+      if (seenKeys.has(key)) {
+        let suffix = 1;
+        while (seenKeys.has(`${base}#${suffix}`)) suffix += 1;
+        key = `${base}#${suffix}`;
+      }
+      seenKeys.add(key);
+      nextKeys[i] = key;
+    }
+
+    // Fast path: identical key order — patch only changed text/badges in place.
+    let sameOrder = nextKeys.length === renderedKeys.length;
+    if (sameOrder) {
+      for (let i = 0; i < nextKeys.length; i += 1) {
+        if (nextKeys[i] !== renderedKeys[i]) {
+          sameOrder = false;
+          break;
+        }
+      }
+    }
+    if (sameOrder) {
+      for (let i = 0; i < media.length; i += 1) {
+        const rec = rowPool.get(nextKeys[i]);
+        if (rec) patchRow(rec, media[i], i);
+      }
+      return false;
+    }
+
+    // Remove rows that are no longer in the list.
+    for (const [key, rec] of rowPool.entries()) {
+      if (!seenKeys.has(key)) {
+        rec.li.remove();
+        rowPool.delete(key);
+      }
+    }
+
+    if (renderedKeys.length === 0) {
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < media.length; i += 1) {
+        const key = nextKeys[i];
+        let rec = rowPool.get(key);
+        if (!rec) {
+          rec = createRowRecord(key);
+          rowPool.set(key, rec);
+        }
+        patchRow(rec, media[i], i);
+        frag.appendChild(rec.li);
+      }
+      listEl.replaceChildren(frag);
+    } else {
+      // Reconcile children in order without detaching unchanged rows.
+      let cursor = listEl.firstElementChild;
+      for (let i = 0; i < media.length; i += 1) {
+        const key = nextKeys[i];
+        let rec = rowPool.get(key);
+        if (!rec) {
+          rec = createRowRecord(key);
+          rowPool.set(key, rec);
+        }
+        patchRow(rec, media[i], i);
+        if (rec.li === cursor) {
+          cursor = cursor.nextElementSibling;
+        } else {
+          listEl.insertBefore(rec.li, cursor);
+        }
+      }
+      while (cursor) {
+        const next = cursor.nextElementSibling;
+        cursor.remove();
+        cursor = next;
+      }
+    }
+
+    renderedKeys = nextKeys;
+    return media.length !== prevCount;
   }
 
   async function request(index, row) {
@@ -929,7 +1277,19 @@
         if (oldest !== undefined) rowStatus.delete(oldest);
       }
     }
-    if (row.isConnected) {
+    const rec = statusKey ? rowPool.get(statusKey) : null;
+    if (rec && rec.row === row && row.isConnected) {
+      const isSent = outcome === "sent";
+      const metaText = isSent
+        ? t("panelSent", "Sent to ProxyDM")
+        : t("panelFailed", "ProxyDM did not accept it");
+      rec.lastStatus = outcome;
+      rec.lastMeta = metaText;
+      row.classList.toggle("sent", isSent);
+      row.classList.toggle("failed", !isSent);
+      if (status) status.textContent = metaText;
+      setGoIcon(goEl, outcome);
+    } else if (row.isConnected) {
       const isSent = outcome === "sent";
       row.classList.toggle("sent", isSent);
       row.classList.toggle("failed", !isSent);
@@ -939,10 +1299,7 @@
           : t("panelFailed", "ProxyDM did not accept it");
       }
       setGoIcon(goEl, outcome);
-      // Keep signature aligned with live DOM state
-      lastRenderSig = "";
     } else {
-      lastRenderSig = "";
       render();
     }
   }
@@ -951,10 +1308,12 @@
     // Never mount just to hide: a page the panel does not belong on keeps no
     // shadow host at all.
     if (!host) return;
+    const wasHidden = host.style.display === "none";
     host.style.display = visible ? "" : "none";
     if (visible) {
-      startTracking();
-      schedulePlace();
+      syncTracking();
+      if (wasHidden || lastX === null) place();
+      else schedulePlace();
     } else {
       stopTracking();
       if (idleTimer) {
@@ -975,23 +1334,33 @@
       if (media.length === 0) rowStatus.clear();
       if (nextHandlers) handlers = nextHandlers;
       if (!visible && !host) return media.length;
-      ensureMounted();
-      anchorEl = null;
-      if (!freePos) {
-        // Anchor to the element playing the first item we can place.
-        for (const item of media) {
-          const el = pickElement(item.url);
+
+      // Read phase BEFORE DOM mutations: resolve anchor element before
+      // mounting or updating shadow DOM so we never force a sync reflow.
+      const prevAnchor = anchorEl;
+      let nextAnchor = null;
+      if (visible && !freePos) {
+        for (let i = 0; i < media.length; i += 1) {
+          const el = pickElement(media[i].url);
           if (el) {
-            anchorEl = el;
+            nextAnchor = el;
             break;
           }
         }
       }
-      render();
+
+      const wasVisible = isPanelVisible();
+      ensureMounted();
+      anchorEl = nextAnchor;
+      const countChanged = render();
       host.style.display = visible ? "" : "none";
       if (visible) {
-        startTracking();
-        place();
+        syncTracking();
+        if (!wasVisible || lastX === null) {
+          place();
+        } else if (countChanged || anchorEl !== prevAnchor) {
+          schedulePlace();
+        }
       } else {
         stopTracking();
       }
@@ -1015,7 +1384,10 @@
       caretEl = null;
       anchorEl = null;
       freePos = null;
-      lastRenderSig = "";
+      lastCount = -1;
+      resetPositionCache();
+      rowPool.clear();
+      renderedKeys = [];
       rowStatus.clear();
     },
   };

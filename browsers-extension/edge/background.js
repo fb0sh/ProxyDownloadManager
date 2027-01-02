@@ -18,7 +18,7 @@ import {
   removeHiddenHost,
   shouldSkipMediaUrl,
   interceptDecision,
-  parseResponseSizing,
+  parseResponseSizingValues,
   parseContentDispositionFilename,
   normalizeMediaUrl,
   navigationClearsMedia,
@@ -43,7 +43,11 @@ let reconnectAttempt = 0;
 let pingTimer = null;
 let awaitingPong = false;
 let sessionSaveTimer = null;
+let sessionSaveMaxTimer = null;
+let sessionDirtyMedia = false;
+let sessionDirtyTitles = false;
 let statusBroadcastTimer = null;
+let lastIconStateKey = "";
 let menuGeneration = 0;
 let lastNotRunningNotificationAt = 0;
 let connected = false;
@@ -91,6 +95,16 @@ const sentHeaders = new Map();
 // the map is bounded rather than cleaned per request.
 const REQUEST_CTX_MAX = 500;
 const SENT_HEADERS_MAX = 500;
+const SESSION_PERSIST_DEBOUNCE_MS = 600;
+const SESSION_PERSIST_MAX_WAIT_MS = 2000;
+const WEB_REQUEST_TYPES = [
+  "main_frame",
+  "sub_frame",
+  "media",
+  "xmlhttprequest",
+  "object",
+  "other",
+];
 const SKIP_REQUEST_TYPES = new Set([
   "stylesheet",
   "font",
@@ -100,8 +114,13 @@ const SKIP_REQUEST_TYPES = new Set([
   "csp_report",
   "script",
 ]);
+const entryBaseKey = new WeakMap();
 const bypassTabs = new Set();
 const passthroughUntil = new Map();
+
+function isHttpUrl(url) {
+  return typeof url === "string" && (url.startsWith("http://") || url.startsWith("https://"));
+}
 
 let runtimeEnabled = true;
 let runtimeSettings = { ...defaultSettings };
@@ -150,6 +169,9 @@ async function setEnabled(enabled) {
 }
 
 function updateIcon(enabled) {
+  const stateKey = `${enabled ? 1 : 0}|${connected ? 1 : 0}`;
+  if (stateKey === lastIconStateKey) return;
+  lastIconStateKey = stateKey;
   const suffix = enabled ? "" : "_off";
   safeCall(() =>
     chrome.action.setIcon({
@@ -236,10 +258,23 @@ function ensureConnected(timeoutMs = WAKE_CONNECT_MS) {
   });
 }
 
-function scheduleSessionPersist() {
-  if (!chrome.storage?.session?.set || sessionSaveTimer) return;
-  sessionSaveTimer = setTimeout(() => {
+function flushSessionPersist() {
+  if (sessionSaveTimer) {
+    clearTimeout(sessionSaveTimer);
     sessionSaveTimer = null;
+  }
+  if (sessionSaveMaxTimer) {
+    clearTimeout(sessionSaveMaxTimer);
+    sessionSaveMaxTimer = null;
+  }
+  if (!chrome.storage?.session?.set) return;
+  const writeMedia = sessionDirtyMedia;
+  const writeTitles = sessionDirtyTitles;
+  sessionDirtyMedia = false;
+  sessionDirtyTitles = false;
+  if (!writeMedia && !writeTitles) return;
+  const payload = {};
+  if (writeMedia) {
     const mediaObj = {};
     let count = 0;
     for (const [tabId, list] of mediaByTab.entries()) {
@@ -247,17 +282,32 @@ function scheduleSessionPersist() {
       mediaObj[tabId] = list.slice(0, 30);
       count += 1;
     }
+    payload[SESSION_MEDIA_KEY] = mediaObj;
+  }
+  if (writeTitles) {
     const titleObj = {};
     for (const [tabId, title] of tabTitles.entries()) {
       titleObj[tabId] = title;
     }
-    safeCall(() =>
-      chrome.storage.session.set({
-        [SESSION_MEDIA_KEY]: mediaObj,
-        [SESSION_TITLES_KEY]: titleObj,
-      }),
-    );
-  }, 250);
+    payload[SESSION_TITLES_KEY] = titleObj;
+  }
+  safeCall(() => chrome.storage.session.set(payload));
+}
+
+function scheduleSessionPersist(opts) {
+  if (!chrome.storage?.session?.set) return;
+  if (!opts) {
+    sessionDirtyMedia = true;
+    sessionDirtyTitles = true;
+  } else {
+    if (opts.media) sessionDirtyMedia = true;
+    if (opts.titles) sessionDirtyTitles = true;
+  }
+  if (sessionSaveTimer) clearTimeout(sessionSaveTimer);
+  sessionSaveTimer = setTimeout(flushSessionPersist, SESSION_PERSIST_DEBOUNCE_MS);
+  if (!sessionSaveMaxTimer) {
+    sessionSaveMaxTimer = setTimeout(flushSessionPersist, SESSION_PERSIST_MAX_WAIT_MS);
+  }
 }
 
 function handleSocketClosed(socket, forceClose = false) {
@@ -805,6 +855,15 @@ async function buildFromTab(url, tab) {
   });
 }
 
+function getCtxRequestHeaders(ctx) {
+  if (!ctx) return null;
+  if (!ctx.requestHeaders && ctx.rawRequestHeaders) {
+    ctx.requestHeaders = filterHeaders(ctx.rawRequestHeaders);
+    ctx.rawRequestHeaders = null;
+  }
+  return ctx.requestHeaders || null;
+}
+
 async function buildFromDownload(item, tab, requestId) {
   const url = getDownloadUrl(item);
   const cookies = await cookiesFor(url, tab);
@@ -816,15 +875,16 @@ async function buildFromDownload(item, tab, requestId) {
   // Cross-origin redirects (e.g. app.site.com -> s3.amazonaws.com presigned URL):
   // never replay the first hop's `Authorization` header onto a third-party CDN
   // unless Chrome itself sent it on the final hop (S3 rejects dual auth with 400).
-  let capturedHeaders = finalCtx?.requestHeaders;
-  if (!capturedHeaders && originCtx?.requestHeaders) {
+  let capturedHeaders = getCtxRequestHeaders(finalCtx);
+  const originHeaders = !capturedHeaders ? getCtxRequestHeaders(originCtx) : null;
+  if (!capturedHeaders && originHeaders) {
     if (crossOriginRedirect) {
-      const safe = { ...originCtx.requestHeaders };
+      const safe = { ...originHeaders };
       delete safe.Authorization;
       delete safe.Cookie;
       capturedHeaders = safe;
     } else {
-      capturedHeaders = originCtx.requestHeaders;
+      capturedHeaders = originHeaders;
     }
   }
   const pageUrl = item.referrer || ctx.pageUrl || tab?.url || "";
@@ -894,11 +954,15 @@ function filenameFromUrl(url) {
   }
 }
 
-/** Headers the browser sent for one request, filtered to what we may replay. */
+/** Store raw browser request headers lazily; filter only on actual download/media hits. */
 function onBeforeSendHeaders(details) {
+  if (!runtimeEnabled && !runtimeSniff) return;
   if (details.method === "OPTIONS" || SKIP_REQUEST_TYPES.has(details.type)) return;
+  if (!isHttpUrl(details.url)) return;
+  const raw = details.requestHeaders;
   sentHeaders.delete(details.requestId);
-  sentHeaders.set(details.requestId, filterHeaders(details.requestHeaders || []));
+  if (!raw || raw.length === 0) return;
+  sentHeaders.set(details.requestId, raw);
   if (sentHeaders.size > SENT_HEADERS_MAX) {
     const oldest = sentHeaders.keys().next().value;
     if (oldest !== undefined) sentHeaders.delete(oldest);
@@ -908,6 +972,15 @@ function onBeforeSendHeaders(details) {
 /** A request is over: its headers are no longer needed. */
 function forgetSentHeaders(details) {
   sentHeaders.delete(details.requestId);
+}
+
+function baseKeyOfEntry(entry) {
+  let k = entryBaseKey.get(entry);
+  if (!k) {
+    k = mediaDedupKey(entry.url, "");
+    entryBaseKey.set(entry, k);
+  }
+  return k;
 }
 
 function refreshMediaLabels(entry, fallbackTitle = "") {
@@ -931,17 +1004,25 @@ function upsertMediaForTab(tabId, candidate) {
   if (tabId == null || tabId < 0) return false;
   const cleanUrl = normalizeMediaUrl(candidate.url);
   if (!cleanUrl) return false;
-  const type = String(candidate.contentType || "").split(";")[0].trim();
+  const rawType = candidate.contentType ? String(candidate.contentType) : "";
+  const semi = rawType.indexOf(";");
+  const type = (semi === -1 ? rawType : rawType.slice(0, semi)).trim();
   const key = mediaDedupKey(cleanUrl, type);
   const baseKey = mediaDedupKey(cleanUrl, "");
   const list = mediaByTab.get(tabId) || [];
   const pageTitle = candidate.pageTitle || tabTitles.get(tabId) || "";
-  const existing = list.find(
-    (m) =>
+  let existing = null;
+  for (let i = 0; i < list.length; i += 1) {
+    const m = list[i];
+    if (
       m.key === key ||
       ((candidate.fromDom || m.fromDom || !type || !m.contentType) &&
-        mediaDedupKey(m.url, "") === baseKey),
-  );
+        baseKeyOfEntry(m) === baseKey)
+    ) {
+      existing = m;
+      break;
+    }
+  }
   if (existing) {
     const prevUrl = existing.url;
     const prevType = existing.contentType;
@@ -949,16 +1030,25 @@ function upsertMediaForTab(tabId, candidate) {
     const prevBadge = existing.badge;
     const prevName = existing.displayName;
     const prevSuggested = existing.suggestedFilename;
+    const prevFilename = existing.filename || "";
+    const prevResolution = existing.resolution || "";
+    const prevTitle = existing.pageTitle || "";
 
     if (type && (!candidate.fromDom || !existing.contentType)) {
       existing.contentType = type;
       existing.key = mediaDedupKey(cleanUrl, type);
     }
     if (!candidate.fromDom) existing.fromDom = false;
-    existing.url = cleanUrl;
+    if (existing.url !== cleanUrl) {
+      existing.url = cleanUrl;
+      entryBaseKey.set(existing, baseKey);
+    }
     if (candidate.rawUrl) existing.rawUrl = candidate.rawUrl;
     if (candidate.size > 0) existing.size = Math.max(existing.size || 0, candidate.size);
-    if (candidate.captured && Object.keys(candidate.captured).length > 0) {
+    if (candidate.rawCaptured && candidate.rawCaptured.length > 0) {
+      const filtered = filterHeaders(candidate.rawCaptured);
+      if (Object.keys(filtered).length > 0) existing.captured = filtered;
+    } else if (candidate.captured && Object.keys(candidate.captured).length > 0) {
       existing.captured = candidate.captured;
     }
     if (candidate.filename) existing.filename = candidate.filename;
@@ -967,7 +1057,16 @@ function upsertMediaForTab(tabId, candidate) {
       existing.pageUrl = candidate.pageUrl;
       existing.referrer = candidate.pageUrl;
     }
-    refreshMediaLabels(existing, pageTitle);
+    const effectiveTitle = existing.pageTitle || pageTitle || "";
+    if (
+      existing.url !== prevUrl ||
+      existing.contentType !== prevType ||
+      (existing.filename || "") !== prevFilename ||
+      (existing.resolution || "") !== prevResolution ||
+      effectiveTitle !== prevTitle
+    ) {
+      refreshMediaLabels(existing, pageTitle);
+    }
     // Avoid churning IPC + panel DOM on repeat 206 range chunks whose visible
     // metadata is unchanged.
     return (
@@ -980,6 +1079,10 @@ function upsertMediaForTab(tabId, candidate) {
     );
   }
 
+  const captured =
+    candidate.rawCaptured && candidate.rawCaptured.length > 0
+      ? filterHeaders(candidate.rawCaptured)
+      : candidate.captured || {};
   const entry = refreshMediaLabels(
     {
       key,
@@ -996,57 +1099,89 @@ function upsertMediaForTab(tabId, candidate) {
       fromDom: !!candidate.fromDom,
       // Kept with the hit: the user may click Download long after the
       // request finished and sentHeaders was cleared.
-      captured: candidate.captured || {},
+      captured,
       capturedAt: Date.now(),
     },
     pageTitle,
   );
+  entryBaseKey.set(entry, baseKey);
   list.unshift(entry);
-  mediaByTab.set(tabId, list.slice(0, 50));
+  if (list.length > 50) list.length = 50;
+  mediaByTab.set(tabId, list);
   return true;
 }
 
 function onHeadersReceived(details) {
+  if (!runtimeEnabled && !runtimeSniff && mediaByTab.size === 0) return;
   if (details.method === "OPTIONS" || SKIP_REQUEST_TYPES.has(details.type)) return;
-  const headers = {};
-  for (const h of details.responseHeaders || []) {
-    if (h.name && h.value != null) headers[h.name.toLowerCase()] = h.value;
+  if (!isHttpUrl(details.url)) return;
+
+  // Single-pass zero-allocation scan of responseHeaders using name-length dispatch.
+  let rawType = "";
+  let rawLen = "";
+  let rawAccept = "";
+  let rawRange = "";
+  let cdHeader = "";
+  const respHeaders = details.responseHeaders;
+  if (respHeaders) {
+    for (let i = 0; i < respHeaders.length; i += 1) {
+      const h = respHeaders[i];
+      if (!h || !h.name || h.value == null) continue;
+      const name = h.name;
+      const len = name.length;
+      if (len === 12) {
+        if (name.toLowerCase() === "content-type") rawType = h.value;
+      } else if (len === 13) {
+        const low = name.toLowerCase();
+        if (low === "content-range") rawRange = h.value;
+        else if (low === "accept-ranges") rawAccept = h.value;
+      } else if (len === 14) {
+        if (name.toLowerCase() === "content-length") rawLen = h.value;
+      } else if (len === 19) {
+        if (name.toLowerCase() === "content-disposition") cdHeader = h.value;
+      }
+    }
   }
-  const type = (headers["content-type"] || "").split(";")[0].trim();
+
+  const semi = rawType.indexOf(";");
+  const type = (semi === -1 ? rawType : rawType.slice(0, semi)).trim();
   const typeLower = type.toLowerCase();
-  const sizing = parseResponseSizing(headers);
-  const cdHeader = headers["content-disposition"] || "";
-  const cdFilename = parseContentDispositionFilename(cdHeader);
   const statusCode = details.statusCode || 0;
 
   // Clear sniffed media on genuine main-frame document loads (including F5
   // and 304 cached reloads), without wiping media when clicking a download link.
-  const isHtmlDocType = typeLower === "text/html" || typeLower === "application/xhtml+xml";
-  const isDocumentNavigation =
-    details.type === "main_frame" &&
-    details.frameId === 0 &&
-    details.tabId >= 0 &&
-    !/\battachment\b/i.test(cdHeader) &&
-    ((statusCode >= 200 && statusCode < 300 && isHtmlDocType) ||
-      (statusCode === 304 && (!typeLower || isHtmlDocType)));
-  if (isDocumentNavigation) {
-    lastTabUrl.set(details.tabId, details.url);
-    tabTitles.delete(details.tabId);
-    if (mediaByTab.delete(details.tabId)) {
-      scheduleSessionPersist();
-      broadcastStatus();
-      pushMediaForTab(details.tabId, true);
+  if (details.type === "main_frame" && details.frameId === 0 && details.tabId >= 0) {
+    const isHtmlDocType = typeLower === "text/html" || typeLower === "application/xhtml+xml";
+    const isDocumentNavigation =
+      (!cdHeader || !/\battachment\b/i.test(cdHeader)) &&
+      ((statusCode >= 200 && statusCode < 300 && isHtmlDocType) ||
+        (statusCode === 304 && (!typeLower || isHtmlDocType)));
+    if (isDocumentNavigation) {
+      lastTabUrl.set(details.tabId, details.url);
+      const hadTitle = tabTitles.delete(details.tabId);
+      const hadMedia = mediaByTab.delete(details.tabId);
+      if (hadMedia) {
+        scheduleSessionPersist({ media: true, titles: hadTitle });
+        broadcastStatus();
+        pushMediaForTab(details.tabId, true);
+      } else if (hadTitle) {
+        scheduleSessionPersist({ titles: true });
+      }
     }
   }
+
+  const sizing = parseResponseSizingValues(rawLen, rawAccept, rawRange);
+  const cdFilename = cdHeader ? parseContentDispositionFilename(cdHeader) : "";
 
   // `documentUrl` is the frame the request came from — the page a hotlink
   // check compares against. `initiator` only ever carries its origin.
   const pageUrl = details.documentUrl || details.initiator || "";
-  const sent = sentHeaders.get(details.requestId) || {};
+  const rawSent = sentHeaders.get(details.requestId) || null;
   if (statusCode >= 200 && statusCode < 400 && statusCode !== 204) {
     requestCtx.delete(details.url);
     requestCtx.set(details.url, {
-      requestHeaders: sent,
+      rawRequestHeaders: rawSent,
+      requestHeaders: null,
       contentType: type,
       contentLength: sizing.contentLength,
       totalSize: sizing.totalSize,
@@ -1064,8 +1199,13 @@ function onHeadersReceived(details) {
   // requestCtx above is still filled while sniffing is off: interception
   // needs it. Only media detection is what the switch turns off.
   if (!runtimeSniff) return;
+  const tabId = details.tabId;
+  if (tabId < 0) return;
   if (details.method && details.method !== "GET") return;
   if (statusCode < 200 || statusCode === 204 || (statusCode >= 300 && statusCode !== 304)) return;
+  // Reject non-media responses (99% of XHR/HTML traffic) BEFORE running URL
+  // noise regexes or allocating metadata objects.
+  if (!isMediaResponse({ url: details.url, contentType: type })) return;
   if (
     shouldSkipMediaUrl(details.url, {
       contentType: type,
@@ -1076,11 +1216,6 @@ function onHeadersReceived(details) {
   ) {
     return;
   }
-  // Content type alone loses every file served as application/octet-stream,
-  // which is how Bilibili hands over its whole DASH tracks (`….m4s`).
-  if (!isMediaResponse({ url: details.url, contentType: type })) return;
-  const tabId = details.tabId;
-  if (tabId < 0) return;
   const changed = upsertMediaForTab(tabId, {
     url: details.url,
     rawUrl: details.url,
@@ -1089,41 +1224,53 @@ function onHeadersReceived(details) {
     pageUrl,
     filename: cdFilename,
     pageTitle: tabTitles.get(tabId) || "",
-    captured: sent,
+    rawCaptured: rawSent,
   });
   if (changed) {
-    scheduleSessionPersist();
+    scheduleSessionPersist({ media: true });
     broadcastStatus();
     pushMediaForTab(tabId);
   }
 }
 
-if (chrome.webRequest?.onBeforeSendHeaders) {
-  const filter = { urls: ["<all_urls>"] };
-  try {
-    chrome.webRequest.onBeforeSendHeaders.addListener(onBeforeSendHeaders, filter, [
-      "requestHeaders",
-      "extraHeaders",
-    ]);
-  } catch {
-    chrome.webRequest.onBeforeSendHeaders.addListener(onBeforeSendHeaders, filter, ["requestHeaders"]);
+function addWebRequestListener(event, listener, extraSpecs, fallbackSpecs) {
+  if (!event) return;
+  const typedFilter = { urls: ["<all_urls>"], types: WEB_REQUEST_TYPES };
+  const allFilter = { urls: ["<all_urls>"] };
+  const attempts = extraSpecs
+    ? [
+        [typedFilter, extraSpecs],
+        [typedFilter, fallbackSpecs],
+        [allFilter, extraSpecs],
+        [allFilter, fallbackSpecs],
+      ]
+    : [[typedFilter], [allFilter]];
+  for (let i = 0; i < attempts.length; i += 1) {
+    const [filter, specs] = attempts[i];
+    try {
+      if (specs) event.addListener(listener, filter, specs);
+      else event.addListener(listener, filter);
+      return;
+    } catch {
+      /* try next browser-compatible filter/spec combination */
+    }
   }
 }
 
-if (chrome.webRequest?.onHeadersReceived) {
-  const filter = { urls: ["<all_urls>"] };
-  try {
-    chrome.webRequest.onHeadersReceived.addListener(onHeadersReceived, filter, ["responseHeaders", "extraHeaders"]);
-  } catch {
-    chrome.webRequest.onHeadersReceived.addListener(onHeadersReceived, filter, ["responseHeaders"]);
-  }
-}
-
-if (chrome.webRequest?.onCompleted) {
-  const filter = { urls: ["<all_urls>"] };
-  chrome.webRequest.onCompleted.addListener(forgetSentHeaders, filter);
-  chrome.webRequest.onErrorOccurred.addListener(forgetSentHeaders, filter);
-}
+addWebRequestListener(
+  chrome.webRequest?.onBeforeSendHeaders,
+  onBeforeSendHeaders,
+  ["requestHeaders", "extraHeaders"],
+  ["requestHeaders"],
+);
+addWebRequestListener(
+  chrome.webRequest?.onHeadersReceived,
+  onHeadersReceived,
+  ["responseHeaders", "extraHeaders"],
+  ["responseHeaders"],
+);
+addWebRequestListener(chrome.webRequest?.onCompleted, forgetSentHeaders);
+addWebRequestListener(chrome.webRequest?.onErrorOccurred, forgetSentHeaders);
 
 chrome.tabs?.onUpdated?.addListener((tabId, changeInfo, tab) => {
   // Clear sniffed media only on genuine document/video navigations, NOT on
@@ -1164,10 +1311,11 @@ function cleanupTabState(tabId) {
     clearTimeout(pending.timer);
     pendingTabPushes.delete(tabId);
   }
-  const hadData = mediaByTab.delete(tabId) || tabTitles.delete(tabId);
+  const hadMedia = mediaByTab.delete(tabId);
+  const hadTitle = tabTitles.delete(tabId);
   lastTabUrl.delete(tabId);
   bypassTabs.delete(tabId);
-  if (hadData) scheduleSessionPersist();
+  if (hadMedia || hadTitle) scheduleSessionPersist({ media: hadMedia, titles: hadTitle });
   if (activeTabId === tabId) activeTabId = null;
 }
 
@@ -1538,7 +1686,11 @@ function pushMediaForTab(tabId, reset = false) {
 function pushMediaToAllTabs(reset) {
   chrome.tabs.query({}, (tabs) => {
     if (chrome.runtime.lastError || !tabs) return;
-    for (const tab of tabs) sendMedia(tab, reset);
+    for (let i = 0; i < tabs.length; i += 1) {
+      const tab = tabs[i];
+      if (tab.url && !isHttpUrl(tab.url)) continue;
+      sendMedia(tab, reset);
+    }
   });
 }
 
@@ -1653,6 +1805,7 @@ async function doLoadRuntime() {
 const runtimeReady = loadRuntime();
 
 chrome.runtime.onInstalled.addListener(() => {
+  lastIconStateKey = "";
   void loadRuntime();
 });
 

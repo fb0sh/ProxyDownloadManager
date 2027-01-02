@@ -47,7 +47,7 @@ window.addEventListener(
     if (e.key === "Delete") deleteHeld = true;
     if (altHeld || deleteHeld) setBypass(true);
   },
-  true
+  { capture: true, passive: true }
 );
 window.addEventListener(
   "keyup",
@@ -56,9 +56,9 @@ window.addEventListener(
     if (e.key === "Delete") deleteHeld = false;
     setBypass(altHeld || deleteHeld);
   },
-  true
+  { capture: true, passive: true }
 );
-window.addEventListener("blur", clearHeldKeys);
+window.addEventListener("blur", clearHeldKeys, { passive: true });
 
 const PANEL_HANDLERS = {
   async onDownload(item) {
@@ -105,40 +105,55 @@ function resolveHttpUrl(raw) {
 }
 
 function extractPageTitle() {
+  const docTitle = (document.title || "").trim();
+  if (docTitle) return docTitle;
+  const head = document.head || document;
   const og =
-    document.querySelector('meta[property="og:title"]')?.getAttribute("content") ||
-    document.querySelector('meta[name="twitter:title"]')?.getAttribute("content") ||
+    head.querySelector('meta[property="og:title"]')?.getAttribute("content") ||
+    head.querySelector('meta[name="twitter:title"]')?.getAttribute("content") ||
     "";
-  return (document.title || og || "").trim();
+  return og.trim();
+}
+
+function hasDomMediaElements() {
+  return (
+    document.getElementsByTagName("video").length > 0 ||
+    document.getElementsByTagName("audio").length > 0
+  );
 }
 
 function collectDomMediaElements() {
+  const videos = document.getElementsByTagName("video");
+  const audios = document.getElementsByTagName("audio");
+  if (videos.length === 0 && audios.length === 0) return [];
   const items = [];
   const seen = new Set();
-  for (const el of document.querySelectorAll("video, audio")) {
-    const kind = el.tagName.toLowerCase() === "audio" ? "audio" : "video";
-    const resolution =
-      kind === "video" && el.videoWidth > 0 && el.videoHeight > 0
-        ? `${el.videoWidth}x${el.videoHeight}`
-        : "";
-    const candidates = [
-      { raw: el.currentSrc, type: "" },
-      { raw: el.src, type: "" },
-      { raw: el.getAttribute("src"), type: el.getAttribute("type") || "" },
-    ];
-    for (const source of el.querySelectorAll("source")) {
-      candidates.push({
-        raw: source.src || source.getAttribute("src"),
-        type: source.getAttribute("type") || "",
-      });
+  const scanCollection = (collection, kind) => {
+    for (let i = 0; i < collection.length; i += 1) {
+      const el = collection[i];
+      const resolution =
+        kind === "video" && el.videoWidth > 0 && el.videoHeight > 0
+          ? `${el.videoWidth}x${el.videoHeight}`
+          : "";
+      const pushCandidate = (raw, type) => {
+        const url = resolveHttpUrl(raw);
+        if (!url || seen.has(url)) return;
+        seen.add(url);
+        items.push({ url, kind, type, resolution });
+      };
+      if (el.currentSrc) pushCandidate(el.currentSrc, "");
+      if (el.src) pushCandidate(el.src, "");
+      const attrSrc = el.getAttribute("src");
+      if (attrSrc) pushCandidate(attrSrc, el.getAttribute("type") || "");
+      const sources = el.getElementsByTagName("source");
+      for (let j = 0; j < sources.length; j += 1) {
+        const source = sources[j];
+        pushCandidate(source.src || source.getAttribute("src"), source.getAttribute("type") || "");
+      }
     }
-    for (const c of candidates) {
-      const url = resolveHttpUrl(c.raw);
-      if (!url || seen.has(url)) continue;
-      seen.add(url);
-      items.push({ url, kind, type: c.type, resolution });
-    }
-  }
+  };
+  scanCollection(videos, "video");
+  scanCollection(audios, "audio");
   return items;
 }
 
@@ -182,10 +197,22 @@ let metaTimer = null;
 let lastMetaSig = "";
 
 function reportPageMeta() {
-  const title = extractPageTitle();
   const mediaElements = collectDomMediaElements();
+  const hasAnyMedia = media.length > 0 || mediaElements.length > 0;
+  // On pages with no media (DOM or sniffed), avoid waking the service worker
+  // or keeping head/title MutationObservers alive.
+  if (!hasAnyMedia) {
+    disconnectObservers();
+    return;
+  }
+  observeTitleChanges();
+  const title = extractPageTitle();
   if (!title && mediaElements.length === 0) return;
-  const sig = `${title}|${location.href}|${mediaElements.map((m) => `${m.url}:${m.resolution}`).join(",")}`;
+  let sig = `${title}|${location.href}`;
+  for (let i = 0; i < mediaElements.length; i += 1) {
+    const m = mediaElements[i];
+    sig += `|${m.url}:${m.resolution}`;
+  }
   if (sig === lastMetaSig) return;
   lastMetaSig = sig;
   void sendMessageSafe({
@@ -204,12 +231,22 @@ function schedulePageMeta() {
   }, 150);
 }
 
+function applyMediaUpdate(nextMedia, visible, reset) {
+  media = Array.isArray(nextMedia) ? nextMedia : [];
+  // The switch went back on: forget this page's own close.
+  if (reset) closedHere = false;
+  render(!!visible);
+  if (media.length > 0) {
+    observeTitleChanges();
+    schedulePageMeta();
+  } else if (!hasDomMediaElements()) {
+    disconnectObservers();
+  }
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.action === "proxydm-media") {
-    media = Array.isArray(msg.media) ? msg.media : [];
-    // The switch went back on: forget this page's own close.
-    if (msg.reset) closedHere = false;
-    render(!!msg.visible);
+    applyMediaUpdate(msg.media, msg.visible, msg.reset);
     return false;
   }
   if (msg?.action === "proxydm-bypass-state") {
@@ -230,9 +267,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 function askForMedia() {
   void sendMessageSafe({ action: "media-for-tab" }).then((reply) => {
     if (reply && Array.isArray(reply.media)) {
-      media = reply.media;
-      if (reply.reset) closedHere = false;
-      render(!!reply.visible);
+      applyMediaUpdate(reply.media, reply.visible, reply.reset);
     }
   });
 }
@@ -255,7 +290,7 @@ function disconnectObservers() {
 
 function attachTitleNodeObserver() {
   if (typeof MutationObserver === "undefined") return;
-  const titleEl = document.querySelector("title");
+  const titleEl = document.head?.getElementsByTagName("title")[0] || document.getElementsByTagName("title")[0];
   if (!titleEl || titleEl === observedTitleEl) return;
   if (titleObserver) titleObserver.disconnect();
   observedTitleEl = titleEl;
@@ -272,10 +307,15 @@ function observeTitleChanges() {
   headObserver = new MutationObserver((records) => {
     let relevant = false;
     for (let i = 0; i < records.length; i += 1) {
-      const rec = records[i];
-      for (const node of rec.addedNodes) {
+      const added = records[i].addedNodes;
+      for (let j = 0; j < added.length; j += 1) {
+        const node = added[j];
         const tag = node.nodeName;
-        if (tag === "TITLE" || tag === "META") {
+        if (tag === "TITLE") {
+          relevant = true;
+          break;
+        }
+        if (tag === "META" && !document.title) {
           relevant = true;
           break;
         }
@@ -290,39 +330,62 @@ function observeTitleChanges() {
   headObserver.observe(document.head, { childList: true });
 }
 
-askForMedia();
-schedulePageMeta();
-document.addEventListener(
-  "DOMContentLoaded",
-  () => {
-    askForMedia();
-    schedulePageMeta();
-    observeTitleChanges();
-  },
-  { once: true },
-);
-if (document.readyState !== "loading") {
-  observeTitleChanges();
-}
-document.addEventListener("loadedmetadata", schedulePageMeta, true);
-window.addEventListener("pageshow", () => {
-  observeTitleChanges();
+function onDomReady() {
   askForMedia();
-  schedulePageMeta();
-});
-window.addEventListener("pagehide", () => {
-  clearHeldKeys();
-  disconnectObservers();
-  if (metaTimer) {
-    clearTimeout(metaTimer);
-    metaTimer = null;
-  }
-});
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") {
-    askForMedia();
+  if (hasDomMediaElements()) {
+    observeTitleChanges();
     schedulePageMeta();
-  } else {
-    clearHeldKeys();
   }
-});
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", onDomReady, { once: true, passive: true });
+} else {
+  onDomReady();
+}
+document.addEventListener(
+  "loadedmetadata",
+  () => {
+    observeTitleChanges();
+    schedulePageMeta();
+  },
+  { capture: true, passive: true }
+);
+window.addEventListener(
+  "pageshow",
+  (e) => {
+    if (!e.persisted) return;
+    askForMedia();
+    if (media.length > 0 || hasDomMediaElements()) {
+      observeTitleChanges();
+      schedulePageMeta();
+    }
+  },
+  { passive: true }
+);
+window.addEventListener(
+  "pagehide",
+  () => {
+    clearHeldKeys();
+    disconnectObservers();
+    if (metaTimer) {
+      clearTimeout(metaTimer);
+      metaTimer = null;
+    }
+  },
+  { passive: true }
+);
+document.addEventListener(
+  "visibilitychange",
+  () => {
+    if (document.visibilityState === "visible") {
+      askForMedia();
+      if (media.length > 0 || hasDomMediaElements()) {
+        schedulePageMeta();
+      }
+    } else {
+      clearHeldKeys();
+    }
+  },
+  { passive: true }
+);

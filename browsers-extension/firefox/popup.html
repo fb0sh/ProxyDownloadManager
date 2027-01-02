@@ -73,6 +73,7 @@
         border-radius: var(--radius-island);
         box-shadow: 0 1px 3px rgba(36, 39, 46, 0.06);
         overflow: hidden;
+        contain: layout style;
       }
 
       /* ── Top Bar (mirrors crates/pdm-app TOP_BAR_H) ── */
@@ -434,6 +435,7 @@
         overflow-x: hidden;
         scrollbar-width: thin;
         scrollbar-color: #CFD5E0 transparent;
+        contain: layout style paint;
       }
 
       ul::-webkit-scrollbar {
@@ -456,6 +458,7 @@
         align-items: center;
         min-width: 0;
         transition: background-color 0.1s ease;
+        contain: layout style;
       }
 
       li + li {

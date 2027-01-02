@@ -46,14 +46,47 @@ function canonical(name, lowerName) {
   return CANONICAL_HEADERS[lowerName] || name;
 }
 
+const RE_CONTENT_RANGE = /^bytes\s+(?:\d+-\d+|\*)\/(\d+)\s*$/i;
+const RE_RFC5987 = /^([^']*)'[^']*'(.*)$/;
+const RE_RANGE_VAL = /^\d+-\d*$/;
+const RE_DIGITS = /^\d+$/;
+const RE_M3U8 = /\.m3u8(\?|#|$)/i;
+const RE_MPD = /\.mpd(\?|#|$)/i;
+const RE_M4S = /\.m4s(\?|#|$)/i;
+const RE_TS = /\.ts(\?|#|$)/i;
+const RE_F4F = /\.f4f(\?|#|$)/i;
+const RE_SEG_FRAG = /seg\d+-frag\d+/i;
+const RE_ISO_FRAG = /\.(m4s|cmfv|cmfa)(\?|#|$)/i;
+const RE_INIT_SEG = /\/init(?:[-_a-z0-9]*)?\.(?:mp4|m4s)(\?|#|$)/i;
+const RE_AUDIO_EXT = /\.(mp3|m4a|aac|flac|opus|ogg|oga|wav)(\?|#|$)/i;
+const RE_BILI_CODE = /-1-(\d+)\.m4s(\?|$)/i;
+const RE_BILI_VIDEO_CODE = /-1-(30\d{3})\.m4s(\?|$)/i;
+const RE_URL_RES = /(?:^|[/_.-])(2160p|4k|1440p|1080p|720p|480p|360p)(?:[/_.-]|\?|$)/i;
+const RE_RES_DIMS = /(\d{3,4})x(\d{3,4})/i;
+const RE_TITLE_UNREAD = /^\s*[(\uff08]\d+[)\uff09]\s*/;
+const RE_TITLE_GLYPHS = /[\u25B6\u23F5\r\n\t]+/g;
+const RE_TITLE_SITE =
+  /\s*(?:[-_|—·]+\s*)(?:YouTube|哔哩哔哩_bilibili|哔哩哔哩|bilibili|Vimeo|Twitch|TikTok|抖音|西瓜视频)\s*$/i;
+const RE_UNSAFE_CHARS = /[\\/:*?"<>|]+/g;
+const RE_TRAILING_DOTS = /[. ]+$/;
+const RE_HTTP_SCHEME = /^https?:/i;
+
+function stripMimeParams(raw) {
+  if (!raw) return "";
+  const s = String(raw);
+  const semi = s.indexOf(";");
+  return (semi === -1 ? s : s.slice(0, semi)).trim().toLowerCase();
+}
+
 export function filterHeaders(input) {
   const out = {};
   if (!input) return out;
   if (Array.isArray(input)) {
     for (let i = 0; i < input.length; i += 1) {
       const h = input[i];
-      const k = h?.name;
-      const v = h?.value;
+      if (!h) continue;
+      const k = h.name;
+      const v = h.value;
       if (!k || v == null || v === "") continue;
       const lower = String(k).toLowerCase();
       if (blocked(lower)) continue;
@@ -63,9 +96,11 @@ export function filterHeaders(input) {
     }
     return out;
   }
-  for (const [k, v] of Object.entries(input)) {
+  for (const k in input) {
+    if (!Object.prototype.hasOwnProperty.call(input, k)) continue;
+    const v = input[k];
     if (!k || v == null || v === "") continue;
-    const lower = String(k).toLowerCase();
+    const lower = k.toLowerCase();
     if (blocked(lower)) continue;
     const key = canonical(k, lower);
     const strVal = String(v);
@@ -142,6 +177,32 @@ export function mediaDedupKey(url, contentType) {
  * @param {Record<string, string> | Array<{name?: string, value?: string}>} headers
  * @returns {{ totalSize: number, contentLength: number, hasContentRange: boolean, acceptRanges: string }}
  */
+/**
+ * Compute sizing metadata from already-extracted response header values.
+ * Avoids intermediate header map / `Object.entries()` allocations on the hot
+ * `webRequest.onHeadersReceived` path.
+ */
+export function parseResponseSizingValues(rawLen, rawAccept, rawRange) {
+  const contentLength = Math.max(0, Number(rawLen || 0) || 0);
+  const acceptRanges = rawAccept ? String(rawAccept).trim().toLowerCase() : "";
+  const cr = rawRange ? String(rawRange).trim() : "";
+  if (cr) {
+    const m = RE_CONTENT_RANGE.exec(cr);
+    if (m) {
+      const total = Number(m[1]);
+      if (Number.isFinite(total) && total > 0) {
+        return { totalSize: total, contentLength, hasContentRange: true, acceptRanges };
+      }
+    }
+  }
+  return {
+    totalSize: contentLength,
+    contentLength,
+    hasContentRange: cr.length >= 6 && cr.slice(0, 6).toLowerCase() === "bytes ",
+    acceptRanges,
+  };
+}
+
 export function parseResponseSizing(headers) {
   let rawLen = "";
   let rawAccept = "";
@@ -149,37 +210,33 @@ export function parseResponseSizing(headers) {
   if (Array.isArray(headers)) {
     for (let i = 0; i < headers.length; i += 1) {
       const h = headers[i];
-      if (!h?.name || h.value == null) continue;
-      const lower = String(h.name).toLowerCase();
-      if (lower === "content-length") rawLen = String(h.value);
-      else if (lower === "accept-ranges") rawAccept = String(h.value);
-      else if (lower === "content-range") rawRange = String(h.value);
+      if (!h || !h.name || h.value == null) continue;
+      const name = String(h.name);
+      const len = name.length;
+      if (len === 14) {
+        if (name.toLowerCase() === "content-length") rawLen = String(h.value);
+      } else if (len === 13) {
+        const lower = name.toLowerCase();
+        if (lower === "accept-ranges") rawAccept = String(h.value);
+        else if (lower === "content-range") rawRange = String(h.value);
+      }
     }
   } else if (headers && typeof headers === "object") {
-    for (const [k, v] of Object.entries(headers)) {
+    for (const k in headers) {
+      if (!Object.prototype.hasOwnProperty.call(headers, k)) continue;
+      const v = headers[k];
       if (!k || v == null) continue;
-      const lower = k.toLowerCase();
-      if (lower === "content-length") rawLen = String(v);
-      else if (lower === "accept-ranges") rawAccept = String(v);
-      else if (lower === "content-range") rawRange = String(v);
+      const len = k.length;
+      if (len === 14) {
+        if (k.toLowerCase() === "content-length") rawLen = String(v);
+      } else if (len === 13) {
+        const lower = k.toLowerCase();
+        if (lower === "accept-ranges") rawAccept = String(v);
+        else if (lower === "content-range") rawRange = String(v);
+      }
     }
   }
-  const contentLength = Math.max(0, Number(rawLen || 0) || 0);
-  const acceptRanges = rawAccept.trim().toLowerCase();
-  const cr = rawRange.trim();
-  const m = /^bytes\s+(?:\d+-\d+|\*)\/(\d+)\s*$/i.exec(cr);
-  if (m) {
-    const total = Number(m[1]);
-    if (Number.isFinite(total) && total > 0) {
-      return { totalSize: total, contentLength, hasContentRange: true, acceptRanges };
-    }
-  }
-  return {
-    totalSize: contentLength,
-    contentLength,
-    hasContentRange: cr.toLowerCase().startsWith("bytes "),
-    acceptRanges,
-  };
+  return parseResponseSizingValues(rawLen, rawAccept, rawRange);
 }
 
 function splitHeaderParams(header) {
@@ -237,7 +294,7 @@ export function parseContentDispositionFilename(header) {
     }
     if (!val) continue;
     if (key === "filename*") {
-      const rfc = /^([^']*)'[^']*'(.*)$/.exec(val);
+      const rfc = RE_RFC5987.exec(val);
       const encoded = rfc ? rfc[2] : val;
       try {
         extName = decodeURIComponent(encoded);
@@ -265,9 +322,20 @@ export function parseContentDispositionFilename(header) {
  */
 export function normalizeMediaUrl(url) {
   if (!url) return "";
+  // Fast path: 95%+ of URLs carry no MSE byte-slice params, avoiding URL/Set allocations.
+  const q = url.indexOf("?");
+  if (q === -1) return url;
+  if (url.indexOf("range=", q) === -1 && url.indexOf("bytestart=", q) === -1) return url;
   try {
     const u = new URL(url);
     const params = u.searchParams;
+    const rangeVal = params.get("range");
+    const bs = params.get("bytestart");
+    const be = params.get("byteend");
+    const hasRange = rangeVal != null && RE_RANGE_VAL.test(rangeVal);
+    const hasByteSlice = bs != null && be != null && RE_DIGITS.test(bs) && RE_DIGITS.test(be);
+    if (!hasRange && !hasByteSlice) return url;
+
     const signedRaw = [
       params.get("sparams"),
       params.get("X-Amz-SignedHeaders"),
@@ -275,28 +343,20 @@ export function normalizeMediaUrl(url) {
     ]
       .filter(Boolean)
       .join(",");
-    const signed = new Set(
-      signedRaw
-        .split(/[,;]+/)
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean),
-    );
+    const signed = signedRaw
+      ? new Set(
+          signedRaw
+            .split(/[,;]+/)
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean),
+        )
+      : null;
     let changed = false;
-    const rangeVal = params.get("range");
-    if (rangeVal != null && /^\d+-\d*$/.test(rangeVal) && !signed.has("range")) {
+    if (hasRange && (!signed || !signed.has("range"))) {
       params.delete("range");
       changed = true;
     }
-    const bs = params.get("bytestart");
-    const be = params.get("byteend");
-    if (
-      bs != null &&
-      be != null &&
-      /^\d+$/.test(bs) &&
-      /^\d+$/.test(be) &&
-      !signed.has("bytestart") &&
-      !signed.has("byteend")
-    ) {
+    if (hasByteSlice && (!signed || (!signed.has("bytestart") && !signed.has("byteend")))) {
       params.delete("bytestart");
       params.delete("byteend");
       changed = true;
@@ -316,15 +376,12 @@ export function normalizeMediaUrl(url) {
 export function cleanPageTitle(rawTitle) {
   if (!rawTitle) return "";
   let s = String(rawTitle)
-    .replace(/^\s*[(\uff08]\d+[)\uff09]\s*/, "")
-    .replace(/[\u25B6\u23F5\r\n\t]+/g, " ")
+    .replace(RE_TITLE_UNREAD, "")
+    .replace(RE_TITLE_GLYPHS, " ")
     .replace(/\s+/g, " ")
     .trim();
-  s = s.replace(
-    /\s*(?:[-_|—·]+\s*)(?:YouTube|哔哩哔哩_bilibili|哔哩哔哩|bilibili|Vimeo|Twitch|TikTok|抖音|西瓜视频)\s*$/i,
-    "",
-  );
-  s = s.replace(/[\\/:*?"<>|]+/g, "_").replace(/[. ]+$/g, "").trim();
+  s = s.replace(RE_TITLE_SITE, "");
+  s = s.replace(RE_UNSAFE_CHARS, "_").replace(RE_TRAILING_DOTS, "").trim();
   if (s.length > 96) s = s.slice(0, 96).trim();
   return s;
 }
@@ -379,18 +436,26 @@ const MEDIA_EXTENSION = /\.(m4s|m4v|m4a|mp4|webm|mkv|flv|mov|aac|flac|mp3|opus|o
  */
 export function isMediaResponse(response) {
   // Parameters (`; charset=…`) are not part of the type.
-  const type = String(response?.contentType || "").toLowerCase().split(";")[0].trim();
+  const type = stripMimeParams(response?.contentType);
+  if (type) {
+    if (type.startsWith("video/") || type.startsWith("audio/")) return true;
+    if (
+      type === "application/vnd.apple.mpegurl" ||
+      type === "application/x-mpegurl" ||
+      type === "application/dash+xml"
+    ) {
+      return true;
+    }
+    if (
+      type !== "application/octet-stream" &&
+      type !== "binary/octet-stream" &&
+      type !== "application/binary"
+    ) {
+      return false;
+    }
+  }
   const url = String(response?.url || "");
-  if (type.startsWith("video/") || type.startsWith("audio/")) return true;
-  if (type === "application/vnd.apple.mpegurl" || type === "application/x-mpegurl") return true;
-  if (type === "application/dash+xml") return true;
-  if (!MEDIA_EXTENSION.test(url)) return false;
-  return (
-    type === "" ||
-    type === "application/octet-stream" ||
-    type === "binary/octet-stream" ||
-    type === "application/binary"
-  );
+  return url ? MEDIA_EXTENSION.test(url) : false;
 }
 
 /**
@@ -411,17 +476,15 @@ export function isMediaResponse(response) {
 export function shouldSkipMediaUrl(url, meta) {
   if (!url) return true;
   if (url.startsWith("blob:") || url.startsWith("data:")) return true;
-  const lower = url.toLowerCase();
-  const isM3u8 = /\.m3u8(\?|#|$)/.test(lower);
-  if (/\.ts(\?|#|$)/.test(lower) && !isM3u8) return true;
-  if (/\.f4f(\?|#|$)/.test(lower) || /seg\d+-frag\d+/i.test(lower)) return true;
+  const isM3u8 = RE_M3U8.test(url);
+  if (!isM3u8 && RE_TS.test(url)) return true;
+  if (RE_F4F.test(url) || RE_SEG_FRAG.test(url)) return true;
 
   if (meta && typeof meta === "object") {
-    const type = String(meta.contentType || "").toLowerCase().split(";")[0].trim();
-    if ((type === "video/mp2t" || type === "audio/mp2t") && !isM3u8) return true;
+    const type = stripMimeParams(meta.contentType);
+    if (!isM3u8 && (type === "video/mp2t" || type === "audio/mp2t")) return true;
 
-    const isIsoFragmentExt = /\.(m4s|cmfv|cmfa)(\?|#|$)/i.test(lower);
-    if (isIsoFragmentExt) {
+    if (RE_ISO_FRAG.test(url)) {
       const status = Number(meta.statusCode || 0);
       const size = Number(meta.size || 0);
       const ranged = status === 206 || meta.hasContentRange === true;
@@ -430,7 +493,7 @@ export function shouldSkipMediaUrl(url, meta) {
       }
     }
     // Tiny MP4 init header segments (`init.mp4`, `init-stream0.mp4`) in DASH/CMAF
-    if (/\/init(?:[-_a-z0-9]*)?\.(?:mp4|m4s)(\?|#|$)/i.test(lower)) {
+    if (RE_INIT_SEG.test(url)) {
       const size = Number(meta.size || 0);
       if (size > 0 && size < 64 * 1024 && meta.statusCode === 200 && !meta.hasContentRange) {
         return true;
@@ -456,7 +519,7 @@ const BILI_VIDEO_QUALITY = {
 
 function detectResolutionHint(url, resolution) {
   if (resolution) {
-    const m = /(\d{3,4})x(\d{3,4})/i.exec(String(resolution));
+    const m = RE_RES_DIMS.exec(String(resolution));
     if (m) {
       const h = Math.min(Number(m[1]), Number(m[2]));
       if (h >= 2160) return "4K";
@@ -468,11 +531,11 @@ function detectResolutionHint(url, resolution) {
     }
     return String(resolution);
   }
-  const biliMatch = /-1-(30\d{3})\.m4s(\?|$)/i.exec(url);
+  const biliMatch = RE_BILI_VIDEO_CODE.exec(url);
   if (biliMatch && BILI_VIDEO_QUALITY[biliMatch[1]]) {
     return BILI_VIDEO_QUALITY[biliMatch[1]];
   }
-  const urlRes = /(?:^|[/_.-])(2160p|4k|1440p|1080p|720p|480p|360p)(?:[/_.-]|\?|$)/i.exec(url);
+  const urlRes = RE_URL_RES.exec(url);
   if (urlRes) {
     return urlRes[1].toUpperCase() === "4K" ? "4K" : urlRes[1].toLowerCase();
   }
@@ -489,18 +552,17 @@ function detectResolutionHint(url, resolution) {
  */
 export function describeMediaItem(item) {
   const url = String(item?.url || "");
-  const type = String(item?.contentType || "").toLowerCase().split(";")[0].trim();
-  const lower = url.toLowerCase();
-  const isM3u8 = type.includes("mpegurl") || /\.m3u8(\?|#|$)/.test(lower);
-  const isMpd = type === "application/dash+xml" || /\.mpd(\?|#|$)/.test(lower);
-  const isM4s = /\.m4s(\?|#|$)/.test(lower);
-  const biliCode = /-1-(\d+)\.m4s(\?|#|$)/i.exec(url)?.[1] || "";
+  const type = stripMimeParams(item?.contentType);
+  const isM3u8 = type.includes("mpegurl") || RE_M3U8.test(url);
+  const isMpd = type === "application/dash+xml" || RE_MPD.test(url);
+  const isM4s = RE_M4S.test(url);
+  const biliCode = isM4s ? RE_BILI_CODE.exec(url)?.[1] || "" : "";
 
   const isAudio =
     !isM3u8 &&
     !isMpd &&
     (type.startsWith("audio/") ||
-      /\.(mp3|m4a|aac|flac|opus|ogg|oga|wav)(\?|#|$)/i.test(lower) ||
+      RE_AUDIO_EXT.test(url) ||
       (isM4s && BILI_AUDIO_IDS.has(biliCode)));
 
   const kind = isM3u8 ? "HLS" : isMpd ? "DASH" : isAudio ? "AUDIO" : "VIDEO";
@@ -722,7 +784,7 @@ export function interceptDecision(input) {
   if (!url) return { take: false, reason: "empty-url" };
   if (url.startsWith("blob:")) return { take: false, reason: "blob" };
   if (url.startsWith("data:")) return { take: false, reason: "data" };
-  if (!/^https?:/i.test(url)) return { take: false, reason: "unsupported-scheme" };
+  if (!RE_HTTP_SCHEME.test(url)) return { take: false, reason: "unsupported-scheme" };
   if (src.method && String(src.method).toUpperCase() !== "GET") {
     return { take: false, reason: "non-get" };
   }
