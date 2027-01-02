@@ -224,6 +224,10 @@ pub const EN: Strings = Strings {
         completed: "Download Complete",
     },
     extension: ExtensionStrings {
+        edge_store_title: "Microsoft Edge Add-ons (Recommended)",
+        edge_store_desc: "Install in one click with automatic updates — no developer mode needed",
+        edge_store_open: "Open Edge Store",
+        edge_store_copy: "Copy Link",
         open_folder: "Open Extensions Folder",
         copy: "Copy",
         copied: "Copied!",

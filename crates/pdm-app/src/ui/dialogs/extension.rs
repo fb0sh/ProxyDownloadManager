@@ -1,5 +1,5 @@
 use crate::app::ExtensionDialogState;
-use crate::desktop::{self, RELEASES_URL};
+use crate::desktop::{self, EDGE_STORE_URL, RELEASES_URL};
 use crate::i18n::Strings;
 use crate::ui::theme;
 use cpui::{IconName, Style, Ui};
@@ -9,6 +9,52 @@ pub fn render(st: &mut ExtensionDialogState, s: &Strings, ui: &mut Ui<'_>) -> bo
 
     ui.container(Style::column().w_fill().gap(10))
         .children(|ui| {
+            // Microsoft Edge Add-ons Store card (recommended one-click install)
+            ui.container(
+                Style::column()
+                    .w_fill()
+                    .gap(6)
+                    .p(10)
+                    .rounded(6)
+                    .bg(theme::GROUP_BG)
+                    .border(1, theme::BORDER),
+            )
+            .children(|ui| {
+                ui.text(s.extension.edge_store_title).font_semibold();
+                ui.text(s.extension.edge_store_desc).text_size(12).muted();
+                ui.container(Style::row().gap(8)).children(|ui| {
+                    if ui
+                        .button(s.extension.edge_store_open)
+                        .primary()
+                        .small()
+                        .icon(IconName::ExternalLink)
+                        .clicked()
+                    {
+                        let _ = desktop::open_url(EDGE_STORE_URL);
+                    }
+                    let copy_label = if st.edge_link_copied {
+                        s.extension.copied
+                    } else {
+                        s.extension.edge_store_copy
+                    };
+                    if ui
+                        .button(copy_label)
+                        .outline()
+                        .small()
+                        .icon(IconName::Copy)
+                        .clicked()
+                    {
+                        ui.copy_text(EDGE_STORE_URL);
+                        st.edge_link_copied = true;
+                    }
+                });
+                ui.text(EDGE_STORE_URL)
+                    .mono()
+                    .text_size(11)
+                    .text_color(theme::PRIMARY)
+                    .selectable();
+            });
+
             match &st.ext_dir {
                 Ok(dir) => {
                     ui.text(s.extension.intro);

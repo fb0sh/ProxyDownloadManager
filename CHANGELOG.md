@@ -7,6 +7,7 @@
 
 ### Added
 
+- 在桌面端「浏览器」弹窗顶部新增 Microsoft Edge 商店推荐卡片（支持一键打开官方商店页、复制与选中链接），并同步在 `README.md` 与 GitHub Pages 官网补充 Edge 商店安装入口
 - 新增 Microsoft Edge Add-ons 商店自动发布工作流（`.github/workflows/publish-edge.yml`）：推送正式 `v*` 标签时自动校验并打包 `browsers-extension/edge/` 通过 Edge Publish API v1.1 上传提审，支持手动触发与仅上传草稿校验模式（`upload_only`）
 
 ## [0.25.5] - 2027-01-02

@@ -388,6 +388,7 @@ impl AppUpdateState {
 pub struct ExtensionDialogState {
     pub ext_dir: Result<String, String>,
     pub copied: bool,
+    pub edge_link_copied: bool,
 }
 
 #[derive(Debug, Clone, Default)]

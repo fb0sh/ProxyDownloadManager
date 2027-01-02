@@ -673,6 +673,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         app.open_dialog(ActiveDialog::Extension(ExtensionDialogState {
             ext_dir,
             copied: false,
+            edge_link_copied: false,
         }));
     }
     if open_about {

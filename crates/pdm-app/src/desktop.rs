@@ -7,6 +7,8 @@ pub const APP_ID: &str = "com.fb0sh.proxydownloadmanager";
 pub const APP_NAME: &str = "proxydownloadmanager";
 pub const SILENT_START_ARG: &str = "--silent";
 pub const RELEASES_URL: &str = "https://github.com/fb0sh/ProxyDownloadManager/releases/latest";
+pub const EDGE_STORE_URL: &str =
+    "https://microsoftedge.microsoft.com/addons/detail/proxy-download-manager/pkonhldjchblpjnibhickhkjfbbomgpo";
 
 const EXTENSION_BROWSERS: &[&str] = &["chrome", "edge", "firefox"];
 const DEPLOY_STAMP: &str = ".deployed-version";

@@ -2,7 +2,7 @@
 
 > 多代理下载管理器 — 基于纯 Rust + [CPUI](https://cpui.io/) 原生 CPU 渲染桌面 UI 与 Winc 浅色视觉风格构建。
 
-**[在线主页 / GitHub Pages](https://fb0sh.github.io/ProxyDownloadManager/)** · **[下载 Releases](https://github.com/fb0sh/ProxyDownloadManager/releases/latest)** · **[更新日志](./CHANGELOG.md)**
+**[在线主页 / GitHub Pages](https://fb0sh.github.io/ProxyDownloadManager/)** · **[下载 Releases](https://github.com/fb0sh/ProxyDownloadManager/releases/latest)** · **[Edge 商店扩展](https://microsoftedge.microsoft.com/addons/detail/proxy-download-manager/pkonhldjchblpjnibhickhkjfbbomgpo)** · **[更新日志](./CHANGELOG.md)**
 
 ProxyDownloadManager 是一款开源的轻量多代理下载工具：零 WebView、零 Electron 运行时，单文件可执行程序约 7 MB，采用 Winc 浅色浮岛卡片界面。每个下载任务可独立选择 HTTP / SOCKS5 代理，内置浏览器扩展一键拦截，支持多线程动态尾块窃取、Range 断点续传、HLS 流媒体合并以及应用内一键自更新。
 
@@ -39,9 +39,18 @@ ProxyDownloadManager 是一款开源的轻量多代理下载工具：零 WebView
 | macOS (Apple Silicon) | `proxydm-<ver>-macos-aarch64.app.zip` | 解压直接运行 `ProxyDM.app` |
 | macOS (Intel) | `proxydm-<ver>-macos-x86_64.app.zip` | 解压直接运行 `ProxyDM.app` |
 | Linux (x64) | `proxydm-<ver>-linux-x64.tar.gz` | 便携压缩包，解压得到 `proxydm/`（含可执行文件与 `extensions/`） |
+| Microsoft Edge 扩展（官方商店） | [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/proxy-download-manager/pkonhldjchblpjnibhickhkjfbbomgpo) | 推荐：Edge 用户直接一键安装并自动更新 |
 | 浏览器扩展（可选独立包） | `proxydm-extension-{chrome,edge,firefox}-<ver>.zip` | 桌面端已内置并自动释放，通常无需单独下载 |
 
 ## 浏览器扩展
+
+### Microsoft Edge 官方商店（推荐）
+
+Edge 用户可直接前往官方商店一键安装，随发版自动同步更新，无需开启开发者模式：
+
+- **[Proxy Download Manager — Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/proxy-download-manager/pkonhldjchblpjnibhickhkjfbbomgpo)**
+
+### 本地内置扩展手动加载（Chrome / Edge / Firefox）
 
 Chrome / Edge / Firefox 浏览器扩展已编译内嵌于桌面端可执行文件中，包括 Windows 单文件便携 `.exe`。应用启动或打开工具栏 **Browsers / 浏览器** 弹窗时，会按版本号自动将扩展同步释放到应用数据目录：
 

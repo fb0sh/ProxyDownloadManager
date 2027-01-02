@@ -288,6 +288,10 @@ pub struct NotificationStrings {
 }
 
 pub struct ExtensionStrings {
+    pub edge_store_title: &'static str,
+    pub edge_store_desc: &'static str,
+    pub edge_store_open: &'static str,
+    pub edge_store_copy: &'static str,
     pub open_folder: &'static str,
     pub copy: &'static str,
     pub copied: &'static str,

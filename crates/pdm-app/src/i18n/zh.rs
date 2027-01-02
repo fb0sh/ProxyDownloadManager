@@ -224,6 +224,10 @@ pub const ZH: Strings = Strings {
         completed: "下载完成",
     },
     extension: ExtensionStrings {
+        edge_store_title: "Microsoft Edge 商店（推荐）",
+        edge_store_desc: "从官方商店一键安装并自动更新，无需开启开发者模式",
+        edge_store_open: "前往 Edge 商店",
+        edge_store_copy: "复制链接",
         open_folder: "打开扩展目录",
         copy: "复制",
         copied: "已复制！",
