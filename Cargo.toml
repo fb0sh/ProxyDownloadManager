@@ -9,7 +9,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.25.3"
+version = "0.25.4"
 edition = "2021"
 authors = ["fb0sh"]
 description = "Proxy Download Manager - Multi-threaded download manager with proxy support"
