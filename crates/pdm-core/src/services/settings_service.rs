@@ -113,7 +113,11 @@ pub fn proxy_url(proxy: &ProxyConfig) -> String {
     let protocol = match proxy.protocol {
         ProxyProtocol::Http => "http",
         ProxyProtocol::Https => "https",
-        ProxyProtocol::Socks5 => "socks5",
+        // Use `socks5h` so DNS resolution happens on the proxy side (RFC 1928
+        // ATYP=0x03 domain name), preventing local DNS poisoning and allowing
+        // proxy domain routing rules (e.g. Clash/Mihomo) to match. Raw IP
+        // targets are still sent as socket addresses by hyper-util's SocksV5.
+        ProxyProtocol::Socks5 => "socks5h",
     };
     let raw_host = proxy.host.trim();
     let host = if raw_host.contains(':') && !(raw_host.starts_with('[') && raw_host.ends_with(']'))
@@ -192,7 +196,7 @@ mod tests {
             username: String::new(),
             password: String::new(),
         };
-        assert_eq!(proxy_url(&bare), "socks5://[::1]:1080");
+        assert_eq!(proxy_url(&bare), "socks5h://[::1]:1080");
 
         let bracketed = ProxyConfig {
             protocol: ProxyProtocol::Http,
@@ -202,5 +206,17 @@ mod tests {
             password: "p".into(),
         };
         assert_eq!(proxy_url(&bracketed), "http://u:p@[2001:db8::1]:8080");
+    }
+
+    #[test]
+    fn socks5_proxy_url_uses_remote_dns_scheme() {
+        let p = ProxyConfig {
+            protocol: ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 7890,
+            username: String::new(),
+            password: String::new(),
+        };
+        assert_eq!(proxy_url(&p), "socks5h://127.0.0.1:7890");
     }
 }

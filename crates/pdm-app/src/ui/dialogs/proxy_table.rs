@@ -340,10 +340,14 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
         // Save draft proxies temporarily? Better: test directly against the draft's ProxyConfig!
         if let Some(proxy_cfg) = st.draft.proxies.get(&name).cloned() {
             let proxy_url = pdm_core::services::settings_service::proxy_url(&proxy_cfg);
+            let accept_invalid_certs = st.draft.danger_accept_invalid_certs;
             let network = app.network_svc.clone();
             let sender = app.sender.clone();
             app.rt.spawn(async move {
-                match network.test_proxy(Some(&proxy_url)).await {
+                match network
+                    .test_proxy_with_tls(Some(&proxy_url), Some(accept_invalid_certs))
+                    .await
+                {
                     Ok(val) => {
                         let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                         let latency_ms =
