@@ -73,6 +73,18 @@ impl SelectionState {
     }
 
     pub fn retain_visible(&mut self, visible_ids: &[u64]) {
+        if self.selected.is_empty() && self.anchor.is_none() {
+            return;
+        }
+        if self.selected.len() <= 8 {
+            self.selected.retain(|id| visible_ids.contains(id));
+            if let Some(anchor) = self.anchor {
+                if !visible_ids.contains(&anchor) {
+                    self.anchor = None;
+                }
+            }
+            return;
+        }
         let visible: HashSet<u64> = visible_ids.iter().copied().collect();
         self.selected.retain(|id| visible.contains(id));
         if let Some(anchor) = self.anchor {
@@ -83,11 +95,13 @@ impl SelectionState {
     }
 
     pub fn all_selected(&self, visible_ids: &[u64]) -> bool {
-        !visible_ids.is_empty() && visible_ids.iter().all(|id| self.selected.contains(id))
+        !visible_ids.is_empty()
+            && self.selected.len() >= visible_ids.len()
+            && visible_ids.iter().all(|id| self.selected.contains(id))
     }
 
     pub fn any_selected(&self, visible_ids: &[u64]) -> bool {
-        visible_ids.iter().any(|id| self.selected.contains(id))
+        !self.selected.is_empty() && visible_ids.iter().any(|id| self.selected.contains(id))
     }
 
     pub fn remove_ids(&mut self, ids: &[u64]) {
@@ -149,5 +163,31 @@ mod tests {
         assert_eq!(sel.ids_vec(), vec![2, 3, 4]);
         sel.clear();
         assert!(sel.is_empty());
+    }
+
+    #[test]
+    fn selection_fast_paths_handle_empty_small_and_large_visible_sets() {
+        let mut sel = SelectionState::default();
+        let visible: Vec<u64> = (1..=50).collect();
+
+        assert!(!sel.any_selected(&visible));
+        assert!(!sel.all_selected(&visible));
+        sel.retain_visible(&visible);
+        assert!(sel.is_empty());
+
+        // Small selection (<= 8) path
+        sel.toggle(10);
+        sel.toggle(999);
+        sel.retain_visible(&visible);
+        assert_eq!(sel.ids_vec(), vec![10]);
+        assert!(sel.any_selected(&visible));
+        assert!(!sel.all_selected(&visible));
+
+        // Large selection (> 8) path
+        sel.select_all(&visible);
+        assert!(sel.all_selected(&visible));
+        assert!(sel.any_selected(&visible));
+        sel.retain_visible(&[1, 2, 3]);
+        assert_eq!(sel.ids_vec(), vec![1, 2, 3]);
     }
 }

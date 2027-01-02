@@ -131,17 +131,35 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) -
                                             Some(s.settings.default_threads_hint),
                                             false,
                                             |ui| {
-                                                let thread_opts = select_u32_options(
-                                                    &[0, 4, 8, 16, 32, 64],
-                                                    st.draft.max_connections,
-                                                    Some(s.new_download.auto),
-                                                );
-                                                ui.select(
-                                                    &mut st.draft.max_connections,
-                                                    &thread_opts,
-                                                )
-                                                .small()
-                                                .w(128);
+                                                const THREAD_PRESETS: &[u32] =
+                                                    &[0, 4, 8, 16, 32, 64];
+                                                if THREAD_PRESETS
+                                                    .contains(&st.draft.max_connections)
+                                                {
+                                                    let opts = [
+                                                        (0u32, s.new_download.auto),
+                                                        (4, "4"),
+                                                        (8, "8"),
+                                                        (16, "16"),
+                                                        (32, "32"),
+                                                        (64, "64"),
+                                                    ];
+                                                    ui.select(&mut st.draft.max_connections, &opts)
+                                                        .small()
+                                                        .w(128);
+                                                } else {
+                                                    let thread_opts = select_u32_options(
+                                                        THREAD_PRESETS,
+                                                        st.draft.max_connections,
+                                                        Some(s.new_download.auto),
+                                                    );
+                                                    ui.select(
+                                                        &mut st.draft.max_connections,
+                                                        &thread_opts,
+                                                    )
+                                                    .small()
+                                                    .w(128);
+                                                }
                                             },
                                         );
                                         winc_setting_row(
@@ -150,17 +168,39 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) -
                                             Some(s.settings.max_active_hint),
                                             true,
                                             |ui| {
-                                                let active_opts = select_u32_options(
-                                                    &[0, 1, 2, 4, 8, 16, 32],
-                                                    st.draft.max_active_downloads,
-                                                    Some(s.settings.unlimited),
-                                                );
-                                                ui.select(
-                                                    &mut st.draft.max_active_downloads,
-                                                    &active_opts,
-                                                )
-                                                .small()
-                                                .w(128);
+                                                const ACTIVE_PRESETS: &[u32] =
+                                                    &[0, 1, 2, 4, 8, 16, 32];
+                                                if ACTIVE_PRESETS
+                                                    .contains(&st.draft.max_active_downloads)
+                                                {
+                                                    let opts = [
+                                                        (0u32, s.settings.unlimited),
+                                                        (1, "1"),
+                                                        (2, "2"),
+                                                        (4, "4"),
+                                                        (8, "8"),
+                                                        (16, "16"),
+                                                        (32, "32"),
+                                                    ];
+                                                    ui.select(
+                                                        &mut st.draft.max_active_downloads,
+                                                        &opts,
+                                                    )
+                                                    .small()
+                                                    .w(128);
+                                                } else {
+                                                    let active_opts = select_u32_options(
+                                                        ACTIVE_PRESETS,
+                                                        st.draft.max_active_downloads,
+                                                        Some(s.settings.unlimited),
+                                                    );
+                                                    ui.select(
+                                                        &mut st.draft.max_active_downloads,
+                                                        &active_opts,
+                                                    )
+                                                    .small()
+                                                    .w(128);
+                                                }
                                             },
                                         );
                                         winc_setting_row(
@@ -169,14 +209,31 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) -
                                             None,
                                             true,
                                             |ui| {
-                                                let retry_opts = select_u32_options(
-                                                    &[3, 5, 10, 20, 50],
-                                                    st.draft.max_retries,
-                                                    None,
-                                                );
-                                                ui.select(&mut st.draft.max_retries, &retry_opts)
+                                                const RETRY_PRESETS: &[u32] = &[3, 5, 10, 20, 50];
+                                                if RETRY_PRESETS.contains(&st.draft.max_retries) {
+                                                    let opts = [
+                                                        (3u32, "3"),
+                                                        (5, "5"),
+                                                        (10, "10"),
+                                                        (20, "20"),
+                                                        (50, "50"),
+                                                    ];
+                                                    ui.select(&mut st.draft.max_retries, &opts)
+                                                        .small()
+                                                        .w(128);
+                                                } else {
+                                                    let retry_opts = select_u32_options(
+                                                        RETRY_PRESETS,
+                                                        st.draft.max_retries,
+                                                        None,
+                                                    );
+                                                    ui.select(
+                                                        &mut st.draft.max_retries,
+                                                        &retry_opts,
+                                                    )
                                                     .small()
                                                     .w(128);
+                                                }
                                             },
                                         );
                                         winc_setting_row(

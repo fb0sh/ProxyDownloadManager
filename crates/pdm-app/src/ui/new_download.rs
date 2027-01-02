@@ -1,14 +1,26 @@
 use crate::app::PdmApp;
 use crate::bridge::FolderPickerTarget;
-use crate::model::format::format_bytes;
+use crate::model::format::BytesDisplay;
 use crate::model::headers::count_valid_headers;
 use crate::model::url::{is_html_trap, is_http_url};
 use crate::ui::{headers_editor, theme};
 use cpui::{IconName, Key, Style, Ui};
-use pdm_core::types::HlsVariantInfo;
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 const CONN_PRESETS: &[u32] = &[0, 1, 4, 8, 16, 32, 64];
+
+struct TemplateUsize(&'static str, &'static str, usize);
+
+impl std::fmt::Display for TemplateUsize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some((before, after)) = self.0.split_once(self.1) {
+            write!(f, "{before}{}{after}", self.2)
+        } else {
+            f.write_str(self.0)
+        }
+    }
+}
 
 fn connection_options(current: u32, auto_label: &str) -> Vec<(u32, String)> {
     let mut vals = CONN_PRESETS.to_vec();
@@ -28,24 +40,6 @@ fn connection_options(current: u32, auto_label: &str) -> Vec<(u32, String)> {
         .collect()
 }
 
-fn format_variant_label(v: &HlsVariantInfo) -> String {
-    let mut parts = Vec::new();
-    if !v.resolution.is_empty() {
-        parts.push(v.resolution.clone());
-    }
-    if v.bandwidth > 0 {
-        parts.push(format!("{:.1} Mbps", v.bandwidth as f64 / 1_000_000.0));
-    }
-    if parts.is_empty() && !v.codecs.is_empty() {
-        parts.push(v.codecs.clone());
-    }
-    if parts.is_empty() {
-        "Variant".to_string()
-    } else {
-        parts.join(" · ")
-    }
-}
-
 pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     let s = app.s();
     ui.set_title(s.new_download.title);
@@ -63,37 +57,30 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         }
     }
 
-    let proxy_names = app.sorted_proxy_names();
-    let mut proxy_options: Vec<(String, String)> = Vec::with_capacity(proxy_names.len() + 1);
-    proxy_options.push((String::new(), s.new_download.direct.to_string()));
-    for name in proxy_names {
-        proxy_options.push((name.clone(), name.clone()));
-    }
+    // Refresh cached proxy options and HLS variant options before entering the UI tree
+    // (zero Vec/String allocations per frame during typing or resizing).
+    let _ = app.direct_proxy_select_options();
+    let _ = app
+        .new_download
+        .variant_options(app.lang, s.new_download.quality_auto);
 
-    let auto_label = if app.new_download.suggested_connections > 0 {
-        s.new_download
-            .auto_suggested
-            .replace("{n}", &app.new_download.suggested_connections.to_string())
+    let auto_label: Cow<'_, str> = if app.new_download.suggested_connections > 0 {
+        Cow::Owned(
+            TemplateUsize(
+                s.new_download.auto_suggested,
+                "{n}",
+                app.new_download.suggested_connections as usize,
+            )
+            .to_string(),
+        )
     } else {
-        s.new_download.auto.to_string()
+        Cow::Borrowed(s.new_download.auto)
     };
     let current_conns = app.new_download.connections;
     let custom_conn_options = if CONN_PRESETS.contains(&current_conns) {
         Vec::new()
     } else {
         connection_options(current_conns, &auto_label)
-    };
-
-    let variant_options: Vec<(String, String)> = match &app.new_download.probe {
-        Some(p) if p.is_hls && p.hls_variants.len() > 1 => {
-            let mut opts = Vec::with_capacity(p.hls_variants.len() + 1);
-            opts.push((String::new(), s.new_download.quality_auto.to_string()));
-            for v in &p.hls_variants {
-                opts.push((v.uri.clone(), format_variant_label(v)));
-            }
-            opts
-        }
-        _ => Vec::new(),
     };
 
     let html_trap = app.new_download.probe.as_ref().is_some_and(|p| {
@@ -152,10 +139,6 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                     .font_semibold()
                     .text_color(theme::FG);
                 if !app.pending_new_downloads.is_empty() {
-                    let badge = s
-                        .new_download
-                        .queued_badge
-                        .replace("{n}", &app.pending_new_downloads.len().to_string());
                     ui.container(
                         Style::row()
                             .h(20)
@@ -165,11 +148,15 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                             .bg(theme::PRIMARY.alpha(0.14)),
                     )
                     .children(|ui| {
-                        ui.text(badge)
-                            .text_size(11)
-                            .font_medium()
-                            .tabular_nums(true)
-                            .text_color(theme::PRIMARY);
+                        ui.text(TemplateUsize(
+                            s.new_download.queued_badge,
+                            "{n}",
+                            app.pending_new_downloads.len(),
+                        ))
+                        .text_size(11)
+                        .font_medium()
+                        .tabular_nums(true)
+                        .text_color(theme::PRIMARY);
                     });
                 }
                 ui.spacer();
@@ -257,7 +244,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                         .text_color(theme::MUTED_FG);
                                     let conn_changed = if custom_conn_options.is_empty() {
                                         let preset_opts = [
-                                            (0u32, auto_label.as_str()),
+                                            (0u32, auto_label.as_ref()),
                                             (1, "1"),
                                             (4, "4"),
                                             (8, "8"),
@@ -288,12 +275,16 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                         .text_size(11)
                                         .font_medium()
                                         .text_color(theme::MUTED_FG);
-                                    if ui
-                                        .select(&mut app.new_download.proxy_name, &proxy_options)
-                                        .small()
-                                        .w_fill()
-                                        .changed()
-                                    {
+                                    let mut proxy_val = app.new_download.proxy_name.clone();
+                                    let proxy_changed = {
+                                        let proxy_options = app.direct_proxy_select_options();
+                                        ui.select(&mut proxy_val, proxy_options)
+                                            .small()
+                                            .w_fill()
+                                            .changed()
+                                    };
+                                    if proxy_changed {
+                                        app.new_download.proxy_name = proxy_val;
                                         app.new_download.proxy_touched = true;
                                         needs_probe_reschedule = true;
                                     }
@@ -301,19 +292,29 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                         });
 
                         // Conditional HLS variant selector
-                        if !variant_options.is_empty() {
+                        let has_variants = app
+                            .new_download
+                            .probe
+                            .as_ref()
+                            .is_some_and(|p| p.is_hls && p.hls_variants.len() > 1);
+                        if has_variants {
                             ui.container(Style::column().w_fill().gap(4))
                                 .children(|ui| {
                                     ui.text(s.new_download.quality)
                                         .text_size(11)
                                         .font_medium()
                                         .text_color(theme::MUTED_FG);
-                                    ui.select(
-                                        &mut app.new_download.selected_variant_uri,
-                                        &variant_options,
-                                    )
-                                    .small()
-                                    .w_fill();
+                                    let mut variant_val =
+                                        app.new_download.selected_variant_uri.clone();
+                                    let variant_changed = {
+                                        let opts = app
+                                            .new_download
+                                            .variant_options(app.lang, s.new_download.quality_auto);
+                                        ui.select(&mut variant_val, opts).small().w_fill().changed()
+                                    };
+                                    if variant_changed {
+                                        app.new_download.selected_variant_uri = variant_val;
+                                    }
                                 });
                         }
 
@@ -347,11 +348,11 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                                 !app.new_download.show_headers;
                                         }
                                         if !app.new_download.show_headers && header_count > 0 {
-                                            ui.text(
-                                                s.headers
-                                                    .sent_note
-                                                    .replace("{n}", &header_count.to_string()),
-                                            )
+                                            ui.text(TemplateUsize(
+                                                s.headers.sent_note,
+                                                "{n}",
+                                                header_count,
+                                            ))
                                             .text_size(11)
                                             .text_color(theme::DIM_FG)
                                             .truncate()
@@ -408,11 +409,6 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                         ui.text(s.new_download.probing).text_size(12).muted();
                                     });
                             } else if let Some(info) = &app.new_download.probe {
-                                let size_str = if info.file_size > 0 {
-                                    format_bytes(info.file_size)
-                                } else {
-                                    "—".to_string()
-                                };
                                 let type_str = if info.content_type.is_empty() {
                                     "—"
                                 } else {
@@ -429,7 +425,17 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                     info.final_url.as_str()
                                 };
 
-                                probe_kv_row(ui, s.new_download.size, &size_str, None, false);
+                                if info.file_size > 0 {
+                                    probe_kv_row_display(
+                                        ui,
+                                        s.new_download.size,
+                                        BytesDisplay(info.file_size),
+                                        None,
+                                        false,
+                                    );
+                                } else {
+                                    probe_kv_row(ui, s.new_download.size, "—", None, false);
+                                }
                                 probe_kv_row(ui, s.new_download.r#type, type_str, None, true);
                                 probe_kv_row(
                                     ui,
@@ -475,7 +481,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                         });
 
                         if let Some(err) = &app.new_download.submit_error {
-                            ui.text(format!("{}: {err}", s.download_error.failed))
+                            ui.text(format_args!("{}: {err}", s.download_error.failed))
                                 .text_size(12)
                                 .text_color(theme::DANGER);
                         }
@@ -566,6 +572,39 @@ mod tests {
         assert!(opts.contains(&(12, "12".into())));
         assert!(opts.windows(2).all(|w| w[0].0 < w[1].0));
     }
+}
+
+fn probe_kv_row_display(
+    ui: &mut Ui<'_>,
+    label: &str,
+    value: impl std::fmt::Display,
+    color: Option<cpui::Color>,
+    divider: bool,
+) {
+    let mut style = Style::row()
+        .w_fill()
+        .items_center()
+        .gap(10)
+        .px(12)
+        .py(6)
+        .overflow_hidden();
+    if divider {
+        style = style.border_t(1, theme::BORDER.alpha(0.75));
+    }
+    ui.container(style).children(|ui| {
+        ui.container(Style::row().w(84)).children(|ui| {
+            ui.text(label).text_size(11.5).text_color(theme::MUTED_FG);
+        });
+        let txt = ui
+            .text(value)
+            .text_size(12)
+            .tabular_nums(true)
+            .truncate()
+            .w_fill();
+        if let Some(c) = color {
+            txt.text_color(c);
+        }
+    });
 }
 
 fn probe_kv_row(

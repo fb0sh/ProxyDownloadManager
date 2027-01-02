@@ -3,9 +3,12 @@ use crate::desktop::{self, APP_ID, SILENT_START_ARG};
 use crate::file_icon::FileIconService;
 use crate::i18n::{strings, Lang, Strings};
 use crate::icon_cache::IconBitmapCache;
-use crate::model::filter::{apply_filter_indices, filter_counts, FilterCounts};
+use crate::model::filter::{
+    apply_filter_indices_into, filter_counts, status_filter_bucket, FilterCounts,
+};
 use crate::model::format::is_active_status;
 use crate::model::headers::{headers_to_rows, new_header_row, rows_to_headers, HeaderRow};
+use crate::model::progress::{connection_segments, ConnectionSegment};
 use crate::model::selection::SelectionState;
 use crate::model::speed::SpeedTracker;
 use crate::model::url::{extract_filename, is_http_url, StatusFilter, TypeFilter};
@@ -18,10 +21,12 @@ use pdm_core::services::network_service::NetworkService;
 use pdm_core::services::settings_service::SettingsService;
 use pdm_core::state::ledger::ProgressLedger;
 use pdm_core::types::{
-    DownloadItem, DownloadStatus, PendingDownloadRequest, Phase, ProbeInfo, ProxyProtocol, Settings,
+    DownloadItem, DownloadStatus, HlsVariantInfo, PendingDownloadRequest, Phase, ProbeInfo,
+    ProxyProtocol, Settings,
 };
 use pdm_core::update::UpdateInfo;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -401,6 +406,8 @@ pub struct NewDownloadState {
     pub headers_paste_buf: String,
     pub selected_variant_uri: String,
     pub probe: Option<ProbeInfo>,
+    cached_variant_options: Vec<(String, String)>,
+    cached_variant_lang: Option<Lang>,
     pub probe_error: Option<String>,
     pub probing: bool,
     pub probe_seq: u64,
@@ -438,6 +445,8 @@ impl NewDownloadState {
             headers_paste_buf: String::new(),
             selected_variant_uri: String::new(),
             probe: None,
+            cached_variant_options: Vec::new(),
+            cached_variant_lang: None,
             probe_error: None,
             probing: false,
             probe_seq: 0,
@@ -454,6 +463,36 @@ impl NewDownloadState {
         self.probe_seq += 1;
         self.probing = false;
         self.probe_due_at = None;
+    }
+
+    pub fn invalidate_variant_options_cache(&mut self) {
+        self.cached_variant_options.clear();
+        self.cached_variant_lang = None;
+    }
+
+    /// Cached HLS quality dropdown options (rebuilt only when probe results or language change).
+    pub fn variant_options(&mut self, lang: Lang, auto_label: &str) -> &[(String, String)] {
+        let Some(p) = &self.probe else {
+            self.invalidate_variant_options_cache();
+            return &[];
+        };
+        if !p.is_hls || p.hls_variants.len() <= 1 {
+            self.invalidate_variant_options_cache();
+            return &[];
+        }
+        if self.cached_variant_lang != Some(lang) || self.cached_variant_options.is_empty() {
+            self.cached_variant_options.clear();
+            self.cached_variant_options
+                .reserve(p.hls_variants.len() + 1);
+            self.cached_variant_options
+                .push((String::new(), auto_label.to_string()));
+            for v in &p.hls_variants {
+                self.cached_variant_options
+                    .push((v.uri.clone(), format_hls_variant_label(v)));
+            }
+            self.cached_variant_lang = Some(lang);
+        }
+        &self.cached_variant_options
     }
 
     pub fn headers_map(&self) -> HashMap<String, String> {
@@ -539,6 +578,7 @@ impl NewDownloadState {
         if !is_http_url(&self.url) {
             self.probe_seq += 1;
             self.probe = None;
+            self.invalidate_variant_options_cache();
             self.probe_error = None;
             self.probing = false;
             self.last_probe_key.clear();
@@ -554,6 +594,7 @@ impl NewDownloadState {
         self.probe_seq += 1;
         self.probing = false;
         self.probe = None;
+        self.invalidate_variant_options_cache();
         self.probe_error = None;
         self.probe_due_at = Some(Instant::now() + Duration::from_millis(550));
     }
@@ -606,6 +647,7 @@ impl NewDownloadState {
                     self.selected_variant_uri.clear();
                 }
                 self.probe = Some(info);
+                self.invalidate_variant_options_cache();
                 self.probe_error = None;
                 self.last_probe_key = probe_key;
                 false
@@ -618,16 +660,36 @@ impl NewDownloadState {
                     let origin = std::mem::take(&mut self.fallback_origin_url);
                     self.url = origin;
                     self.probe = None;
+                    self.invalidate_variant_options_cache();
                     self.probe_error = None;
                     self.last_probe_key.clear();
                     return true;
                 }
                 self.probe = None;
+                self.invalidate_variant_options_cache();
                 self.probe_error = Some(msg);
                 self.last_probe_key.clear();
                 false
             }
         }
+    }
+}
+
+fn format_hls_variant_label(v: &HlsVariantInfo) -> String {
+    let mut parts = Vec::new();
+    if !v.resolution.is_empty() {
+        parts.push(v.resolution.clone());
+    }
+    if v.bandwidth > 0 {
+        parts.push(format!("{:.1} Mbps", v.bandwidth as f64 / 1_000_000.0));
+    }
+    if parts.is_empty() && !v.codecs.is_empty() {
+        parts.push(v.codecs.clone());
+    }
+    if parts.is_empty() {
+        "Variant".to_string()
+    } else {
+        parts.join(" · ")
     }
 }
 
@@ -655,11 +717,43 @@ pub enum DetailsTab {
     Advanced,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DetailsSegmentsKey {
+    id: u64,
+    downloaded: u64,
+    total_size: u64,
+    parts_len: usize,
+    parts_hash: u64,
+    live_count: u32,
+    completed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DetailsProxyOptsKey {
+    proxies_rev: u64,
+    lang: Lang,
+    current_proxy: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DetailsConnOptsKey {
+    lang: Lang,
+    connections: u32,
+    live_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DetailsRateOptsKey {
+    lang: Lang,
+    rate_limit_bps: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct DetailsWindowState {
     pub download_id: u64,
     pub tab: DetailsTab,
     pub last_applied_height: f32,
+    pub last_window_title: String,
     pub header_rows: Vec<HeaderRow>,
     pub headers_seeded_for: Option<u64>,
     pub headers_paste_open: bool,
@@ -668,6 +762,14 @@ pub struct DetailsWindowState {
     pub busy: bool,
     pub control_busy: Option<&'static str>,
     pub control_error: Option<String>,
+    segments_key: Option<DetailsSegmentsKey>,
+    segments_cache: Rc<Vec<ConnectionSegment>>,
+    proxy_opts_key: Option<DetailsProxyOptsKey>,
+    proxy_opts_cache: Vec<(String, String)>,
+    conn_opts_key: Option<DetailsConnOptsKey>,
+    conn_opts_cache: Vec<(u32, String)>,
+    rate_opts_key: Option<DetailsRateOptsKey>,
+    rate_opts_cache: Vec<(u64, String)>,
 }
 
 impl DetailsWindowState {
@@ -676,6 +778,7 @@ impl DetailsWindowState {
             download_id,
             tab: DetailsTab::Overview,
             last_applied_height: DETAILS_HEIGHT_OVERVIEW,
+            last_window_title: String::new(),
             header_rows: vec![new_header_row("", "")],
             headers_seeded_for: None,
             headers_paste_open: false,
@@ -684,6 +787,14 @@ impl DetailsWindowState {
             busy: false,
             control_busy: None,
             control_error: None,
+            segments_key: None,
+            segments_cache: Rc::new(Vec::new()),
+            proxy_opts_key: None,
+            proxy_opts_cache: Vec::new(),
+            conn_opts_key: None,
+            conn_opts_cache: Vec::new(),
+            rate_opts_key: None,
+            rate_opts_cache: Vec::new(),
         }
     }
 
@@ -697,6 +808,7 @@ impl DetailsWindowState {
             self.url_copied_until = None;
             self.headers_paste_open = false;
             self.headers_paste_buf.clear();
+            self.segments_key = None;
         }
     }
 
@@ -706,11 +818,149 @@ impl DetailsWindowState {
             self.header_rows = headers_to_rows(&item.headers);
         }
     }
+
+    /// Cached connection segment bar data (recomputed only when bytes/parts/status change,
+    /// avoiding per-frame `Vec` + `Rc` allocations during hover, mouse move, and window resize).
+    pub fn cached_segments(
+        &mut self,
+        item: &DownloadItem,
+        live_count: u32,
+    ) -> Rc<Vec<ConnectionSegment>> {
+        let parts_hash = item.parts.iter().fold(0u64, |acc, p| {
+            acc.wrapping_mul(31)
+                .wrapping_add(p.downloaded)
+                .wrapping_mul(31)
+                .wrapping_add(p.end.saturating_sub(p.start))
+        });
+        let key = DetailsSegmentsKey {
+            id: item.id,
+            downloaded: item.downloaded,
+            total_size: item.total_size,
+            parts_len: item.parts.len(),
+            parts_hash,
+            live_count,
+            completed: matches!(item.status, DownloadStatus::Completed),
+        };
+        if self.segments_key.as_ref() != Some(&key) {
+            let next = connection_segments(
+                &item.parts,
+                if item.parts.is_empty() { live_count } else { 0 },
+                &item.status,
+            );
+            self.segments_cache = Rc::new(next);
+            self.segments_key = Some(key);
+        }
+        Rc::clone(&self.segments_cache)
+    }
+
+    /// Refresh cached proxy/connection/rate dropdown options in place only when inputs change.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_control_option_caches(
+        &mut self,
+        proxies_rev: u64,
+        sorted_proxy_names: &[String],
+        current_proxy: &str,
+        connections: u32,
+        live_count: u32,
+        rate_limit_bps: u64,
+        lang: Lang,
+        s: &Strings,
+        conn_presets: &[u32],
+        rate_presets: &[u64],
+    ) {
+        let proxy_dirty = self.proxy_opts_key.as_ref().is_none_or(|k| {
+            k.proxies_rev != proxies_rev || k.lang != lang || k.current_proxy != current_proxy
+        });
+        if proxy_dirty {
+            self.proxy_opts_cache.clear();
+            self.proxy_opts_cache.reserve(sorted_proxy_names.len() + 2);
+            self.proxy_opts_cache
+                .push((String::new(), s.new_download.no_proxy.to_string()));
+            if !current_proxy.is_empty()
+                && !sorted_proxy_names
+                    .iter()
+                    .any(|p| p.as_str() == current_proxy)
+            {
+                self.proxy_opts_cache
+                    .push((current_proxy.to_string(), current_proxy.to_string()));
+            }
+            for name in sorted_proxy_names {
+                self.proxy_opts_cache.push((name.clone(), name.clone()));
+            }
+            self.proxy_opts_key = Some(DetailsProxyOptsKey {
+                proxies_rev,
+                lang,
+                current_proxy: current_proxy.to_string(),
+            });
+        }
+
+        let conn_key = DetailsConnOptsKey {
+            lang,
+            connections,
+            live_count,
+        };
+        if self.conn_opts_key.as_ref() != Some(&conn_key) {
+            let mut vals = conn_presets.to_vec();
+            if !vals.contains(&connections) {
+                vals.push(connections);
+                vals.sort_unstable();
+            }
+            let auto_opt = s
+                .new_download
+                .auto_suggested
+                .replace("{n}", &live_count.to_string());
+            self.conn_opts_cache.clear();
+            self.conn_opts_cache.reserve(vals.len());
+            for n in vals {
+                let lbl = if n == 0 {
+                    auto_opt.clone()
+                } else {
+                    n.to_string()
+                };
+                self.conn_opts_cache.push((n, lbl));
+            }
+            self.conn_opts_key = Some(conn_key);
+        }
+
+        let rate_key = DetailsRateOptsKey {
+            lang,
+            rate_limit_bps,
+        };
+        if self.rate_opts_key.as_ref() != Some(&rate_key) {
+            self.rate_opts_cache.clear();
+            if !rate_presets.contains(&rate_limit_bps) {
+                let mut vals = rate_presets.to_vec();
+                vals.push(rate_limit_bps);
+                vals.sort_unstable();
+                self.rate_opts_cache.reserve(vals.len());
+                for bps in vals {
+                    self.rate_opts_cache.push((
+                        bps,
+                        crate::model::format::format_rate_limit(bps, s.rate_limit.unlimited),
+                    ));
+                }
+            }
+            self.rate_opts_key = Some(rate_key);
+        }
+    }
+
+    pub fn cached_proxy_opts(&self) -> &[(String, String)] {
+        &self.proxy_opts_cache
+    }
+
+    pub fn cached_conn_opts(&self) -> &[(u32, String)] {
+        &self.conn_opts_cache
+    }
+
+    pub fn cached_custom_rate_opts(&self) -> &[(u64, String)] {
+        &self.rate_opts_cache
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct MainWindowFilterCache {
-    downloads_rev: u64,
+    counts_rev: u64,
+    filter_rev: u64,
     downloads_len: usize,
     filter: StatusFilter,
     type_filter: TypeFilter,
@@ -719,44 +969,70 @@ pub struct MainWindowFilterCache {
     filtered_indices: Vec<usize>,
     filtered_ids: Vec<u64>,
     initialized: bool,
+    #[cfg(test)]
+    counts_recomputes: u64,
+    #[cfg(test)]
+    list_recomputes: u64,
 }
 
 impl MainWindowFilterCache {
     pub fn refresh(
         &mut self,
         downloads: &[DownloadItem],
-        downloads_rev: u64,
+        counts_rev: u64,
+        filter_rev: u64,
         filter: StatusFilter,
         type_filter: TypeFilter,
         query: &str,
     ) -> (FilterCounts, &[usize], &[u64], bool) {
-        let dirty = !self.initialized
-            || self.downloads_rev != downloads_rev
-            || self.downloads_len != downloads.len()
+        let len_changed = self.downloads_len != downloads.len();
+        let counts_dirty = !self.initialized || self.counts_rev != counts_rev || len_changed;
+        if counts_dirty {
+            self.counts = filter_counts(downloads);
+            self.counts_rev = counts_rev;
+            #[cfg(test)]
+            {
+                self.counts_recomputes += 1;
+            }
+        }
+
+        let list_dirty = !self.initialized
+            || self.filter_rev != filter_rev
+            || len_changed
             || self.filter != filter
             || self.type_filter != type_filter
             || self.query != query;
-        if dirty {
-            self.counts = filter_counts(downloads);
-            self.filtered_indices = apply_filter_indices(downloads, filter, query, type_filter);
+        if list_dirty {
+            apply_filter_indices_into(
+                downloads,
+                filter,
+                query,
+                type_filter,
+                &mut self.filtered_indices,
+            );
             self.filtered_ids.clear();
             self.filtered_ids.reserve(self.filtered_indices.len());
             for &idx in &self.filtered_indices {
                 self.filtered_ids.push(downloads[idx].id);
             }
-            self.downloads_rev = downloads_rev;
-            self.downloads_len = downloads.len();
+            self.filter_rev = filter_rev;
             self.filter = filter;
             self.type_filter = type_filter;
             self.query.clear();
             self.query.push_str(query);
-            self.initialized = true;
+            #[cfg(test)]
+            {
+                self.list_recomputes += 1;
+            }
         }
+
+        self.downloads_len = downloads.len();
+        self.initialized = true;
         (
             self.counts,
             &self.filtered_indices,
             &self.filtered_ids,
-            dirty,
+            list_dirty,
         )
     }
 
@@ -780,11 +1056,15 @@ pub struct PdmApp {
     rx: mpsc::UnboundedReceiver<UiMsg>,
 
     pub settings: Settings,
-    sorted_proxy_names: Vec<String>,
+    pub(crate) sorted_proxy_names: Vec<String>,
+    proxies_rev: u64,
+    proxy_direct_opts_key: Option<(u64, Lang)>,
+    proxy_direct_opts: Vec<(String, String)>,
     pub lang: Lang,
     pub downloads: Vec<DownloadItem>,
     id_to_index: HashMap<u64, usize>,
-    downloads_rev: u64,
+    counts_rev: u64,
+    filter_rev: u64,
     filter_cache: MainWindowFilterCache,
     pub filter: StatusFilter,
     pub type_filter: TypeFilter,
@@ -808,6 +1088,9 @@ pub struct PdmApp {
     single_instance: Option<SingleInstance>,
     tray: Option<Tray>,
     tray_initialized: bool,
+    deferred_desktop_init: bool,
+    waker_installed: bool,
+    in_update: bool,
     shortcuts: Option<GlobalShortcuts>,
     registered_shortcut: Option<Shortcut>,
     silent_start: bool,
@@ -841,6 +1124,7 @@ impl PdmApp {
         single_instance: Option<SingleInstance>,
         silent_start: bool,
     ) -> Self {
+        sender.attach_runtime(rt.clone());
         let settings = settings_svc.get();
         let mut sorted_proxy_names: Vec<String> = settings.proxies.keys().cloned().collect();
         sorted_proxy_names.sort_unstable();
@@ -866,10 +1150,14 @@ impl PdmApp {
             rx,
             settings,
             sorted_proxy_names,
+            proxies_rev: 1,
+            proxy_direct_opts_key: None,
+            proxy_direct_opts: Vec::new(),
             lang,
             downloads,
             id_to_index,
-            downloads_rev: 1,
+            counts_rev: 1,
+            filter_rev: 1,
             filter_cache: MainWindowFilterCache::default(),
             filter: StatusFilter::All,
             type_filter: TypeFilter::All,
@@ -890,6 +1178,9 @@ impl PdmApp {
             single_instance,
             tray: None,
             tray_initialized: false,
+            deferred_desktop_init: false,
+            waker_installed: false,
+            in_update: false,
             shortcuts: None,
             registered_shortcut: None,
             silent_start,
@@ -914,6 +1205,12 @@ impl PdmApp {
         strings(self.lang)
     }
 
+    fn wake_if_outside_update(&self) {
+        if !self.in_update {
+            self.sender.wake();
+        }
+    }
+
     pub fn download_index(&self, id: u64) -> Option<usize> {
         if let Some(&idx) = self.id_to_index.get(&id) {
             if self.downloads.get(idx).is_some_and(|d| d.id == id) {
@@ -931,7 +1228,8 @@ impl PdmApp {
     pub fn refresh_main_filter_cache(&mut self) -> FilterCounts {
         let (counts, _indices, ids, dirty) = self.filter_cache.refresh(
             &self.downloads,
-            self.downloads_rev,
+            self.counts_rev,
+            self.filter_rev,
             self.filter,
             self.type_filter,
             &self.query,
@@ -975,8 +1273,37 @@ impl PdmApp {
             self.sorted_proxy_names
                 .extend(self.settings.proxies.keys().cloned());
             self.sorted_proxy_names.sort_unstable();
+            self.proxies_rev = self.proxies_rev.wrapping_add(1);
         }
         &self.sorted_proxy_names
+    }
+
+    pub fn proxies_rev(&self) -> u64 {
+        self.proxies_rev
+    }
+
+    pub fn sorted_proxy_names_ref(&self) -> &[String] {
+        &self.sorted_proxy_names
+    }
+
+    /// Cached `(value, label)` options for `Direct + sorted proxies` dropdowns
+    /// (zero allocations per frame in New Download window).
+    pub fn direct_proxy_select_options(&mut self) -> &[(String, String)] {
+        let _ = self.sorted_proxy_names();
+        let key = (self.proxies_rev, self.lang);
+        if self.proxy_direct_opts_key != Some(key) {
+            let direct_label = self.s().new_download.direct;
+            self.proxy_direct_opts.clear();
+            self.proxy_direct_opts
+                .reserve(self.sorted_proxy_names.len() + 1);
+            self.proxy_direct_opts
+                .push((String::new(), direct_label.to_string()));
+            for name in &self.sorted_proxy_names {
+                self.proxy_direct_opts.push((name.clone(), name.clone()));
+            }
+            self.proxy_direct_opts_key = Some(key);
+        }
+        &self.proxy_direct_opts
     }
 
     fn rebuild_download_index(&mut self) {
@@ -985,7 +1312,8 @@ impl PdmApp {
         for (idx, item) in self.downloads.iter().enumerate() {
             self.id_to_index.insert(item.id, idx);
         }
-        self.downloads_rev = self.downloads_rev.wrapping_add(1);
+        self.counts_rev = self.counts_rev.wrapping_add(1);
+        self.filter_rev = self.filter_rev.wrapping_add(1);
     }
 
     pub fn has_active_downloads(&self) -> bool {
@@ -1002,7 +1330,7 @@ impl PdmApp {
     pub fn maybe_tick_speed_decay(&mut self) {
         if self.last_speed_tick.elapsed() >= Duration::from_secs(1) {
             self.last_speed_tick = Instant::now();
-            if self.speed_tracker.has_tracked() {
+            if self.speed_tracker.has_pending_decay() {
                 self.speed_tracker.tick_decay();
             }
         }
@@ -1011,7 +1339,7 @@ impl PdmApp {
     pub fn request_quit(&mut self) {
         self.app_update.cleanup_staging_if_ready();
         self.pending_quit = true;
-        self.sender.wake();
+        self.wake_if_outside_update();
     }
 
     pub fn open_new_download_window(&mut self, initial_url: Option<String>) {
@@ -1026,7 +1354,7 @@ impl PdmApp {
                     });
             }
             self.pending_open_new_download = true;
-            self.sender.wake();
+            self.wake_if_outside_update();
             return;
         }
         self.next_submit_seq = self.next_submit_seq.wrapping_add(1);
@@ -1039,7 +1367,7 @@ impl PdmApp {
         }
         self.new_download = st;
         self.pending_open_new_download = true;
-        self.sender.wake();
+        self.wake_if_outside_update();
     }
 
     pub fn open_new_download_request(&mut self, req: PendingDownloadRequest) {
@@ -1059,7 +1387,7 @@ impl PdmApp {
         ) {
             self.pending_open_new_download = true;
             desktop::activate_app();
-            self.sender.wake();
+            self.wake_if_outside_update();
         }
     }
 
@@ -1072,7 +1400,7 @@ impl PdmApp {
         ) {
             self.pending_open_new_download = true;
             desktop::activate_app();
-            self.sender.wake();
+            self.wake_if_outside_update();
         } else {
             self.close_new_download_window();
         }
@@ -1084,18 +1412,18 @@ impl PdmApp {
             None => self.details = Some(DetailsWindowState::new(id)),
         }
         self.pending_open_details = Some(id);
-        self.sender.wake();
+        self.wake_if_outside_update();
     }
 
     pub fn close_details_window(&mut self) {
         self.pending_close_details = true;
-        self.sender.wake();
+        self.wake_if_outside_update();
     }
 
     pub fn close_new_download_window(&mut self) {
         self.new_download.cancel_pending_probe();
         self.pending_close_new_download = true;
-        self.sender.wake();
+        self.wake_if_outside_update();
     }
 
     pub fn open_dialog(&mut self, dialog: ActiveDialog) {
@@ -1277,6 +1605,7 @@ impl PdmApp {
         self.sorted_proxy_names
             .extend(self.settings.proxies.keys().cloned());
         self.sorted_proxy_names.sort_unstable();
+        self.proxies_rev = self.proxies_rev.wrapping_add(1);
         self.lang = Lang::from_code(&self.settings.language);
         if self.lang != prev_lang {
             self.refresh_tray_menu();
@@ -1395,6 +1724,7 @@ impl PdmApp {
         let sender = self.sender.clone();
         self.rt.spawn(async move {
             let progress_sender = sender.clone();
+            let mut last_emit: Option<Instant> = None;
             let res = crate::self_update::download_and_stage_update(
                 &settings,
                 &network,
@@ -1402,7 +1732,12 @@ impl PdmApp {
                 &asset_url,
                 &asset_name,
                 move |downloaded, total| {
-                    progress_sender.send(UiMsg::UpdateDownloadProgress { downloaded, total });
+                    let is_boundary = downloaded == 0 || (total > 0 && downloaded >= total);
+                    let due = last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(60));
+                    if is_boundary || due {
+                        last_emit = Some(Instant::now());
+                        progress_sender.send(UiMsg::UpdateDownloadProgress { downloaded, total });
+                    }
                 },
             )
             .await;
@@ -1523,14 +1858,26 @@ impl PdmApp {
             return;
         }
         let svc = self.file_icons.clone();
+        let decoder = self.icon_cache.shared_decoder();
         let sender = self.sender.clone();
         self.rt.spawn_blocking(move || {
-            let results: Vec<(u64, String, Arc<Vec<u8>>)> = batch
-                .iter()
-                .map(|req| IconBitmapCache::load_png_blocking(&svc, req))
-                .collect();
-            if !results.is_empty() {
-                sender.send(UiMsg::IconsLoaded(results));
+            // Decode PNGs into CPUI `Bitmap`s completely off the UI thread, and deliver the
+            // first viewport-sized chunk immediately so visible rows show icons right away
+            // without waiting for hundreds of off-screen rows.
+            const FIRST_CHUNK: usize = 24;
+            const NEXT_CHUNK: usize = 48;
+            let mut idx = 0;
+            while idx < batch.len() {
+                let chunk_size = if idx == 0 { FIRST_CHUNK } else { NEXT_CHUNK };
+                let end = (idx + chunk_size).min(batch.len());
+                let results: Vec<_> = batch[idx..end]
+                    .iter()
+                    .filter_map(|req| decoder.load_bitmap_blocking(&svc, req))
+                    .collect();
+                if !results.is_empty() {
+                    sender.send(UiMsg::IconsLoaded(results));
+                }
+                idx = end;
             }
         });
     }
@@ -1545,10 +1892,12 @@ impl PdmApp {
         self.icon_cache.mark_in_flight(item.id);
         let req = IconBitmapCache::make_request(item);
         let svc = self.file_icons.clone();
+        let decoder = self.icon_cache.shared_decoder();
         let sender = self.sender.clone();
         self.rt.spawn_blocking(move || {
-            let entry = IconBitmapCache::load_png_blocking(&svc, &req);
-            sender.send(UiMsg::IconsLoaded(vec![entry]));
+            if let Some(entry) = decoder.load_bitmap_blocking(&svc, &req) {
+                sender.send(UiMsg::IconsLoaded(vec![entry]));
+            }
         });
     }
 
@@ -1565,12 +1914,22 @@ impl PdmApp {
         match self.ledger.get_item(id) {
             Ok(Some(fresh)) => {
                 if let Some(idx) = self.download_index(id) {
-                    if self.downloads[idx].file_name != fresh.file_name {
+                    let prev_bucket = status_filter_bucket(&self.downloads[idx].status);
+                    let next_bucket = status_filter_bucket(&fresh.status);
+                    let bucket_changed = prev_bucket != next_bucket;
+                    let name_changed = self.downloads[idx].file_name != fresh.file_name;
+                    let url_changed = self.downloads[idx].url != fresh.url;
+                    if name_changed {
                         self.icon_cache.invalidate(id);
                     }
                     self.downloads[idx] = fresh;
                     self.speed_tracker.update_one(&self.downloads[idx]);
-                    self.downloads_rev = self.downloads_rev.wrapping_add(1);
+                    if bucket_changed {
+                        self.counts_rev = self.counts_rev.wrapping_add(1);
+                    }
+                    if bucket_changed || name_changed || url_changed {
+                        self.filter_rev = self.filter_rev.wrapping_add(1);
+                    }
                     self.ensure_icon_requested_for(idx);
                 } else {
                     self.speed_tracker.update_one(&fresh);
@@ -1707,15 +2066,27 @@ impl PdmApp {
             | CoreEvent::SegmentProgress { id, .. }
             | CoreEvent::PhaseChanged { id, .. } => {
                 if let Some(idx) = self.download_index(id) {
-                    let prev_status = self.downloads[idx].status.clone();
+                    let prev_bucket = status_filter_bucket(&self.downloads[idx].status);
                     let in_place_ok = apply_live_progress_to_item(&mut self.downloads[idx], &event);
+                    let mut name_or_url_changed = false;
                     if !in_place_ok {
                         if let Ok(Some(fresh)) = self.ledger.get_item(id) {
+                            name_or_url_changed = self.downloads[idx].file_name != fresh.file_name
+                                || self.downloads[idx].url != fresh.url;
+                            if self.downloads[idx].file_name != fresh.file_name {
+                                self.icon_cache.invalidate(id);
+                            }
                             self.downloads[idx] = fresh;
+                            self.ensure_icon_requested_for(idx);
                         }
                     }
-                    if !in_place_ok || self.downloads[idx].status != prev_status {
-                        self.downloads_rev = self.downloads_rev.wrapping_add(1);
+                    let next_bucket = status_filter_bucket(&self.downloads[idx].status);
+                    let bucket_changed = prev_bucket != next_bucket;
+                    if bucket_changed {
+                        self.counts_rev = self.counts_rev.wrapping_add(1);
+                    }
+                    if bucket_changed || name_or_url_changed {
+                        self.filter_rev = self.filter_rev.wrapping_add(1);
                     }
                     self.speed_tracker.update_one(&self.downloads[idx]);
                 } else {
@@ -1726,155 +2097,252 @@ impl PdmApp {
     }
 
     fn drain_messages(&mut self) {
+        self.sender.clear_wake_pending();
+        let Ok(first) = self.rx.try_recv() else {
+            return;
+        };
+        let mut raw = Vec::new();
+        raw.push(first);
         while let Ok(msg) = self.rx.try_recv() {
-            match msg {
-                UiMsg::Core(ev) => self.handle_core_event(ev),
-                UiMsg::DownloadsRefreshed(items) => {
-                    self.downloads = items;
-                    self.rebuild_download_index();
-                    self.speed_tracker.update(&self.downloads);
-                    self.ensure_icons_requested();
+            raw.push(msg);
+        }
+        let coalesced = coalesce_ui_msgs(raw);
+        for msg in coalesced {
+            self.handle_ui_msg(msg);
+        }
+    }
+
+    fn handle_ui_msg(&mut self, msg: UiMsg) {
+        match msg {
+            UiMsg::Core(ev) => self.handle_core_event(ev),
+            UiMsg::DownloadsRefreshed(items) => {
+                self.downloads = items;
+                self.rebuild_download_index();
+                self.speed_tracker.update(&self.downloads);
+                self.ensure_icons_requested();
+            }
+            UiMsg::IconsLoaded(batch) => {
+                self.icon_cache.insert_decoded_batch(batch);
+            }
+            UiMsg::WsServerStatus(listening) => {
+                self.ws_listening = listening;
+            }
+            UiMsg::ProbeResult {
+                seq,
+                probe_key,
+                result,
+            } => {
+                if self.new_download.on_probe_result(seq, probe_key, result) {
+                    self.spawn_probe();
                 }
-                UiMsg::IconsLoaded(batch) => {
-                    self.icon_cache.insert_batch(batch);
-                }
-                UiMsg::WsServerStatus(listening) => {
-                    self.ws_listening = listening;
-                }
-                UiMsg::ProbeResult {
-                    seq,
-                    probe_key,
-                    result,
-                } => {
-                    if self.new_download.on_probe_result(seq, probe_key, result) {
-                        self.spawn_probe();
-                    }
-                }
-                UiMsg::DownloadStartedFromDialog { submit_seq, result } => {
-                    let outcome = apply_submit_result(&mut self.new_download, submit_seq, result);
-                    match outcome {
-                        SubmitOutcome::Started {
-                            id,
-                            matched_current,
-                        } => {
-                            self.upsert_download_from_ledger(id);
-                            self.open_details_window(id);
-                            if matched_current {
-                                self.advance_or_close_new_download();
-                            }
-                        }
-                        SubmitOutcome::Failed | SubmitOutcome::Stale => {}
-                    }
-                }
-                UiMsg::FolderPicked { target, path } => {
-                    if let Some(dir) = path {
-                        match target {
-                            FolderPickerTarget::NewDownloadSavePath => {
-                                self.new_download.save_path_touched = true;
-                                self.new_download.save_path = dir;
-                            }
-                            FolderPickerTarget::SettingsDownloadDir => {
-                                if let Some(ActiveDialog::Settings(st)) = &mut self.active_dialog {
-                                    st.draft.download_dir = dir;
-                                }
-                            }
-                            FolderPickerTarget::SettingsHomeDir => {
-                                if let Some(ActiveDialog::Settings(st)) = &mut self.active_dialog {
-                                    st.draft.home_dir = dir;
-                                }
-                            }
+            }
+            UiMsg::DownloadStartedFromDialog { submit_seq, result } => {
+                let outcome = apply_submit_result(&mut self.new_download, submit_seq, result);
+                match outcome {
+                    SubmitOutcome::Started {
+                        id,
+                        matched_current,
+                    } => {
+                        self.upsert_download_from_ledger(id);
+                        self.open_details_window(id);
+                        if matched_current {
+                            self.advance_or_close_new_download();
                         }
                     }
+                    SubmitOutcome::Failed | SubmitOutcome::Stale => {}
                 }
-                UiMsg::ProxyTestResult {
-                    name,
-                    ok,
-                    latency_ms,
-                    error,
-                } => {
-                    if let Some(ActiveDialog::Settings(st)) = &mut self.active_dialog {
-                        if st.draft.proxies.contains_key(&name)
-                            && matches!(st.test_results.get(&name), Some(ProxyTestStatus::Testing))
-                        {
-                            st.test_results.insert(
-                                name,
-                                ProxyTestStatus::Done {
-                                    ok,
-                                    latency_ms,
-                                    error,
-                                },
-                            );
+            }
+            UiMsg::FolderPicked { target, path } => {
+                if let Some(dir) = path {
+                    match target {
+                        FolderPickerTarget::NewDownloadSavePath => {
+                            self.new_download.save_path_touched = true;
+                            self.new_download.save_path = dir;
                         }
-                    }
-                }
-                UiMsg::AutoCheckUpdate => {
-                    if matches!(
-                        self.app_update,
-                        AppUpdateState::Idle | AppUpdateState::UpToDate
-                    ) {
-                        let proxy = self.settings.default_proxy.clone();
-                        self.spawn_update_check(proxy, true);
-                    }
-                }
-                UiMsg::UpdateCheckResult {
-                    silent,
-                    proxy_name,
-                    result,
-                } => {
-                    self.app_update
-                        .apply_check_result(silent, proxy_name, result);
-                }
-                UiMsg::UpdateDownloadProgress { downloaded, total } => {
-                    self.app_update.apply_download_progress(downloaded, total);
-                }
-                UiMsg::UpdateStageResult(res) => {
-                    self.app_update.apply_stage_result(res);
-                }
-                UiMsg::LogsLoaded(res) => {
-                    if let Some(ActiveDialog::Log(st)) = &mut self.active_dialog {
-                        st.loading = false;
-                        st.logs = res.unwrap_or_else(|e| vec![format!("[ERROR] {e}")]);
-                        st.joined_body = st.logs.join("\n");
-                    }
-                }
-                UiMsg::DetailsControlResult { id, result, .. } => {
-                    self.upsert_download_from_ledger(id);
-                    if let Some(d) = &mut self.details {
-                        if d.download_id == id {
-                            d.control_busy = None;
-                            if let Err(err) = result {
-                                d.control_error = Some(err);
+                        FolderPickerTarget::SettingsDownloadDir => {
+                            if let Some(ActiveDialog::Settings(st)) = &mut self.active_dialog {
+                                st.draft.download_dir = dir;
+                            }
+                        }
+                        FolderPickerTarget::SettingsHomeDir => {
+                            if let Some(ActiveDialog::Settings(st)) = &mut self.active_dialog {
+                                st.draft.home_dir = dir;
                             }
                         }
                     }
                 }
-                UiMsg::DetailsActionResult {
+            }
+            UiMsg::ProxyTestResult {
+                name,
+                ok,
+                latency_ms,
+                error,
+            } => {
+                if let Some(ActiveDialog::Settings(st)) = &mut self.active_dialog {
+                    if st.draft.proxies.contains_key(&name)
+                        && matches!(st.test_results.get(&name), Some(ProxyTestStatus::Testing))
+                    {
+                        st.test_results.insert(
+                            name,
+                            ProxyTestStatus::Done {
+                                ok,
+                                latency_ms,
+                                error,
+                            },
+                        );
+                    }
+                }
+            }
+            UiMsg::AutoCheckUpdate => {
+                if matches!(
+                    self.app_update,
+                    AppUpdateState::Idle | AppUpdateState::UpToDate
+                ) {
+                    let proxy = self.settings.default_proxy.clone();
+                    self.spawn_update_check(proxy, true);
+                }
+            }
+            UiMsg::UpdateCheckResult {
+                silent,
+                proxy_name,
+                result,
+            } => {
+                self.app_update
+                    .apply_check_result(silent, proxy_name, result);
+            }
+            UiMsg::UpdateDownloadProgress { downloaded, total } => {
+                self.app_update.apply_download_progress(downloaded, total);
+            }
+            UiMsg::UpdateStageResult(res) => {
+                self.app_update.apply_stage_result(res);
+            }
+            UiMsg::LogsLoaded(res) => {
+                if let Some(ActiveDialog::Log(st)) = &mut self.active_dialog {
+                    st.loading = false;
+                    st.logs = res.unwrap_or_else(|e| vec![format!("[ERROR] {e}")]);
+                    st.joined_body = st.logs.join("\n");
+                }
+            }
+            UiMsg::DetailsControlResult { id, result, .. } => {
+                self.upsert_download_from_ledger(id);
+                if let Some(d) = &mut self.details {
+                    if d.download_id == id {
+                        d.control_busy = None;
+                        if let Err(err) = result {
+                            d.control_error = Some(err);
+                        }
+                    }
+                }
+            }
+            UiMsg::DetailsActionResult {
+                id,
+                close_window,
+                switch_to_id,
+                error,
+            } => {
+                self.upsert_download_from_ledger(id);
+                if let Some(new_id) = switch_to_id {
+                    self.upsert_download_from_ledger(new_id);
+                }
+                if apply_details_action_result(
+                    &mut self.details,
                     id,
                     close_window,
                     switch_to_id,
                     error,
-                } => {
-                    self.upsert_download_from_ledger(id);
-                    if let Some(new_id) = switch_to_id {
-                        self.upsert_download_from_ledger(new_id);
+                ) {
+                    self.close_details_window();
+                }
+            }
+            UiMsg::OpenNewDownload(req) => match req {
+                Some(r) => self.open_new_download_request(r),
+                None => self.open_new_download_window(None),
+            },
+        }
+    }
+}
+
+/// Coalesce redundant progress updates within a drained message burst while strictly preserving
+/// causal ordering across lifecycle events (`DownloadPaused`, `DownloadCompleted`, etc.).
+fn coalesce_ui_msgs(raw: Vec<UiMsg>) -> Vec<UiMsg> {
+    if raw.len() <= 1 {
+        return raw;
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pending_progress: Vec<(u64, CoreEvent)> = Vec::new();
+    let mut pending_update_progress: Option<(u64, u64)> = None;
+
+    let flush_progress = |pending: &mut Vec<(u64, CoreEvent)>, out: &mut Vec<UiMsg>| {
+        for (_, ev) in pending.drain(..) {
+            out.push(UiMsg::Core(ev));
+        }
+    };
+
+    for msg in raw {
+        match msg {
+            UiMsg::Core(ev @ CoreEvent::DownloadProgress { id, .. }) => {
+                if let Some((_, existing)) = pending_progress
+                    .iter_mut()
+                    .rev()
+                    .find(|(eid, e)| *eid == id && matches!(e, CoreEvent::DownloadProgress { .. }))
+                {
+                    if let (
+                        CoreEvent::DownloadProgress {
+                            downloaded: prev_downloaded,
+                            parts: prev_parts,
+                            reset_to_single: prev_reset,
+                            ..
+                        },
+                        CoreEvent::DownloadProgress {
+                            downloaded,
+                            parts,
+                            reset_to_single: new_reset,
+                            ..
+                        },
+                    ) = (existing, ev)
+                    {
+                        *prev_downloaded = downloaded;
+                        *prev_parts = parts;
+                        *prev_reset |= new_reset;
                     }
-                    if apply_details_action_result(
-                        &mut self.details,
-                        id,
-                        close_window,
-                        switch_to_id,
-                        error,
-                    ) {
-                        self.close_details_window();
+                } else {
+                    pending_progress.push((id, ev));
+                }
+            }
+            UiMsg::Core(ev @ CoreEvent::SegmentProgress { id, .. }) => {
+                if let Some((_, existing)) = pending_progress
+                    .iter_mut()
+                    .rev()
+                    .find(|(eid, e)| *eid == id && matches!(e, CoreEvent::SegmentProgress { .. }))
+                {
+                    *existing = ev;
+                } else {
+                    pending_progress.push((id, ev));
+                }
+            }
+            UiMsg::UpdateDownloadProgress { downloaded, total } => {
+                pending_update_progress = Some((downloaded, total));
+            }
+            other => {
+                flush_progress(&mut pending_progress, &mut out);
+                if matches!(
+                    other,
+                    UiMsg::UpdateStageResult(_) | UiMsg::UpdateCheckResult { .. }
+                ) {
+                    if let Some((downloaded, total)) = pending_update_progress.take() {
+                        out.push(UiMsg::UpdateDownloadProgress { downloaded, total });
                     }
                 }
-                UiMsg::OpenNewDownload(req) => match req {
-                    Some(r) => self.open_new_download_request(r),
-                    None => self.open_new_download_window(None),
-                },
+                out.push(other);
             }
         }
     }
+
+    flush_progress(&mut pending_progress, &mut out);
+    if let Some((downloaded, total)) = pending_update_progress.take() {
+        out.push(UiMsg::UpdateDownloadProgress { downloaded, total });
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2085,15 +2553,28 @@ fn apply_details_action_result(
 
 impl App for PdmApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
-        self.sender.set_waker(app.waker());
-        self.init_desktop_integrations(app);
+        if !self.waker_installed {
+            self.sender.set_waker(app.waker());
+            self.waker_installed = true;
+        }
+        self.in_update = true;
 
-        // Open main window on initial startup unless `--silent` (and a tray exists)
+        // Cold-start responsiveness: on interactive launch (`!silent_start`), open `Window::MAIN`
+        // on the very first update BEFORE initializing OS Tray / GlobalShortcuts (which can block
+        // 50-300ms on Linux D-Bus / XDG Portal), deferring tray/shortcuts to the next wake.
         if !self.initial_main_opened {
             self.initial_main_opened = true;
-            if !self.silent_start || self.tray.is_none() {
+            if self.silent_start {
+                self.init_desktop_integrations(app);
+                if self.tray.is_none() {
+                    self.pending_open_main = true;
+                }
+            } else {
                 self.pending_open_main = true;
+                self.deferred_desktop_init = true;
             }
+        } else if std::mem::take(&mut self.deferred_desktop_init) {
+            self.init_desktop_integrations(app);
         }
 
         // Handle macOS Dock reopen
@@ -2195,6 +2676,7 @@ impl App for PdmApp {
 
         // Apply queued window/app operations
         if std::mem::take(&mut self.pending_quit) {
+            self.in_update = false;
             self.app_update.cleanup_staging_if_ready();
             let _ = self.ledger.flush();
             log::logger().flush();
@@ -2258,13 +2740,27 @@ impl App for PdmApp {
             app.close_window(window_details());
         }
 
+        // If desktop integrations are deferred from initial window open, wake once right after
+        // the main window has been created so Tray & GlobalShortcuts register immediately.
+        if self.deferred_desktop_init {
+            self.sender.wake();
+        }
+
         // If no tray is available and every window closed, quit cleanly.
-        if self.tray.is_none() && self.initial_main_opened && app.windows().is_empty() {
+        let any_window_open =
+            self.main_window_open || self.new_download_window_open || self.details_window_open;
+        if self.tray_initialized
+            && self.tray.is_none()
+            && self.initial_main_opened
+            && !any_window_open
+            && app.windows().is_empty()
+        {
             self.app_update.cleanup_staging_if_ready();
             let _ = self.ledger.flush();
             log::logger().flush();
             app.quit();
         }
+        self.in_update = false;
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
@@ -2929,5 +3425,222 @@ mod tests {
         let variants = &st.probe.as_ref().unwrap().hls_variants;
         assert_eq!(variants[0].uri, "high.m3u8");
         assert_eq!(variants[1].uri, "low.m3u8");
+    }
+
+    #[test]
+    fn filter_cache_skips_recompute_on_progress_ticks_and_skips_counts_on_search() {
+        let mut downloads: Vec<DownloadItem> = (0..200)
+            .map(|i| DownloadItem {
+                id: i + 1,
+                file_name: format!("file-{i}.zip"),
+                url: format!("https://example.com/file-{i}.zip"),
+                total_size: 10_000,
+                downloaded: 0,
+                status: if i == 0 {
+                    DownloadStatus::Connecting
+                } else {
+                    DownloadStatus::Completed
+                },
+                ..Default::default()
+            })
+            .collect();
+
+        let mut cache = MainWindowFilterCache::default();
+        let mut counts_rev = 1u64;
+        let mut filter_rev = 1u64;
+
+        let (counts, _, _, dirty) = cache.refresh(
+            &downloads,
+            counts_rev,
+            filter_rev,
+            StatusFilter::All,
+            TypeFilter::All,
+            "",
+        );
+        assert!(dirty);
+        assert_eq!(counts.all, 200);
+        assert_eq!(counts.active, 1);
+        assert_eq!(cache.counts_recomputes, 1);
+        assert_eq!(cache.list_recomputes, 1);
+
+        // Simulate 100 progress ticks + intra-active phase transitions (Connecting -> Downloading -> Retrying -> Merging)
+        for tick in 1..=100u64 {
+            let prev_bucket = status_filter_bucket(&downloads[0].status);
+            let ev = match tick {
+                1 => CoreEvent::PhaseChanged {
+                    id: 1,
+                    phase: Phase::Downloading,
+                },
+                50 => CoreEvent::PhaseChanged {
+                    id: 1,
+                    phase: Phase::Retrying,
+                },
+                90 => CoreEvent::PhaseChanged {
+                    id: 1,
+                    phase: Phase::Merging,
+                },
+                _ => CoreEvent::DownloadProgress {
+                    id: 1,
+                    downloaded: tick * 100,
+                    parts: vec![],
+                    reset_to_single: false,
+                },
+            };
+            assert!(apply_live_progress_to_item(&mut downloads[0], &ev));
+            if status_filter_bucket(&downloads[0].status) != prev_bucket {
+                counts_rev += 1;
+                filter_rev += 1;
+            }
+            let (_, _, _, tick_dirty) = cache.refresh(
+                &downloads,
+                counts_rev,
+                filter_rev,
+                StatusFilter::All,
+                TypeFilter::All,
+                "",
+            );
+            assert!(
+                !tick_dirty,
+                "progress/phase ticks must not dirty filter cache"
+            );
+        }
+        assert_eq!(cache.counts_recomputes, 1);
+        assert_eq!(cache.list_recomputes, 1);
+
+        // Typing a search query recomputes ONLY the filtered list, NOT filter_counts()
+        let (_, indices, _, search_dirty) = cache.refresh(
+            &downloads,
+            counts_rev,
+            filter_rev,
+            StatusFilter::All,
+            TypeFilter::All,
+            "file-42",
+        );
+        assert!(search_dirty);
+        assert_eq!(indices, &[42]);
+        assert_eq!(
+            cache.counts_recomputes, 1,
+            "search query must not recompute filter_counts"
+        );
+        assert_eq!(cache.list_recomputes, 2);
+    }
+
+    #[test]
+    fn coalesce_ui_msgs_collapses_progress_bursts_and_preserves_lifecycle_order() {
+        let raw = vec![
+            UiMsg::Core(CoreEvent::DownloadProgress {
+                id: 1,
+                downloaded: 100,
+                parts: vec![50, 50],
+                reset_to_single: false,
+            }),
+            UiMsg::Core(CoreEvent::DownloadProgress {
+                id: 2,
+                downloaded: 200,
+                parts: vec![200],
+                reset_to_single: false,
+            }),
+            UiMsg::Core(CoreEvent::DownloadProgress {
+                id: 1,
+                downloaded: 300,
+                parts: vec![300],
+                reset_to_single: true,
+            }),
+            UiMsg::Core(CoreEvent::DownloadProgress {
+                id: 1,
+                downloaded: 450,
+                parts: vec![450],
+                reset_to_single: false,
+            }),
+            UiMsg::Core(CoreEvent::DownloadPaused(1)),
+            UiMsg::Core(CoreEvent::DownloadProgress {
+                id: 1,
+                downloaded: 500,
+                parts: vec![500],
+                reset_to_single: false,
+            }),
+            UiMsg::UpdateDownloadProgress {
+                downloaded: 64_000,
+                total: 1_000_000,
+            },
+            UiMsg::UpdateDownloadProgress {
+                downloaded: 512_000,
+                total: 1_000_000,
+            },
+        ];
+
+        let coalesced = coalesce_ui_msgs(raw);
+        assert_eq!(coalesced.len(), 5);
+        assert!(matches!(
+            &coalesced[0],
+            UiMsg::Core(CoreEvent::DownloadProgress {
+                id: 1,
+                downloaded: 450,
+                reset_to_single: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            &coalesced[1],
+            UiMsg::Core(CoreEvent::DownloadProgress {
+                id: 2,
+                downloaded: 200,
+                ..
+            })
+        ));
+        assert!(matches!(
+            &coalesced[2],
+            UiMsg::Core(CoreEvent::DownloadPaused(1))
+        ));
+        assert!(matches!(
+            &coalesced[3],
+            UiMsg::Core(CoreEvent::DownloadProgress {
+                id: 1,
+                downloaded: 500,
+                ..
+            })
+        ));
+        assert!(matches!(
+            &coalesced[4],
+            UiMsg::UpdateDownloadProgress {
+                downloaded: 512_000,
+                total: 1_000_000
+            }
+        ));
+    }
+
+    #[test]
+    fn details_window_caches_segments_rc_across_unchanged_frames() {
+        let mut det = DetailsWindowState::new(1);
+        let mut item = DownloadItem {
+            id: 1,
+            total_size: 1000,
+            downloaded: 400,
+            status: DownloadStatus::Downloading,
+            parts: vec![pdm_core::types::DownloadPart {
+                index: 0,
+                start: 0,
+                end: 1000,
+                downloaded: 400,
+                temp_path: String::new(),
+                status: pdm_core::types::PartStatus::Downloading,
+                retries: 0,
+            }],
+            ..Default::default()
+        };
+
+        let s1 = det.cached_segments(&item, 1);
+        let s2 = det.cached_segments(&item, 1);
+        assert!(
+            Rc::ptr_eq(&s1, &s2),
+            "unchanged item must reuse cached Rc<Vec<ConnectionSegment>>"
+        );
+        assert_eq!(s1[0].percent, 40);
+
+        item.downloaded = 750;
+        item.parts[0].downloaded = 750;
+        let s3 = det.cached_segments(&item, 1);
+        assert!(!Rc::ptr_eq(&s1, &s3));
+        assert_eq!(s3[0].percent, 75);
     }
 }

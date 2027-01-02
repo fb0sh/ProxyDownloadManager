@@ -12,8 +12,7 @@ use crate::model::speed::eta_display;
 use crate::model::url::{StatusFilter, TypeFilter};
 use crate::ui::theme;
 use cpui::{Align, IconName, Key, LineCap, Path, Shortcut, Side, StrokeStyle, Style, Ui};
-use pdm_core::types::{DownloadItem, DownloadStatus, ProxyConfig};
-use std::collections::HashMap;
+use pdm_core::types::{DownloadItem, DownloadStatus};
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::time::Duration;
 
@@ -70,10 +69,13 @@ enum RowAction {
 pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
     let s = app.s();
     let counts = app.refresh_main_filter_cache();
-    if counts.active > 0 {
+    if counts.active > 0 && app.speed_tracker.has_pending_decay() {
         app.maybe_tick_speed_decay();
-        ui.request_repaint_after(Duration::from_secs(1));
+        if app.speed_tracker.has_pending_decay() {
+            ui.request_repaint_after(Duration::from_secs(1));
+        }
     }
+    let _ = app.sorted_proxy_names();
 
     let total_bps = app.speed_tracker.total_bps();
     let mut has_downloading_selected = false;
@@ -334,9 +336,10 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
             } else {
                 let mut row_action: Option<RowAction> = None;
 
-                // Subtle Table Column Header
+                // Subtle Table Column Header (O(1) selection checks; `refresh_main_filter_cache`
+                // guarantees `selection.selected` is a subset of `filtered_ids`).
                 let mut all_checked = app.selection.all_selected(app.filtered_ids());
-                let indeterminate = !all_checked && app.selection.any_selected(app.filtered_ids());
+                let indeterminate = !all_checked && !app.selection.is_empty();
                 ui.container(
                     Style::row()
                         .w_fill()
@@ -552,7 +555,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
             if let Some(act) = render_status_update_pill(
                 ui,
                 &app.app_update,
-                &app.settings.proxies,
+                app.sorted_proxy_names_ref(),
                 &app.settings.default_proxy,
                 s,
             ) {
@@ -775,12 +778,25 @@ fn render_download_row(
                                 .w_fill();
                         });
 
-                    // Status
+                    // Status (flat container: `gap(8)` for progress bar + pct, `gap(6)` for dot + label)
+                    let status_gap = if is_active_status(&item.status)
+                        && !matches!(
+                            item.status,
+                            DownloadStatus::Connecting
+                                | DownloadStatus::Retrying
+                                | DownloadStatus::Merging
+                        )
+                        && item.total_size > 0
+                    {
+                        8
+                    } else {
+                        6
+                    };
                     ui.container(
                         Style::row()
                             .w(COL_STATUS_W)
                             .items_center()
-                            .gap(8)
+                            .gap(status_gap)
                             .px(6)
                             .overflow_hidden(),
                     )
@@ -932,35 +948,26 @@ fn render_status_cell(ui: &mut Ui<'_>, item: &DownloadItem, s: &crate::i18n::Str
         }
         status if is_failed(status) => {
             let (code, message) = failure_text_ref(status, &item.error_message);
-            ui.container(
-                Style::row()
+            ui.container(Style::row().w(6).h(6).rounded(3).bg(theme::DANGER));
+            let resp = match code {
+                Some(c) => ui
+                    .text(format_args!("{} · HTTP {c}", s.status.failed))
+                    .text_size(12)
+                    .text_color(theme::DANGER)
+                    .truncate()
                     .w_fill()
-                    .items_center()
-                    .gap(6)
-                    .overflow_hidden(),
-            )
-            .children(|ui| {
-                ui.container(Style::row().w(6).h(6).rounded(3).bg(theme::DANGER));
-                let resp = match code {
-                    Some(c) => ui
-                        .text(format_args!("{} · HTTP {c}", s.status.failed))
-                        .text_size(12)
-                        .text_color(theme::DANGER)
-                        .truncate()
-                        .w_fill()
-                        .response(),
-                    None => ui
-                        .text(s.status.failed)
-                        .text_size(12)
-                        .text_color(theme::DANGER)
-                        .truncate()
-                        .w_fill()
-                        .response(),
-                };
-                if !message.is_empty() {
-                    ui.tooltip(&resp, message);
-                }
-            });
+                    .response(),
+                None => ui
+                    .text(s.status.failed)
+                    .text_size(12)
+                    .text_color(theme::DANGER)
+                    .truncate()
+                    .w_fill()
+                    .response(),
+            };
+            if !message.is_empty() {
+                ui.tooltip(&resp, message);
+            }
         }
         status if is_active_status(status) && item.total_size > 0 => {
             ui.progress(pct as f64 / 100.0).w(86);
@@ -984,21 +991,12 @@ fn status_dot_label(ui: &mut Ui<'_>, dot: cpui::Color, label: &str) {
 }
 
 fn status_dot_display(ui: &mut Ui<'_>, dot: cpui::Color, label: impl std::fmt::Display) {
-    ui.container(
-        Style::row()
-            .w_fill()
-            .items_center()
-            .gap(6)
-            .overflow_hidden(),
-    )
-    .children(|ui| {
-        ui.container(Style::row().w(6).h(6).rounded(3).bg(dot));
-        ui.text(label)
-            .text_size(12)
-            .text_color(theme::MUTED_FG)
-            .truncate()
-            .w_fill();
-    });
+    ui.container(Style::row().w(6).h(6).rounded(3).bg(dot));
+    ui.text(label)
+        .text_size(12)
+        .text_color(theme::MUTED_FG)
+        .truncate()
+        .w_fill();
 }
 
 fn type_filter_label(kind: TypeFilter, s: &crate::i18n::Strings) -> &'static str {
@@ -1027,7 +1025,7 @@ enum UpdatePillAction {
 fn render_status_update_pill(
     ui: &mut Ui<'_>,
     state: &AppUpdateState,
-    proxies: &HashMap<String, ProxyConfig>,
+    sorted_proxy_names: &[String],
     default_proxy: &str,
     s: &crate::i18n::Strings,
 ) -> Option<UpdatePillAction> {
@@ -1058,7 +1056,7 @@ fn render_status_update_pill(
                 &resp,
                 s.about.update_menu_header,
                 &info.latest_version,
-                proxies,
+                sorted_proxy_names,
                 default_proxy,
                 s,
             );
@@ -1182,7 +1180,7 @@ fn render_status_update_pill(
                 &resp,
                 s.about.update_retry_header,
                 &info.latest_version,
-                proxies,
+                sorted_proxy_names,
                 default_proxy,
                 s,
             );
@@ -1202,7 +1200,7 @@ fn render_update_picker_menu(
     trigger: &cpui::Response,
     header_template: &str,
     latest_version: &str,
-    proxies: &HashMap<String, ProxyConfig>,
+    sorted_proxy_names: &[String],
     default_proxy: &str,
     s: &crate::i18n::Strings,
 ) -> (bool, Option<UpdatePillAction>) {
@@ -1224,17 +1222,16 @@ fn render_update_picker_menu(
                 });
             }
 
-            let mut proxy_names: Vec<&str> = proxies.keys().map(String::as_str).collect();
-            proxy_names.sort_unstable();
-            for name in proxy_names {
-                let label = if !default_proxy.is_empty() && name == default_proxy {
-                    s.about.update_proxy_default.replace("{name}", name)
+            for name in sorted_proxy_names {
+                let clicked = if !default_proxy.is_empty() && name.as_str() == default_proxy {
+                    let label = s.about.update_proxy_default.replace("{name}", name);
+                    ui.menu_item(label).icon(IconName::Globe).clicked()
                 } else {
-                    name.to_string()
+                    ui.menu_item(name.as_str()).icon(IconName::Globe).clicked()
                 };
-                if ui.menu_item(label).icon(IconName::Globe).clicked() {
+                if clicked {
                     action = Some(UpdatePillAction::StartDownload {
-                        proxy_name: name.to_string(),
+                        proxy_name: name.clone(),
                     });
                 }
             }

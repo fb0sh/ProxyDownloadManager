@@ -8,6 +8,18 @@ const COL_TYPE_W: f32 = 62.0;
 const COL_USER_W: f32 = 68.0;
 const COL_ACTIONS_W: f32 = 148.0;
 
+struct HostPortDisplay<'a>(&'a str, u16);
+
+impl std::fmt::Display for HostPortDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.contains(':') && !self.0.starts_with('[') {
+            write!(f, "[{}]:{}", self.0, self.1)
+        } else {
+            write!(f, "{}:{}", self.0, self.1)
+        }
+    }
+}
+
 pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
     let s = app.s();
     let mut proxy_to_edit: Option<String> = None;
@@ -92,11 +104,7 @@ pub fn render(app: &mut PdmApp, st: &mut SettingsDialogState, ui: &mut Ui<'_>) {
                     ProxyProtocol::Https => "HTTPS",
                     ProxyProtocol::Socks5 => "SOCKS5",
                 };
-                let host_port = if proxy.host.contains(':') && !proxy.host.starts_with('[') {
-                    format!("[{}]:{}", proxy.host, proxy.port)
-                } else {
-                    format!("{}:{}", proxy.host, proxy.port)
-                };
+                let host_port = HostPortDisplay(&proxy.host, proxy.port);
                 let user_mask = if proxy.username.is_empty() {
                     "—"
                 } else {

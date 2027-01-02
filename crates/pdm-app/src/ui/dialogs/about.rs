@@ -35,7 +35,7 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
                     ui.text("ProxyDownloadManager")
                         .text_size(16)
                         .font_semibold();
-                    ui.text(format!("{} {VERSION}", s.about.version))
+                    ui.text(format_args!("{} {VERSION}", s.about.version))
                         .text_size(12)
                         .muted();
                     ui.text(s.about.description).text_size(12).muted();
@@ -95,7 +95,7 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
                             .border(1, theme::BORDER),
                     )
                     .children(|ui| {
-                        ui.text(format!(
+                        ui.text(format_args!(
                             "{} {} → {}",
                             s.about.version, info.current_version, info.latest_version
                         ))
@@ -237,7 +237,7 @@ pub fn render(app: &mut PdmApp, st: &mut AboutDialogState, ui: &mut Ui<'_>) -> b
                 AppUpdateState::Failed {
                     info: None, error, ..
                 } => {
-                    ui.text(format!("{}: {error}", s.about.update_check_failed))
+                    ui.text(format_args!("{}: {error}", s.about.update_check_failed))
                         .text_size(12)
                         .text_color(theme::DANGER);
                 }

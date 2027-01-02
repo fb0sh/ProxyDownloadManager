@@ -11,6 +11,30 @@ pub struct FilterCounts {
     pub incomplete: usize,
 }
 
+/// Coarse status bucket used by `filter_counts()` and `apply_filter_indices()`.
+/// Transitions within the same bucket (e.g. `Connecting -> Downloading -> Retrying -> Merging`)
+/// never change tab counts or filter membership, so progress/phase ticks can skip O(N) rescans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusFilterBucket {
+    Active,
+    Queued,
+    Completed,
+    Other,
+}
+
+#[inline]
+pub fn status_filter_bucket(status: &DownloadStatus) -> StatusFilterBucket {
+    if is_active_status(status) {
+        StatusFilterBucket::Active
+    } else if matches!(status, DownloadStatus::Queued) {
+        StatusFilterBucket::Queued
+    } else if matches!(status, DownloadStatus::Completed) {
+        StatusFilterBucket::Completed
+    } else {
+        StatusFilterBucket::Other
+    }
+}
+
 /// Statuses shown under the "Downloading" tab (includes `Queued` so items waiting on
 /// `max_active_downloads` remain visible alongside live transfers).
 #[inline]
@@ -89,6 +113,35 @@ pub fn filter_counts(items: &[DownloadItem]) -> FilterCounts {
     c
 }
 
+/// Populates `out` with indices into `items` matching the active filters, reusing `out`'s
+/// allocation and avoiding per-item heap allocations for ASCII/CJK queries.
+pub fn apply_filter_indices_into(
+    items: &[DownloadItem],
+    status_filter: StatusFilter,
+    query: &str,
+    type_filter: TypeFilter,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    let trimmed = query.trim();
+    let ascii_only = trimmed.is_ascii()
+        || !trimmed
+            .chars()
+            .any(|c| !c.is_ascii() && (c.is_uppercase() || c.is_lowercase()));
+    let q = if trimmed.is_empty() {
+        String::new()
+    } else if ascii_only {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_lowercase()
+    };
+    for (idx, item) in items.iter().enumerate() {
+        if matches_item(item, status_filter, &q, ascii_only, type_filter) {
+            out.push(idx);
+        }
+    }
+}
+
 /// Returns indices into `items` matching the active filters with zero per-item heap allocations
 /// for ASCII/CJK queries.
 pub fn apply_filter_indices(
@@ -97,22 +150,8 @@ pub fn apply_filter_indices(
     query: &str,
     type_filter: TypeFilter,
 ) -> Vec<usize> {
-    let trimmed = query.trim();
-    let ascii_only = trimmed.is_ascii()
-        || !trimmed
-            .chars()
-            .any(|c| !c.is_ascii() && (c.is_uppercase() || c.is_lowercase()));
-    let q = if ascii_only {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_lowercase()
-    };
     let mut indices = Vec::with_capacity(items.len());
-    for (idx, item) in items.iter().enumerate() {
-        if matches_item(item, status_filter, &q, ascii_only, type_filter) {
-            indices.push(idx);
-        }
-    }
+    apply_filter_indices_into(items, status_filter, query, type_filter, &mut indices);
     indices
 }
 

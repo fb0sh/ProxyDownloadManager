@@ -79,20 +79,23 @@ impl SpeedTracker {
             return;
         }
         let q = self.samples.entry(item.id).or_default();
-        let should_push = match q.back() {
-            None => true,
-            Some(last) => {
-                item.downloaded != last.downloaded
-                    || now_ms.saturating_sub(last.time_ms) >= SAMPLE_MIN_INTERVAL_MS
+        match q.back_mut() {
+            Some(last) if last.time_ms == now_ms => {
+                // Burst updates landing in the same millisecond update the latest sample
+                // in place instead of evicting older samples from the sliding window.
+                last.downloaded = item.downloaded;
             }
-        };
-        if should_push {
-            q.push_back(Sample {
-                downloaded: item.downloaded,
-                time_ms: now_ms,
-            });
-            while q.len() > WINDOW_SIZE {
-                q.pop_front();
+            Some(last)
+                if item.downloaded == last.downloaded
+                    && now_ms.saturating_sub(last.time_ms) < SAMPLE_MIN_INTERVAL_MS => {}
+            _ => {
+                q.push_back(Sample {
+                    downloaded: item.downloaded,
+                    time_ms: now_ms,
+                });
+                while q.len() > WINDOW_SIZE {
+                    q.pop_front();
+                }
             }
         }
         let prev = self.prev_bps.get(&item.id).copied();
@@ -126,6 +129,28 @@ impl SpeedTracker {
 
     pub fn has_tracked(&self) -> bool {
         !self.samples.is_empty()
+    }
+
+    /// Returns `true` only while at least one tracked download has a non-zero displayed speed
+    /// or fresh byte delta that a 1s decay tick could still change. Once stalled/connecting
+    /// downloads decay to `—`, returns `false` so the UI stops scheduling 1Hz idle repaints.
+    pub fn has_pending_decay(&self) -> bool {
+        !self.prev_bps.is_empty()
+            || self.samples.values().any(|q| {
+                q.front()
+                    .zip(q.back())
+                    .is_some_and(|(first, last)| first.downloaded != last.downloaded)
+            })
+    }
+
+    /// Per-download variant of [`Self::has_pending_decay`] for the Details window.
+    pub fn has_pending_decay_for(&self, id: u64) -> bool {
+        self.prev_bps.get(&id).is_some_and(|&bps| bps > 0)
+            || self.samples.get(&id).is_some_and(|q| {
+                q.front()
+                    .zip(q.back())
+                    .is_some_and(|(first, last)| first.downloaded != last.downloaded)
+            })
     }
 
     pub fn tick_decay(&mut self) {
@@ -359,5 +384,48 @@ mod tests {
 
         tracker.remove(2);
         assert!(tracker.speed(2).is_none());
+    }
+
+    #[test]
+    fn pending_decay_stops_after_stalled_download_decays_and_same_ms_updates_in_place() {
+        let mut tracker = SpeedTracker::new();
+        let mut item = DownloadItem {
+            id: 1,
+            total_size: 10 * 1024 * 1024,
+            downloaded: 0,
+            status: DownloadStatus::Connecting,
+            ..Default::default()
+        };
+        tracker.update_one_at(&item, 0);
+        // Connecting with 0 bytes transferred has no pending decay -> 0% idle CPU.
+        assert!(!tracker.has_pending_decay());
+        assert!(!tracker.has_pending_decay_for(1));
+
+        // Multiple updates within the exact same millisecond update in place without evicting t=0.
+        item.status = DownloadStatus::Downloading;
+        for step in 1..=20u64 {
+            item.downloaded = step * 50 * 1024;
+            tracker.update_one_at(&item, 1000);
+        }
+        assert_eq!(
+            tracker.samples.get(&1).map(VecDeque::len),
+            Some(2),
+            "same-ms burst must update latest sample in place without evicting t=0"
+        );
+        let burst_bps = tracker.speed(1).unwrap().bps;
+        assert!(
+            burst_bps >= 950_000 && burst_bps <= 1_024_000,
+            "expected ~1000 KB/s EMA after 20 same-ms steps, got {burst_bps}"
+        );
+        assert!(tracker.has_pending_decay());
+        assert!(tracker.has_pending_decay_for(1));
+
+        // After stalling long enough, speed decays to None and pending_decay becomes false.
+        for step in 2..=90u128 {
+            tracker.tick_decay_at(step * 1000);
+        }
+        assert!(tracker.speed(1).is_none());
+        assert!(!tracker.has_pending_decay());
+        assert!(!tracker.has_pending_decay_for(1));
     }
 }

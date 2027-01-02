@@ -417,6 +417,14 @@ fn notification_icon_path() -> Option<PathBuf> {
     ensure_notification_icon_at(&app_data_dir())
 }
 
+/// Ensure the notification icon file exists on disk (called off the main thread on Linux).
+pub fn ensure_notification_icon() {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = notification_icon_path();
+    }
+}
+
 #[cfg(target_os = "windows")]
 static WINDOWS_AUMID_REGISTERED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -486,7 +494,8 @@ pub fn register_notification_identity() {
 
     #[cfg(target_os = "linux")]
     {
-        let _ = notification_icon_path();
+        // Linux notification icon disk sync is deferred to the background startup thread
+        // (`ensure_notification_icon()`) so cold start never blocks on main-thread file I/O.
     }
 }
 

@@ -4,13 +4,11 @@ use crate::app::{
 use crate::bridge::DetailsControlKind;
 use crate::desktop;
 use crate::model::format::{
-    error_detail, failure_text_ref, format_bytes, format_rate_limit, is_active_status, is_failed,
-    is_segment_item, status_label, BytesDisplay, RateLimitDisplay,
+    error_detail, failure_text_ref, format_bytes, is_active_status, is_failed, is_segment_item,
+    status_label, BytesDisplay, RateLimitDisplay,
 };
 use crate::model::headers::rows_to_headers;
-use crate::model::progress::{
-    connection_segments, live_connection_count, overall_percent, ConnectionSegment,
-};
+use crate::model::progress::{live_connection_count, overall_percent, ConnectionSegment};
 use crate::model::runtime_controls::runtime_control_capabilities;
 use crate::model::speed::eta_display;
 use crate::model::url::compact_url;
@@ -29,22 +27,20 @@ const RATE_OPTIONS: &[u64] = &[
     10 * 1024 * 1024,
 ];
 
-fn with_current_u32(base: &[u32], cur: u32) -> Vec<u32> {
-    let mut v = base.to_vec();
-    if !v.contains(&cur) {
-        v.push(cur);
-        v.sort_unstable();
-    }
-    v
+enum DetailsStatusText<'a> {
+    Static(&'a str),
+    FailedCode(&'a str, u16),
+    Progress(&'a str, u8),
 }
 
-fn with_current_u64(base: &[u64], cur: u64) -> Vec<u64> {
-    let mut v = base.to_vec();
-    if !v.contains(&cur) {
-        v.push(cur);
-        v.sort_unstable();
+impl std::fmt::Display for DetailsStatusText<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Static(text) => f.write_str(text),
+            Self::FailedCode(label, code) => write!(f, "{label} · HTTP {code}"),
+            Self::Progress(label, pct) => write!(f, "{label} · {pct}%"),
+        }
     }
-    v
 }
 
 pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
@@ -65,24 +61,36 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         return;
     };
 
-    // Keep stalled download speed decaying in sync with 1s UI repaints
-    if is_active_status(&app.downloads[item_idx].status) {
+    // Keep stalled download speed decaying in sync with 1s UI repaints, stopping once decayed.
+    if is_active_status(&app.downloads[item_idx].status)
+        && app.speed_tracker.has_pending_decay_for(download_id)
+    {
         app.maybe_tick_speed_decay();
-        ui.request_repaint_after(Duration::from_secs(1));
+        if app.speed_tracker.has_pending_decay_for(download_id) {
+            ui.request_repaint_after(Duration::from_secs(1));
+        }
     }
 
     // Pre-refresh cached sorted proxy names before taking an immutable borrow on `app.downloads`
     let _ = app.sorted_proxy_names();
+    let proxies_rev = app.proxies_rev();
+    let lang = app.lang;
 
-    // Borrow the DownloadItem directly from `app.downloads` (zero deep-clone per frame).
-    let item_ref = &app.downloads[item_idx];
-    if !item_ref.file_name.is_empty() {
-        ui.set_title(&item_ref.file_name);
-    }
-
-    // Ensure headers are seeded once per download ID & adjust window height on tab switch
-    let (mut tab, url_copied, busy, control_busy, control_error) = {
+    // Update cached details window state (headers, window height/title, segment bar, dropdown opts)
+    // before borrowing `app.downloads` + `app.details` immutably for rendering (zero per-frame
+    // Vec/String churn during hover, resize, or idle frames).
+    let (mut tab, url_copied, busy, control_busy, control_error, slices, live_count) = {
+        let item_ref = &app.downloads[item_idx];
+        let live_count = live_connection_count(item_ref);
+        let adjustable =
+            !is_failed(&item_ref.status) && !matches!(item_ref.status, DownloadStatus::Completed);
+        let sorted_proxies = &app.sorted_proxy_names;
         let d = app.details.as_mut().unwrap();
+        if !item_ref.file_name.is_empty() && d.last_window_title != item_ref.file_name {
+            d.last_window_title.clear();
+            d.last_window_title.push_str(&item_ref.file_name);
+            ui.set_title(&item_ref.file_name);
+        }
         d.ensure_headers_seeded(item_ref);
         let target_h = match d.tab {
             DetailsTab::Overview => DETAILS_HEIGHT_OVERVIEW,
@@ -92,16 +100,38 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
             d.last_applied_height = target_h;
             ui.set_window_size(DETAILS_WIDTH, target_h);
         }
-        let now = Instant::now();
-        let copied = d.url_copied_until.is_some_and(|until| now < until);
+        let mut copied = false;
         if let Some(until) = d.url_copied_until {
+            let now = Instant::now();
             if now < until {
+                copied = true;
                 ui.request_repaint_after(
                     until
                         .saturating_duration_since(now)
                         .max(Duration::from_millis(50)),
                 );
+            } else {
+                d.url_copied_until = None;
             }
+        }
+        let slices = if d.tab == DetailsTab::Overview {
+            d.cached_segments(item_ref, live_count)
+        } else {
+            Rc::new(Vec::new())
+        };
+        if adjustable {
+            d.refresh_control_option_caches(
+                proxies_rev,
+                sorted_proxies,
+                &item_ref.proxy_name,
+                item_ref.connections,
+                live_count,
+                item_ref.rate_limit_bps,
+                lang,
+                s,
+                CONN_OPTIONS,
+                RATE_OPTIONS,
+            );
         }
         (
             d.tab,
@@ -109,6 +139,8 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
             d.busy || d.control_busy.is_some(),
             d.control_busy,
             d.control_error.clone(),
+            slices,
+            live_count,
         )
     };
     let prev_tab = tab;
@@ -131,17 +163,17 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         (None, "")
     };
     let status_danger = failed || control_error.is_some();
-    let status_text = if control_busy == Some("proxy") {
-        s.properties.switching_proxy.to_string()
-    } else if let Some(err) = &control_error {
-        err.clone()
+    let status_display = if control_busy == Some("proxy") {
+        DetailsStatusText::Static(s.properties.switching_proxy)
+    } else if let Some(err) = control_error.as_deref() {
+        DetailsStatusText::Static(err)
     } else if failed {
         match fail_code {
-            Some(c) => format!("{} · HTTP {c}", s.status.failed),
-            None => s.status.failed.to_string(),
+            Some(c) => DetailsStatusText::FailedCode(s.status.failed, c),
+            None => DetailsStatusText::Static(s.status.failed),
         }
     } else {
-        format!("{} · {progress}%", status_label(&item.status, s))
+        DetailsStatusText::Progress(status_label(&item.status, s), progress)
     };
     let status_tooltip = if failed {
         let fail_detail = error_detail(fail_code, fail_msg);
@@ -156,17 +188,6 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         None
     };
 
-    let live_count = live_connection_count(item);
-    let slices = if tab == DetailsTab::Overview {
-        Rc::new(connection_segments(
-            &item.parts,
-            if item.parts.is_empty() { live_count } else { 0 },
-            &item.status,
-        ))
-    } else {
-        Rc::new(Vec::new())
-    };
-
     let resume_text = match item.resumable {
         Some(true) => s.properties.supported,
         Some(false) => s.properties.unsupported,
@@ -176,48 +197,6 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         s.new_download.no_proxy
     } else {
         item.proxy_name.as_str()
-    };
-
-    // Dropdown options for runtime controls (skip all allocations when completed/failed)
-    let (proxy_opts, conn_opts, custom_rate_opts) = if adjustable {
-        let mut proxy_names: Vec<&str> = app.settings.proxies.keys().map(String::as_str).collect();
-        proxy_names.sort_unstable();
-        if !item.proxy_name.is_empty() && !proxy_names.contains(&item.proxy_name.as_str()) {
-            proxy_names.insert(0, item.proxy_name.as_str());
-        }
-        let mut proxy_opts: Vec<(String, String)> = Vec::with_capacity(proxy_names.len() + 1);
-        proxy_opts.push((String::new(), s.new_download.no_proxy.to_string()));
-        for name in proxy_names {
-            proxy_opts.push((name.to_string(), name.to_string()));
-        }
-
-        let auto_opt = s
-            .new_download
-            .auto_suggested
-            .replace("{n}", &live_count.to_string());
-        let conn_opts: Vec<(u32, String)> = with_current_u32(CONN_OPTIONS, item.connections)
-            .into_iter()
-            .map(|n| {
-                let lbl = if n == 0 {
-                    auto_opt.clone()
-                } else {
-                    n.to_string()
-                };
-                (n, lbl)
-            })
-            .collect();
-
-        let custom_rate_opts = if RATE_OPTIONS.contains(&item.rate_limit_bps) {
-            Vec::new()
-        } else {
-            with_current_u64(RATE_OPTIONS, item.rate_limit_bps)
-                .into_iter()
-                .map(|bps| (bps, format_rate_limit(bps, s.rate_limit.unlimited)))
-                .collect()
-        };
-        (proxy_opts, conn_opts, custom_rate_opts)
-    } else {
-        (Vec::new(), Vec::new(), Vec::new())
     };
 
     let bitmap = app.icon_cache.get(item_id);
@@ -356,11 +335,11 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                                 .children(|ui| {
                                     // Row 1
                                     ui.container(Style::row().w_fill().gap(10)).children(|ui| {
-                                        meta_field_w(
+                                        meta_field_w_status(
                                             ui,
                                             196.0,
                                             s.properties.status,
-                                            &status_text,
+                                            &status_display,
                                             status_danger,
                                             status_tooltip.as_deref(),
                                         );
@@ -545,9 +524,14 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
             )
             .children(|ui| {
                 if adjustable {
+                    let details_ref = app.details.as_ref().unwrap();
+                    let proxy_opts = details_ref.cached_proxy_opts();
+                    let conn_opts = details_ref.cached_conn_opts();
+                    let custom_rate_opts = details_ref.cached_custom_rate_opts();
+
                     let mut p_val = item.proxy_name.clone();
                     if ui
-                        .select(&mut p_val, &proxy_opts)
+                        .select(&mut p_val, proxy_opts)
                         .small()
                         .w(148)
                         .disabled(!caps.proxy || control_busy.is_some())
@@ -558,7 +542,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
 
                     let mut c_val = item.connections;
                     let conn_resp = ui
-                        .select(&mut c_val, &conn_opts)
+                        .select(&mut c_val, conn_opts)
                         .small()
                         .w(84)
                         .disabled(!caps.connections || control_busy.is_some())
@@ -585,7 +569,7 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
                             .disabled(!caps.rate_limit || control_busy.is_some())
                             .changed()
                     } else {
-                        ui.select(&mut r_val, &custom_rate_opts)
+                        ui.select(&mut r_val, custom_rate_opts)
                             .small()
                             .w(108)
                             .disabled(!caps.rate_limit || control_busy.is_some())
@@ -844,9 +828,7 @@ fn meta_field_display(ui: &mut Ui<'_>, label: &str, value: impl std::fmt::Displa
             .truncate()
             .w_fill()
             .response();
-        if resp.hovered() {
-            ui.tooltip(&resp, value.to_string());
-        }
+        ui.tooltip(&resp, &value);
     });
 }
 
@@ -867,8 +849,42 @@ fn meta_field_w_display(ui: &mut Ui<'_>, width: f32, label: &str, value: impl st
             .truncate()
             .w_fill()
             .response();
-        if resp.hovered() {
-            ui.tooltip(&resp, value.to_string());
+        ui.tooltip(&resp, &value);
+    });
+}
+
+fn meta_field_w_status(
+    ui: &mut Ui<'_>,
+    width: f32,
+    label: &str,
+    value: &DetailsStatusText<'_>,
+    danger: bool,
+    tooltip: Option<&str>,
+) {
+    ui.container(
+        Style::row()
+            .w(width)
+            .items_center()
+            .gap(5)
+            .overflow_hidden(),
+    )
+    .children(|ui| {
+        ui.text(label).text_size(11.5).text_color(theme::MUTED_FG);
+        let elem = ui
+            .text(value)
+            .text_size(12)
+            .tabular_nums(true)
+            .truncate()
+            .w_fill();
+        let resp = if danger {
+            elem.text_color(theme::DANGER).response()
+        } else {
+            elem.response()
+        };
+        if let Some(tip) = tooltip {
+            ui.tooltip(&resp, tip);
+        } else {
+            ui.tooltip(&resp, value);
         }
     });
 }

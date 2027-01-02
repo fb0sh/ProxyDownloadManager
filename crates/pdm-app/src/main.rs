@@ -75,6 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Ok(cur_exe) = std::env::current_exe() {
                 self_update::cleanup_old_backup(&cur_exe, after_update);
             }
+            desktop::ensure_notification_icon();
             if let Err(e) = desktop::deploy_extensions(VERSION) {
                 log::error!("[ProxyDM] Failed to deploy browser extensions: {e}");
             }
@@ -132,6 +133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()
         .expect("Failed to create Tokio runtime");
     let rt_handle = rt.handle().clone();
+    ui_sender.attach_runtime(rt_handle.clone());
 
     // Engine event pump
     {

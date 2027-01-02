@@ -56,17 +56,17 @@ pub fn render(st: &mut ExtensionDialogState, s: &Strings, ui: &mut Ui<'_>) -> bo
             }
 
             ui.container(Style::column().gap(3).pl(8)).children(|ui| {
-                ui.text(format!("1. {}", s.extension.step1)).muted();
-                ui.text(format!("2. {}", s.extension.step2)).muted();
-                ui.text(format!("3. {}", s.extension.step3)).muted();
-                ui.text(format!("4. {}", s.extension.step4)).muted();
+                ui.text(format_args!("1. {}", s.extension.step1)).muted();
+                ui.text(format_args!("2. {}", s.extension.step2)).muted();
+                ui.text(format_args!("3. {}", s.extension.step3)).muted();
+                ui.text(format_args!("4. {}", s.extension.step4)).muted();
             });
 
             ui.text(s.extension.firefox).font_semibold();
             ui.container(Style::column().gap(3).pl(8)).children(|ui| {
-                ui.text(format!("1. {}", s.extension.ff_step1)).muted();
-                ui.text(format!("2. {}", s.extension.ff_step2)).muted();
-                ui.text(format!("3. {}", s.extension.ff_step3)).muted();
+                ui.text(format_args!("1. {}", s.extension.ff_step1)).muted();
+                ui.text(format_args!("2. {}", s.extension.ff_step2)).muted();
+                ui.text(format_args!("3. {}", s.extension.ff_step3)).muted();
             });
 
             ui.text(s.extension.ff_note).text_size(12).muted();
