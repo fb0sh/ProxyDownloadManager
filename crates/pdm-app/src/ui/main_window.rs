@@ -134,71 +134,71 @@ pub fn render(app: &mut PdmApp, ui: &mut Ui<'_>) {
         )
         .children(|ui| {
             // ── 1. Winc Integrated Top Bar INSIDE the white island card (40px) ──
-            let (_, top_resp) = ui
-                .container(
-                    Style::row()
-                        .w_fill()
-                        .h(theme::TOP_BAR_H)
-                        .items_center()
-                        .pl(left_inset)
-                        .pr(10)
-                        .gap(8),
-                )
-                .drag_window()
-                .children_with_response(|ui| {
-                    // App mark + title
-                    ui.icon(IconName::DownloadLine)
-                        .size(15)
-                        .text_color(theme::PRIMARY);
-                    ui.text("ProxyDownloadManager")
-                        .text_size(12.5)
-                        .font_semibold()
-                        .text_color(theme::FG);
+            // `.drag_window()` natively handles OS drag/snap, title-bar double-click
+            // (maximize/restore on Windows/Linux, System Settings action on macOS),
+            // and right-click system window menu — do NOT add a manual double-click
+            // toggle here or it will fire twice in the same frame and snap back.
+            ui.container(
+                Style::row()
+                    .w_fill()
+                    .h(theme::TOP_BAR_H)
+                    .items_center()
+                    .pl(left_inset)
+                    .pr(10)
+                    .gap(8),
+            )
+            .drag_window()
+            .children(|ui| {
+                // App mark + title
+                ui.icon(IconName::DownloadLine)
+                    .size(15)
+                    .text_color(theme::PRIMARY);
+                ui.text("ProxyDownloadManager")
+                    .text_size(12.5)
+                    .font_semibold()
+                    .text_color(theme::FG);
 
-                    // Subtle vertical separator
-                    ui.container(Style::row().w(1).h(14).mx(4).bg(theme::BORDER));
+                // Subtle vertical separator
+                ui.container(Style::row().w(1).h(14).mx(4).bg(theme::BORDER));
 
-                    // Winc-style top-bar segmented filter pills (26px)
-                    ui.segmented(&mut app.filter).small().children(|group| {
-                        group
-                            .item(StatusFilter::All, s.sidebar.all)
-                            .badge(counts.all);
-                        group
-                            .item(StatusFilter::Downloading, s.sidebar.downloading)
-                            .badge(counts.downloading);
-                        group
-                            .item(StatusFilter::Completed, s.sidebar.completed)
-                            .badge(counts.completed);
-                        group
-                            .item(StatusFilter::Incomplete, s.sidebar.incomplete)
-                            .badge(counts.incomplete);
-                    });
-
-                    ui.spacer();
-
-                    // Quiet Winc right-side utility icon buttons (hover pill + tooltip)
-                    if theme::winc_icon_btn(ui, IconName::FileText, s.toolbar.log, 26.0) {
-                        open_log = true;
-                    }
-                    if theme::winc_icon_btn(ui, IconName::Globe, s.toolbar.extension, 26.0) {
-                        open_extension = true;
-                    }
-                    if theme::winc_icon_btn(ui, IconName::Info, s.toolbar.about, 26.0) {
-                        open_about = true;
-                    }
-                    if theme::winc_icon_btn(ui, IconName::Gear, s.toolbar.settings, 26.0) {
-                        open_settings = true;
-                    }
-
-                    #[cfg(not(target_os = "macos"))]
-                    ui.container(Style::row().w(1).h(14).mx(2).bg(theme::BORDER));
-
-                    // Winc native-style window controls (— □ ×) inside the top-right of the card
-                    theme::winc_window_controls(ui, true);
+                // Winc-style top-bar segmented filter pills (26px)
+                ui.segmented(&mut app.filter).small().children(|group| {
+                    group
+                        .item(StatusFilter::All, s.sidebar.all)
+                        .badge(counts.all);
+                    group
+                        .item(StatusFilter::Downloading, s.sidebar.downloading)
+                        .badge(counts.downloading);
+                    group
+                        .item(StatusFilter::Completed, s.sidebar.completed)
+                        .badge(counts.completed);
+                    group
+                        .item(StatusFilter::Incomplete, s.sidebar.incomplete)
+                        .badge(counts.incomplete);
                 });
-            if top_resp.double_clicked() {
-                ui.set_window_maximized(!ui.window_maximized());
-            }
+
+                ui.spacer();
+
+                // Quiet Winc right-side utility icon buttons (hover pill + tooltip)
+                if theme::winc_icon_btn(ui, IconName::FileText, s.toolbar.log, 26.0) {
+                    open_log = true;
+                }
+                if theme::winc_icon_btn(ui, IconName::Globe, s.toolbar.extension, 26.0) {
+                    open_extension = true;
+                }
+                if theme::winc_icon_btn(ui, IconName::Info, s.toolbar.about, 26.0) {
+                    open_about = true;
+                }
+                if theme::winc_icon_btn(ui, IconName::Gear, s.toolbar.settings, 26.0) {
+                    open_settings = true;
+                }
+
+                #[cfg(not(target_os = "macos"))]
+                ui.container(Style::row().w(1).h(14).mx(2).bg(theme::BORDER));
+
+                // Winc native-style window controls (— □ ×) inside the top-right of the card
+                theme::winc_window_controls(ui, true);
+            });
 
             // ── 2. Unified Action + Search Bar (all 26px small controls) ────
             ui.container(

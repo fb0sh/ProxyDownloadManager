@@ -79,22 +79,36 @@ pub fn winc_window_controls(ui: &mut Ui<'_>, show_min_max: bool) {
     #[cfg(not(target_os = "macos"))]
     {
         let maximized = ui.window_maximized();
+        let locale = ui.locale();
         ui.container(Style::row().items_center().gap(2))
             .children(|ui| {
                 if show_min_max {
-                    if winc_chrome_btn(ui, IconName::Minus, false) {
+                    if winc_chrome_btn(ui, IconName::Minus, locale.minimize, false) {
                         ui.minimize_window();
                     }
-                    let max_icon = if maximized {
-                        IconName::WindowRestore
+                    let (max_icon, max_label) = if maximized {
+                        (IconName::WindowRestore, locale.restore)
                     } else {
-                        IconName::WindowMaximize
+                        (IconName::WindowMaximize, locale.maximize)
                     };
-                    if winc_chrome_btn(ui, max_icon, false) {
+                    // Mark with `.maximize_button()` so Windows 11 exposes native Snap Layouts
+                    // when hovering over the maximize button, matching standard OS windows.
+                    if ui
+                        .button(max_label)
+                        .ghost()
+                        .small()
+                        .icon(max_icon)
+                        .icon_only()
+                        .icon_size(12)
+                        .w(28)
+                        .tooltip(max_label)
+                        .maximize_button()
+                        .clicked()
+                    {
                         ui.set_window_maximized(!maximized);
                     }
                 }
-                if winc_chrome_btn(ui, IconName::Close, true) {
+                if winc_chrome_btn(ui, IconName::Close, locale.close, true) {
                     ui.request_close();
                 }
             });
@@ -106,7 +120,7 @@ pub fn winc_window_controls(ui: &mut Ui<'_>, show_min_max: bool) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn winc_chrome_btn(ui: &mut Ui<'_>, icon: IconName, is_close: bool) -> bool {
+fn winc_chrome_btn(ui: &mut Ui<'_>, icon: IconName, tip: &str, is_close: bool) -> bool {
     let base = Style::row().w(28).h(26).center().rounded(RADIUS_ROW);
     let (_, resp) = ui
         .container(base)
@@ -118,8 +132,9 @@ fn winc_chrome_btn(ui: &mut Ui<'_>, icon: IconName, is_close: bool) -> bool {
             }
         })
         .children_with_response(|ui| {
-            ui.icon(icon).size(12).text_color(MUTED_FG);
+            ui.icon(icon).size(12).text_color(FG);
         });
+    ui.tooltip(&resp, tip);
     resp.clicked()
 }
 
