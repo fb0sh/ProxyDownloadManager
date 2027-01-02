@@ -1,0 +1,310 @@
+# =============================================================================
+# Publish Edge Add-on — Microsoft Edge Add-ons Store (Publish API v1.1)
+#
+# Triggers:
+#   - push tag v*        → automatically package & submit Edge extension on release
+#                          (skips prerelease tags containing '-', e.g. v0.26.0-rc.1)
+#   - workflow_dispatch  → manual upload or full submission for any branch/tag
+#
+# Required repository secrets (configured in GitHub Settings → Secrets):
+#   - EDGE_PRODUCT_ID    Partner Center Product ID
+#   - EDGE_CLIENT_ID     Partner Center Publish API v1.1 Client ID
+#   - EDGE_API_KEY       Partner Center Publish API v1.1 API Key (rotates every 72 days)
+#
+# Zero third-party publish actions: uses Python 3 stdlib (urllib.request) directly
+# against https://api.addons.microsoftedge.microsoft.com/v1/products/{productID}.
+# =============================================================================
+
+name: Publish Edge Add-on
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref (branch or tag) to package (empty = default branch)"
+        required: false
+        default: ""
+        type: string
+      upload_only:
+        description: "Upload & validate draft package only (do NOT submit for store review)"
+        required: false
+        default: false
+        type: boolean
+      notes:
+        description: "Optional submission notes for reviewers (empty = auto-extract from CHANGELOG.md)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-edge
+  cancel-in-progress: false
+
+jobs:
+  publish-edge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Skip prerelease tags (e.g. v0.26.0-rc.1) on automatic tag pushes
+    if: github.event_name == 'workflow_dispatch' || !contains(github.ref_name, '-')
+
+    steps:
+      - name: Check Edge Store secrets
+        id: secrets
+        env:
+          EDGE_PRODUCT_ID: ${{ secrets.EDGE_PRODUCT_ID }}
+          EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
+          EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
+        run: |
+          if [ -z "$EDGE_PRODUCT_ID" ] || [ -z "$EDGE_CLIENT_ID" ] || [ -z "$EDGE_API_KEY" ]; then
+            echo "::notice::Skipping Edge Add-ons publish: EDGE_PRODUCT_ID / EDGE_CLIENT_ID / EDGE_API_KEY secret(s) not configured."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.secrets.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.ref != '' && github.event.inputs.ref || github.ref }}
+
+      - name: Validate & package Edge extension
+        if: steps.secrets.outputs.configured == 'true'
+        id: pkg
+        run: |
+          set -euo pipefail
+
+          # 1. Syntax-check every JS file in the Edge extension bundle
+          shopt -s globstar nullglob
+          for js in browsers-extension/edge/**/*.js; do
+            node --check "$js"
+          done
+
+          # 2. Validate manifest.json & extract version
+          VERSION="$(python3 - <<'PY'
+          import json, pathlib, re, sys
+
+          manifest_path = pathlib.Path("browsers-extension/edge/manifest.json")
+          manifest = json.loads(manifest_path.read_text("utf-8"))
+          version = manifest.get("version", "")
+          if not re.fullmatch(r"\d+(?:\.\d+){0,3}", version):
+              sys.exit(f"Invalid manifest.json version: {version!r}")
+          print(version)
+          PY
+          )"
+
+          # 3. On tag push, ensure manifest version matches the release tag
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            if [ "$VERSION" != "$TAG_VER" ]; then
+              echo "::error::browsers-extension/edge/manifest.json version ($VERSION) does not match tag (${GITHUB_REF_NAME})"
+              exit 1
+            fi
+          fi
+
+          # 4. Create zip with manifest.json at the root
+          ZIP_PATH="${GITHUB_WORKSPACE}/proxydm-edge-${VERSION}.zip"
+          rm -f "$ZIP_PATH"
+          ( cd browsers-extension/edge && zip -qr "$ZIP_PATH" . )
+
+          # Verify manifest.json is at zip root
+          unzip -l "$ZIP_PATH" | grep -qE '[[:space:]]manifest\.json$'
+
+          SIZE_BYTES="$(stat -c%s "$ZIP_PATH")"
+          echo "Packaged ${ZIP_PATH} (${SIZE_BYTES} bytes, version ${VERSION})"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "zip_path=${ZIP_PATH}" >> "$GITHUB_OUTPUT"
+          echo "size_bytes=${SIZE_BYTES}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload & publish via Microsoft Edge Add-ons API v1.1
+        if: steps.secrets.outputs.configured == 'true'
+        env:
+          EDGE_PRODUCT_ID: ${{ secrets.EDGE_PRODUCT_ID }}
+          EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
+          EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
+          EXT_VERSION: ${{ steps.pkg.outputs.version }}
+          ZIP_PATH: ${{ steps.pkg.outputs.zip_path }}
+          ZIP_SIZE_BYTES: ${{ steps.pkg.outputs.size_bytes }}
+          UPLOAD_ONLY: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.upload_only || 'false' }}
+          CUSTOM_NOTES: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.notes || '' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          API_BASE = "https://api.addons.microsoftedge.microsoft.com/v1/products"
+          POLL_INTERVAL_SEC = 5
+          POLL_MAX_ATTEMPTS = 60  # up to 5 minutes per async operation
+
+          product_id = os.environ["EDGE_PRODUCT_ID"].strip()
+          client_id = os.environ["EDGE_CLIENT_ID"].strip()
+          api_key = os.environ["EDGE_API_KEY"].strip()
+          version = os.environ["EXT_VERSION"].strip()
+          zip_path = pathlib.Path(os.environ["ZIP_PATH"])
+          size_bytes = os.environ["ZIP_SIZE_BYTES"]
+          upload_only = os.environ.get("UPLOAD_ONLY", "false").lower() == "true"
+          custom_notes = os.environ.get("CUSTOM_NOTES", "").strip()
+
+          base_headers = {
+              "Authorization": f"ApiKey {api_key}",
+              "X-ClientID": client_id,
+              "User-Agent": "ProxyDownloadManager-CI/1.0",
+          }
+
+          def extract_changelog_notes(ver: str) -> str:
+              changelog = pathlib.Path("CHANGELOG.md")
+              if changelog.is_file():
+                  lines = changelog.read_text("utf-8").splitlines()
+                  in_section = False
+                  collected = []
+                  header_re = re.compile(rf"^##\s+\[{re.escape(ver)}\]")
+                  for line in lines:
+                      if not in_section:
+                          if header_re.match(line):
+                              in_section = True
+                          continue
+                      if line.startswith("## "):
+                          break
+                      collected.append(line)
+                  body = "\n".join(collected).strip()
+                  if body:
+                      text = f"Proxy Download Manager v{ver}\n\n{body}"
+                      return text[:1950] + ("..." if len(text) > 1950 else "")
+              return f"Release v{ver}"
+
+          def api_request(method: str, url: str, data: bytes | None = None, content_type: str | None = None):
+              headers = dict(base_headers)
+              if content_type:
+                  headers["Content-Type"] = content_type
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=120) as resp:
+                      return resp.status, dict(resp.headers.items()), resp.read().decode("utf-8", errors="replace")
+              except urllib.error.HTTPError as err:
+                  body = err.read().decode("utf-8", errors="replace")
+                  print(f"::error::Edge API {method} {url} failed with HTTP {err.code}: {body}", file=sys.stderr)
+                  if err.code in (401, 403):
+                      print(
+                          "::error::Authentication failed. Verify EDGE_CLIENT_ID / EDGE_API_KEY / EDGE_PRODUCT_ID "
+                          "(note: Edge Publish API v1.1 keys expire every 72 days in Partner Center).",
+                          file=sys.stderr,
+                      )
+                  sys.exit(1)
+              except urllib.error.URLError as err:
+                  print(f"::error::Network error calling Edge API {method} {url}: {err}", file=sys.stderr)
+                  sys.exit(1)
+
+          def header_ci(headers: dict[str, str], key: str) -> str:
+              target = key.lower()
+              for k, v in headers.items():
+                  if k.lower() == target:
+                      return v.strip()
+              return ""
+
+          def extract_operation_id(headers: dict[str, str], body: str) -> str:
+              loc = header_ci(headers, "Location")
+              if loc:
+                  return loc.rstrip("/").rsplit("/", 1)[-1]
+              try:
+                  parsed = json.loads(body)
+                  if isinstance(parsed, dict) and parsed.get("id"):
+                      return str(parsed["id"])
+              except Exception:
+                  pass
+              print(f"::error::Edge API did not return an operation ID in Location header. Body: {body}", file=sys.stderr)
+              sys.exit(1)
+
+          def poll_operation(label: str, status_url: str) -> dict:
+              for attempt in range(1, POLL_MAX_ATTEMPTS + 1):
+                  status_code, _, body = api_request("GET", status_url)
+                  try:
+                      payload = json.loads(body) if body else {}
+                  except json.JSONDecodeError:
+                      payload = {"raw": body}
+                  state = str(payload.get("status", "")).strip()
+                  message = payload.get("message", "")
+                  print(f"[{label}] attempt {attempt}/{POLL_MAX_ATTEMPTS}: HTTP {status_code} status={state!r} message={message!r}", flush=True)
+                  lowered = state.lower()
+                  if lowered == "succeeded":
+                      return payload
+                  if lowered == "failed":
+                      print(f"::error::Edge {label} failed: {json.dumps(payload, ensure_ascii=False)}", file=sys.stderr)
+                      sys.exit(1)
+                  time.sleep(POLL_INTERVAL_SEC)
+              print(f"::error::Timed out waiting for Edge {label} operation ({POLL_MAX_ATTEMPTS * POLL_INTERVAL_SEC}s).", file=sys.stderr)
+              sys.exit(1)
+
+          # Step 1: Upload draft package (.zip)
+          upload_url = f"{API_BASE}/{product_id}/submissions/draft/package"
+          print(f"Uploading {zip_path.name} ({size_bytes} bytes, version {version}) to Edge Add-ons draft...", flush=True)
+          zip_bytes = zip_path.read_bytes()
+          status_code, resp_headers, resp_body = api_request(
+              "POST", upload_url, data=zip_bytes, content_type="application/zip"
+          )
+          if status_code not in (200, 201, 202):
+              print(f"::error::Unexpected HTTP {status_code} from package upload: {resp_body}", file=sys.stderr)
+              sys.exit(1)
+
+          upload_op_id = extract_operation_id(resp_headers, resp_body)
+          print(f"Upload accepted (HTTP {status_code}), operationID={upload_op_id}", flush=True)
+
+          # Step 2: Poll upload validation status
+          upload_status_url = f"{API_BASE}/{product_id}/submissions/draft/package/operations/{upload_op_id}"
+          upload_result = poll_operation("package-upload", upload_status_url)
+
+          publish_op_id = None
+          publish_result = None
+          if not upload_only:
+              # Step 3: Publish draft submission for store review
+              notes = custom_notes or extract_changelog_notes(version)
+              publish_url = f"{API_BASE}/{product_id}/submissions"
+              payload = json.dumps({"notes": notes}, ensure_ascii=False).encode("utf-8")
+              print(f"Submitting v{version} for Microsoft Edge Add-ons review...", flush=True)
+              status_code, resp_headers, resp_body = api_request(
+                  "POST", publish_url, data=payload, content_type="application/json; charset=utf-8"
+              )
+              if status_code not in (200, 201, 202):
+                  print(f"::error::Unexpected HTTP {status_code} from publish submission: {resp_body}", file=sys.stderr)
+                  sys.exit(1)
+
+              publish_op_id = extract_operation_id(resp_headers, resp_body)
+              print(f"Publish accepted (HTTP {status_code}), operationID={publish_op_id}", flush=True)
+
+              # Step 4: Poll submission status
+              publish_status_url = f"{API_BASE}/{product_id}/submissions/operations/{publish_op_id}"
+              publish_result = poll_operation("publish-submission", publish_status_url)
+
+          # Write GitHub Step Summary
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              mode_text = "Draft upload only (`upload_only=true`)" if upload_only else "Uploaded & submitted for Edge Store review"
+              lines = [
+                  "## Microsoft Edge Add-ons Publish",
+                  "",
+                  f"- **Version**: `v{version}`",
+                  f"- **Package**: `{zip_path.name}` ({size_bytes} bytes)",
+                  f"- **Mode**: {mode_text}",
+                  f"- **Upload Operation**: `{upload_op_id}` — `{upload_result.get('status', 'Succeeded')}`",
+              ]
+              if upload_result.get("message"):
+                  lines.append(f"  - {upload_result['message']}")
+              if publish_op_id and publish_result is not None:
+                  lines.append(f"- **Publish Operation**: `{publish_op_id}` — `{publish_result.get('status', 'Succeeded')}`")
+                  if publish_result.get("message"):
+                      lines.append(f"  - {publish_result['message']}")
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
+
+          print("Done.")
+          PY

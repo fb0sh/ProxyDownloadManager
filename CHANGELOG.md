@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- 新增 Microsoft Edge Add-ons 商店自动发布工作流（`.github/workflows/publish-edge.yml`）：推送正式 `v*` 标签时自动校验并打包 `browsers-extension/edge/` 通过 Edge Publish API v1.1 上传提审，支持手动触发与仅上传草稿校验模式（`upload_only`）
+
 ## [0.25.5] - 2027-01-02
 
 ### Changed
